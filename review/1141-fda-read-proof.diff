@@ -1,0 +1,48 @@
+diff --git a/macos/app/Setup/SetupMain.swift b/macos/app/Setup/SetupMain.swift
+--- a/macos/app/Setup/SetupMain.swift
++++ b/macos/app/Setup/SetupMain.swift
+@@ -87,6 +87,9 @@
+         let service = try AdministrativeSetupService.open(configurationPath: path)
+         do {
+             try termination.checkCancellation()
++            #if REMOZIO_SETUP_FDA_READ_PROOF
++            reportFullDiskAccessReadProof()
++            #endif
+             try service.start(terminate: { code in
+                 // Exit 75 is a recovery-deadline crash. It does not prove closure or release the durable drain.
+                 fail("Setup recovery did not join before its retirement deadline.", code: code)
+@@ -102,6 +105,34 @@
+             throw failure
+         }
+     }
++    #if REMOZIO_SETUP_FDA_READ_PROOF
++    /// Attended experiment. An open result measures access to one path at this instant.
++    private static func reportFullDiskAccessReadProof() {
++        guard getppid() == 1 else { return }
++        let log = Logger(subsystem: "dev.sebastiano.remozio.macos.setup-controller",
++            category: "REMOZIO_SETUP_FDA_READ_PROOF")
++        let candidates: [(name: String, path: String, kindFlags: Int32)] = [
++            ("time-machine-preferences", "/Library/Preferences/com.apple.TimeMachine.plist", 0),
++            ("local-directory-node", "/private/var/db/dslocal/nodes/Default", O_DIRECTORY),
++            ("system-version-control", "/System/Library/CoreServices/SystemVersion.plist", 0),
++        ]
++        for candidate in candidates {
++            let fd = open(candidate.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | candidate.kindFlags)
++            let result: String
++            let code: Int32
++            if fd < 0 {
++                code = errno
++                result = code == EPERM ? "denied" : "indeterminate"
++            } else {
++                _ = close(fd)
++                code = 0
++                result = "opened"
++            }
++            log.notice("pid=\(getpid()) candidate=\(candidate.name, privacy: .public) result=\(result, privacy: .public) errno=\(code)")
++        }
++    }
++    #endif
++
+     private static let packageLog = Logger(subsystem: "dev.sebastiano.remozio.macos.setup-controller", category: "package-bootstrap")
+ 
+     private static func reportPackageFailure(_ operation: PackageBootstrap.Operation, stage: PackageBootstrap.FailureStage,
