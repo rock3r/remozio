@@ -1,0 +1,390 @@
+diff --git a/macos/app/Setup/SetupMain.swift b/macos/app/Setup/SetupMain.swift
+--- a/macos/app/Setup/SetupMain.swift
++++ b/macos/app/Setup/SetupMain.swift
+@@ -87,10 +87,37 @@
+         let service = try AdministrativeSetupService.open(configurationPath: path)
+         do {
+             try termination.checkCancellation()
++            #if REMOZIO_SETUP_FDA_READ_PROOF
++            reportFullDiskAccessReadProof(sample: 0)
++            #endif
++            #if REMOZIO_SETUP_DS_AUTHORITY_PROOF
++            #if REMOZIO_SETUP_FDA_READ_PROOF
++            do {
++                try AttendedSetupDirectoryAuthorityProof.run(checkCancellation: termination.checkCancellation)
++            } catch let error as NSError where error.domain == "com.apple.OpenDirectory" && error.code == 4001 {
++                // The proof logged the permission failure. Keep the same process alive to sample the grant.
++            }
++            #else
++            try AttendedSetupDirectoryAuthorityProof.run(checkCancellation: termination.checkCancellation)
++            #endif
++            #endif
+             try service.start(terminate: { code in
+                 // Exit 75 is a recovery-deadline crash. It does not prove closure or release the durable drain.
+                 fail("Setup recovery did not join before its retirement deadline.", code: code)
+             })
++            #if REMOZIO_SETUP_FDA_READ_PROOF && REMOZIO_SETUP_DS_AUTHORITY_PROOF
++            let sampling = Task.detached(priority: .background) {
++                let clock = ContinuousClock()
++                let start = clock.now
++                for sample in 1...12 {
++                    do { try await clock.sleep(until: start.advanced(by: .seconds(15 * sample))) }
++                    catch { return }
++                    guard !Task.isCancelled else { return }
++                    reportFullDiskAccessReadProof(sample: sample)
++                }
++            }
++            defer { sampling.cancel() }
++            #endif
+             try termination.checkCancellation()
+             FileHandle.standardError.write(Data("Local setup status is available. Recovery can still keep normal requests pending.\n".utf8))
+             await withTaskCancellationHandler {
+@@ -102,6 +129,37 @@
+             throw failure
+         }
+     }
++    #if REMOZIO_SETUP_FDA_READ_PROOF
++    /// Attended experiment. An open result measures access to one path at this instant.
++    private static func reportFullDiskAccessReadProof(sample: Int) {
++        guard getppid() == 1 else { return }
++        let log = Logger(subsystem: "dev.sebastiano.remozio.macos.setup-controller",
++            category: "REMOZIO_SETUP_FDA_READ_PROOF")
++        let candidates: [(name: String, path: String, kindFlags: Int32)] = [
++            ("time-machine-preferences", "/Library/Preferences/com.apple.TimeMachine.plist", 0),
++            ("local-directory-node", "/private/var/db/dslocal/nodes/Default", O_DIRECTORY),
++            ("system-version-control", "/System/Library/CoreServices/SystemVersion.plist", 0),
++        ]
++        var outcomes: [String] = []
++        for candidate in candidates {
++            let fd = open(candidate.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | candidate.kindFlags)
++            let result: String
++            let code: Int32
++            if fd < 0 {
++                code = errno
++                result = code == EPERM ? "denied" : "indeterminate"
++            } else {
++                _ = close(fd)
++                code = 0
++                result = "opened"
++            }
++            outcomes.append("\(candidate.name)=\(result)(\(code))")
++        }
++        let summary = outcomes.joined(separator: " ")
++        log.notice("pid=\(getpid()) sample=\(sample) \(summary, privacy: .public)")
++    }
++    #endif
++
+     private static let packageLog = Logger(subsystem: "dev.sebastiano.remozio.macos.setup-controller", category: "package-bootstrap")
+ 
+     private static func reportPackageFailure(_ operation: PackageBootstrap.Operation, stage: PackageBootstrap.FailureStage,
+diff --git a/macos/app/Remozio.xcodeproj/project.pbxproj b/macos/app/Remozio.xcodeproj/project.pbxproj
+--- a/macos/app/Remozio.xcodeproj/project.pbxproj
++++ b/macos/app/Remozio.xcodeproj/project.pbxproj
+@@ -16,7 +16,7 @@
+   000000000000000000000231 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "App/PairingSheet.swift"; sourceTree = "<group>"; };
+   000000000000000000000001 = { isa = PBXProject; buildConfigurationList = 000000000000000000000002; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; knownRegions = (en, Base); mainGroup = 000000000000000000000003; productRefGroup = 000000000000000000000004; projectDirPath = ""; projectRoot = ""; packageReferences = (000000000000000000000030,); targets = (00000000000000000000000A, 000000000000000000000040, 000000000000000000000060, 000000000000000000000080, 0000000000000000000000A0, 0000000000000000000000C0, 0000000000000000000000E0, 000000000000000000000200,); };
+   000000000000000000000002 = { isa = XCConfigurationList; buildConfigurations = (000000000000000000000005, 000000000000000000000006,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+-  000000000000000000000003 = { isa = PBXGroup; children = (000000000000000000000275, 000000000000000000000273, 000000000000000000000271, 000000000000000000000251, 000000000000000000000240, 000000000000000000000231, 000000000000000000000205, 000000000000000000000220, 0000000000000000000000E5, 0000000000000000000000C5, 0000000000000000000000A5, 000000000000000000000085, 000000000000000000000086, 000000000000000000000087, 000000000000000000000065, 000000000000000000000066, 000000000000000000000045, 000000000000000000000028, 000000000000000000000029, 000000000000000000000034, 000000000000000000000036, 000000000000000000000004,); sourceTree = "<group>"; };
++  000000000000000000000003 = { isa = PBXGroup; children = (000000000000000000000275, 000000000000000000000273, 000000000000000000000271, 000000000000000000000251, 000000000000000000000240, 000000000000000000000231, 000000000000000000000205, 000000000000000000000225, 000000000000000000000220, 0000000000000000000000E5, 0000000000000000000000C5, 0000000000000000000000A5, 000000000000000000000085, 000000000000000000000086, 000000000000000000000087, 000000000000000000000065, 000000000000000000000066, 000000000000000000000045, 000000000000000000000028, 000000000000000000000029, 000000000000000000000034, 000000000000000000000036, 000000000000000000000004,); sourceTree = "<group>"; };
+   000000000000000000000004 = { isa = PBXGroup; children = (00000000000000000000000D, 000000000000000000000044, 000000000000000000000064, 000000000000000000000084, 0000000000000000000000A4, 0000000000000000000000C4, 0000000000000000000000E4, 000000000000000000000204,); name = Products; sourceTree = "<group>"; };
+   000000000000000000000005 = { isa = XCBuildConfiguration; name = Debug; buildSettings = { ARCHS = arm64; ONLY_ACTIVE_ARCH = NO; SDKROOT = macosx; MACOSX_DEPLOYMENT_TARGET = 26.0; SWIFT_VERSION = 6.0; CLANG_ENABLE_MODULES = YES; ENABLE_HARDENED_RUNTIME = YES; ENABLE_DEBUG_DYLIB = NO; OTHER_CODE_SIGN_FLAGS = "--options runtime"; COPY_PHASE_STRIP = NO; CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO; CODE_SIGN_IDENTITY = "-"; CODE_SIGN_STYLE = Manual; SWIFT_STRICT_CONCURRENCY = complete; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG; }; };
+   000000000000000000000006 = { isa = XCBuildConfiguration; name = Release; buildSettings = { ARCHS = arm64; ONLY_ACTIVE_ARCH = NO; SDKROOT = macosx; MACOSX_DEPLOYMENT_TARGET = 26.0; SWIFT_VERSION = 6.0; CLANG_ENABLE_MODULES = YES; ENABLE_HARDENED_RUNTIME = YES; ENABLE_DEBUG_DYLIB = NO; OTHER_CODE_SIGN_FLAGS = "--options runtime"; COPY_PHASE_STRIP = NO; CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO; CODE_SIGN_IDENTITY = "-"; CODE_SIGN_STYLE = Manual; SWIFT_STRICT_CONCURRENCY = complete; SWIFT_OPTIMIZATION_LEVEL = "-O"; }; };
+@@ -140,7 +140,7 @@
+   000000000000000000000203 = { isa = XCBuildConfiguration; name = Release; buildSettings = { PRODUCT_NAME = RemozioSetup; CREATE_INFOPLIST_SECTION_IN_BINARY = YES; INFOPLIST_FILE = Setup/Info.plist; OTHER_CODE_SIGN_FLAGS = "--options runtime --identifier $(PRODUCT_BUNDLE_IDENTIFIER)"; PRODUCT_BUNDLE_IDENTIFIER = dev.sebastiano.remozio.macos.setup-controller; SKIP_INSTALL = YES; }; };
+   000000000000000000000204 = { isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = RemozioSetup; sourceTree = BUILT_PRODUCTS_DIR; };
+   000000000000000000000205 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Setup/SetupMain.swift"; sourceTree = "<group>"; };
+-  000000000000000000000206 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (000000000000000000000207,); runOnlyForDeploymentPostprocessing = 0; };
++  000000000000000000000206 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (000000000000000000000207, 000000000000000000000226,); runOnlyForDeploymentPostprocessing = 0; };
+   000000000000000000000207 = { isa = PBXBuildFile; fileRef = 000000000000000000000205; };
+   000000000000000000000208 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (00000000000000000000020A,); runOnlyForDeploymentPostprocessing = 0; };
+   000000000000000000000209 = { isa = XCSwiftPackageProductDependency; package = 000000000000000000000030; productName = RemozioCore; };
+@@ -154,6 +154,8 @@
+   000000000000000000000222 = { isa = PBXCopyFilesBuildPhase; buildActionMask = 2147483647; dstPath = Contents/Library/LaunchDaemons; dstSubfolderSpec = 1; files = (000000000000000000000221,000000000000000000000224,); name = "Embed Service Registrations"; runOnlyForDeploymentPostprocessing = 0; };
+   000000000000000000000223 = { isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Authority/dev.sebastiano.remozio.macos.authority.plist"; sourceTree = "<group>"; };
+   000000000000000000000224 = { isa = PBXBuildFile; fileRef = 000000000000000000000223; };
++  000000000000000000000225 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Setup/SetupAuthorityExperiment.swift"; sourceTree = "<group>"; };
++  000000000000000000000226 = { isa = PBXBuildFile; fileRef = 000000000000000000000225; };
+   000000000000000000000260 = { isa = PBXShellScriptBuildPhase; alwaysOutOfDate = 1; buildActionMask = 2147483647; files = (); inputPaths = ("$(SRCROOT)/../../scripts/cloudflared_artifact.py", "$(SRCROOT)/../../third-party/cloudflared/pin.json", "$(SRCROOT)/../../third-party/cloudflared/LICENSE",); outputPaths = ("$(BUILT_PRODUCTS_DIR)/RemozioCloudflared",); name = "Prepare Pinned Connector"; shellPath = /bin/sh; shellScript = "python3 \"$SRCROOT/../../scripts/cloudflared_artifact.py\""; runOnlyForDeploymentPostprocessing = 0; };
+   000000000000000000000261 = { isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = RemozioCloudflared; sourceTree = BUILT_PRODUCTS_DIR; };
+   000000000000000000000262 = { isa = PBXCopyFilesBuildPhase; buildActionMask = 2147483647; dstPath = Contents/Helpers; dstSubfolderSpec = 1; files = (000000000000000000000263,); name = "Embed Pinned Connector"; runOnlyForDeploymentPostprocessing = 0; };
+diff --git a/scripts/check-macos-app.py b/scripts/check-macos-app.py
+--- a/scripts/check-macos-app.py
++++ b/scripts/check-macos-app.py
+@@ -34,8 +34,20 @@
+     inspect_built_app(configuration)
+ 
+ 
++def require_probe_free_bundle(app):
++    markers = (b"REMOZIO_SETUP_DS_AUTHORITY_PROOF", b"AttendedSetupDirectoryAuthorityProof",
++               b"REMOZIO_SETUP_FDA_READ_PROOF")
++    for item in app.rglob("*"):
++        if item.is_symlink() or not item.is_file():
++            continue
++        contents = item.read_bytes()
++        require(all(marker not in contents for marker in markers),
++                f"Directory authority proof marker in ordinary app bundle: {item.relative_to(app)}")
++
++
+ def inspect_built_app(configuration):
+     app = BUILD / f'DerivedData/Build/Products/{configuration}/Remozio.app'
++    require_probe_free_bundle(app)
+     if configuration == 'Release':
+         import_module('run-macos-release-signing-experiment').installable_fingerprint(app)
+     identity = 'dev.sebastiano.remozio.macos.debug' if configuration == 'Debug' else 'dev.sebastiano.remozio.macos'
+diff --git a/macos/app/Setup/SetupAuthorityExperiment.swift b/macos/app/Setup/SetupAuthorityExperiment.swift
+new file mode 100644
+--- /dev/null
++++ b/macos/app/Setup/SetupAuthorityExperiment.swift
+@@ -0,0 +1,205 @@
++#if REMOZIO_SETUP_DS_AUTHORITY_PROOF
++import Darwin
++import Foundation
++import OpenDirectory
++import OSLog
++import RemozioCore
++import Security
++
++/// One attested trial on an isolated Mac. The normal daemon has no entry point for this operation.
++enum AttendedSetupDirectoryAuthorityProof {
++    private static let log = Logger(subsystem: "dev.sebastiano.remozio.macos.setup-controller",
++        category: "REMOZIO_SETUP_DS_AUTHORITY_PROOF")
++    private static let number = "49997"
++    private static let hidden = "dsAttrTypeNative:IsHidden"
++    private static let groupMembership = [kODAttributeTypeGroupMembership, kODAttributeTypeGroupMembers, kODAttributeTypeNestedGroups]
++    private static let localNode = "/Local/Default"
++
++    private enum Failure: Error { case wrongLaunch, invalidIdentity, conflictingRecord, verificationFailed }
++
++    private enum Fixture: String, CaseIterable {
++        case user = "_rmdsproof_u_1141"
++        case group = "_rmdsproof_g_1141"
++
++        var id: String {
++            switch self {
++            case .user: return "A4B5AF24-6936-43DA-BE1E-5F7C9964AF38"
++            case .group: return "8F89532F-6979-47B0-8775-57A2D1A31A54"
++            }
++        }
++        var recordType: String { self == .user ? kODRecordTypeUsers : kODRecordTypeGroups }
++        var numericAttribute: String { self == .user ? kODAttributeTypeUniqueID : kODAttributeTypePrimaryGroupID }
++        var indexes: [(String, String)] {
++            [(kODAttributeTypeRecordName, rawValue), (numericAttribute, AttendedSetupDirectoryAuthorityProof.number), (kODAttributeTypeGUID, id)]
++        }
++        var identityAttributes: [String] { indexes.map { $0.0 } }
++        var policyAttributes: [String] {
++            if self == .group { return AttendedSetupDirectoryAuthorityProof.groupMembership }
++            return [kODAttributeTypePrimaryGroupID, kODAttributeTypeUserShell, kODAttributeTypeNFSHomeDirectory,
++                    kODAttributeTypeAuthenticationAuthority, AttendedSetupDirectoryAuthorityProof.hidden]
++        }
++    }
++
++    static func run(checkCancellation: () throws -> Void) throws {
++        let attempt: ProtectedSetupDirectory
++        let writer: ODNode
++        do {
++            guard getuid() == 0, geteuid() == 0, getppid() == 1 else { throw Failure.wrongLaunch }
++            try checkCancellation()
++            try recordSigningIdentity()
++            writer = try ODNode(session: ODSession.default(), name: localNode)
++            attempt = try ProtectedSetupDirectory.createOrOpen(path: MachineBootstrap.machineDirectory + "/DirectoryAuthorityProof1141")
++        } catch {
++            reportFailure("initialize", error)
++            throw error
++        }
++        defer { attempt.close() }
++        guard attempt.created else { return }
++        log.notice("begin uid=\(getuid()) euid=\(geteuid()) pid=\(getpid()) ppid=\(getppid()) number=\(number, privacy: .public) user=\(Fixture.user.rawValue, privacy: .public) userUUID=\(Fixture.user.id, privacy: .public) group=\(Fixture.group.rawValue, privacy: .public) groupUUID=\(Fixture.group.id, privacy: .public)")
++
++        var attempted: [Fixture] = []
++        var failure: Error?
++        var phase = "preflight"
++        do {
++            try requirePairAbsent()
++            log.notice("preflight verified absent")
++            phase = "create-group"
++            try checkCancellation()
++            attempted.append(.group)
++            _ = try writer.createRecord(withRecordType: Fixture.group.recordType, name: Fixture.group.rawValue, attributes: [
++                kODAttributeTypeGUID: [Fixture.group.id], kODAttributeTypePrimaryGroupID: [number],
++                kODAttributeTypePassword: ["*"]])
++            phase = "verify-group"
++            guard try inspect(.group) else { throw Failure.verificationFailed }
++            log.notice("group created and independently verified")
++            phase = "create-user"
++            try checkCancellation()
++            guard try !inspect(.user) else { throw Failure.conflictingRecord }
++            attempted.append(.user)
++            _ = try writer.createRecord(withRecordType: Fixture.user.recordType, name: Fixture.user.rawValue, attributes: [
++                kODAttributeTypeGUID: [Fixture.user.id], kODAttributeTypeUniqueID: [number], kODAttributeTypePrimaryGroupID: [number],
++                kODAttributeTypeUserShell: ["/usr/bin/false"], kODAttributeTypeNFSHomeDirectory: ["/var/empty"],
++                kODAttributeTypeAuthenticationAuthority: [";DisabledUser;"], kODAttributeTypePassword: ["*"], hidden: ["1"]])
++            phase = "verify-user"
++            guard try inspect(.user) else { throw Failure.verificationFailed }
++            log.notice("user created and independently verified")
++        } catch {
++            failure = error
++            reportFailure(phase, error)
++        }
++
++        // Try cleanup even after a partial create. A conflicting identity is left for the operator to inspect.
++        for fixture in attempted.reversed() {
++            do {
++                if fixture == .group {
++                    guard try !inspect(.user) else { throw Failure.conflictingRecord }
++                    try requireUnusedGroupNumber()
++                }
++                guard try inspect(fixture) else { continue }
++                let record = try writer.record(withRecordType: fixture.recordType, name: fixture.rawValue,
++                    attributes: fixture.identityAttributes + fixture.policyAttributes)
++                try requireExact(record, fixture)
++                try record.delete()
++                guard try !inspect(fixture) else { throw Failure.verificationFailed }
++                log.notice("delete verified absent name=\(fixture.rawValue, privacy: .public)")
++            } catch {
++                if failure == nil { failure = error }
++                reportFailure("delete-and-verify-" + fixture.rawValue, error)
++            }
++        }
++        do { try requirePairAbsent() }
++        catch {
++            if failure == nil { failure = error }
++            reportFailure("verify-final-absence", error)
++        }
++        if let failure { throw failure }
++        log.notice("complete both records verified absent")
++    }
++
++    private static func requirePairAbsent() throws {
++        for name in [localNode, "/Search"] {
++            let reader = try ODNode(session: ODSession.default(), name: name)
++            for fixture in Fixture.allCases {
++                let other = fixture == .user ? Fixture.group : Fixture.user
++                for (attribute, value) in fixture.indexes + [(kODAttributeTypeGUID, other.id)] {
++                    guard try query(reader, fixture.recordType, attribute, value, attributes: []).isEmpty else {
++                        throw Failure.conflictingRecord
++                    }
++                }
++            }
++        }
++        try requireUnusedGroupNumber()
++    }
++
++    private static func requireUnusedGroupNumber() throws {
++        let reader = try ODNode(session: ODSession.default(), name: "/Search")
++        guard try query(reader, Fixture.user.recordType, kODAttributeTypePrimaryGroupID, number, attributes: []).isEmpty else {
++            throw Failure.conflictingRecord
++        }
++    }
++
++    private static func inspect(_ fixture: Fixture) throws -> Bool {
++        let reader = try ODNode(session: ODSession.default(), name: localNode)
++        let rows = try fixture.indexes.map { try query(reader, fixture.recordType, $0.0, $0.1,
++            attributes: fixture.identityAttributes + fixture.policyAttributes) }
++        if rows.allSatisfy(\.isEmpty) { return false }
++        for records in rows {
++            guard records.count == 1 else { throw Failure.conflictingRecord }
++            try requireExact(records[0], fixture)
++        }
++        return true
++    }
++
++    private static func query(_ node: ODNode, _ type: String, _ attribute: String, _ value: String,
++                              attributes: [String]) throws -> [ODRecord] {
++        let query = try ODQuery(node: node, forRecordTypes: type, attribute: attribute, matchType: ODMatchType(kODMatchEqualTo),
++            queryValues: value, returnAttributes: attributes, maximumResults: 2)
++        guard let rows = try query.resultsAllowingPartial(false) as? [ODRecord] else { throw Failure.verificationFailed }
++        return rows
++    }
++
++    private static func requireExact(_ record: ODRecord, _ fixture: Fixture) throws {
++        guard record.recordType == fixture.recordType, record.recordName == fixture.rawValue,
++              let values = try record.recordDetails(forAttributes: fixture.identityAttributes + fixture.policyAttributes) as? [String: [String]] else {
++            throw Failure.conflictingRecord
++        }
++        for (attribute, expected) in fixture.indexes {
++            guard values[attribute] == [expected] else { throw Failure.conflictingRecord }
++        }
++        if fixture == .group {
++            guard groupMembership.allSatisfy({ (values[$0] ?? []).isEmpty }) else { throw Failure.conflictingRecord }
++        } else {
++            guard values[kODAttributeTypePrimaryGroupID] == [number], values[kODAttributeTypeUserShell] == ["/usr/bin/false"],
++                  values[kODAttributeTypeNFSHomeDirectory] == ["/var/empty"], values[hidden] == ["1"],
++                  let authority = values[kODAttributeTypeAuthenticationAuthority], authority.count == 1,
++                  authority[0].hasPrefix(";DisabledUser;") else { throw Failure.conflictingRecord }
++        }
++    }
++
++    private static func recordSigningIdentity() throws {
++        func check(_ status: OSStatus) throws {
++            if status != errSecSuccess { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
++        }
++        var code: SecCode?, fixed: SecStaticCode?, path: CFURL?, information: CFDictionary?
++        try check(SecCodeCopySelf([], &code))
++        guard let code else { throw Failure.invalidIdentity }
++        try check(SecCodeCopyStaticCode(code, [], &fixed))
++        guard let fixed else { throw Failure.invalidIdentity }
++        try check(SecCodeCopyPath(fixed, [], &path))
++        try check(SecCodeCopySigningInformation(fixed, SecCSFlags(rawValue: kSecCSSigningInformation), &information))
++        guard let path, (path as URL).path == MachineBootstrap.bundlePath + "/" + AdministrativeSetupConfiguration.executablePath,
++              let fields = information as? [String: Any],
++              let identifier = fields[kSecCodeInfoIdentifier as String] as? String,
++              identifier == "dev.sebastiano.remozio.macos.setup-controller",
++              let team = fields[kSecCodeInfoTeamIdentifier as String] as? String, team.utf8.count == 10,
++              let hash = fields[kSecCodeInfoUnique as String] as? Data, hash.count == 20 else { throw Failure.invalidIdentity }
++        let cdhash = hash.map { String(format: "%02x", $0) }.joined()
++        log.notice("signed process pid=\(getpid()) identifier=\(identifier, privacy: .public) team=\(team, privacy: .public) cdhash=\(cdhash, privacy: .public)")
++    }
++
++    private static func reportFailure(_ phase: String, _ error: Error) {
++        let value = error as NSError
++        log.error("failed phase=\(phase, privacy: .public) domain=\(value.domain, privacy: .public) code=\(value.code)")
++    }
++}
++#endif
+diff --git a/tests/test_macos_app_proof_exclusion.py b/tests/test_macos_app_proof_exclusion.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_macos_app_proof_exclusion.py
+@@ -0,0 +1,42 @@
++import importlib.util
++from pathlib import Path
++import sys
++import tempfile
++import unittest
++
++SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
++sys.path.insert(0, str(SCRIPTS))
++spec = importlib.util.spec_from_file_location("macos_app_check", SCRIPTS / "check-macos-app.py")
++APP_CHECK = importlib.util.module_from_spec(spec)
++spec.loader.exec_module(APP_CHECK)
++
++
++class DirectoryAuthorityProofExclusionTests(unittest.TestCase):
++    def setUp(self):
++        directory = tempfile.TemporaryDirectory()
++        self.addCleanup(directory.cleanup)
++        self.app = Path(directory.name) / "Remozio.app"
++        self.daemon = self.app / "Contents/Library/LaunchServices/RemozioSetup"
++        self.daemon.parent.mkdir(parents=True)
++
++    def test_accepts_ordinary_bundle(self):
++        self.daemon.write_bytes(b"ordinary setup executable")
++        APP_CHECK.require_probe_free_bundle(self.app)
++
++    def test_rejects_proof_flag_in_setup(self):
++        self.daemon.write_bytes(b"executable\x00REMOZIO_SETUP_DS_AUTHORITY_PROOF\x00")
++        with self.assertRaisesRegex(RuntimeError, r"proof marker.*RemozioSetup"):
++            APP_CHECK.require_probe_free_bundle(self.app)
++
++    def test_rejects_proof_symbol_elsewhere_in_bundle(self):
++        self.daemon.write_bytes(b"ordinary setup executable")
++        resource = self.app / "Contents/Resources/payload"
++        resource.parent.mkdir()
++        resource.write_bytes(b"$s12RemozioSetup36AttendedSetupDirectoryAuthorityProofO")
++        with self.assertRaisesRegex(RuntimeError, r"proof marker.*payload"):
++            APP_CHECK.require_probe_free_bundle(self.app)
++
++    def test_rejects_full_disk_access_proof_flag_in_setup(self):
++        self.daemon.write_bytes(b"executable\x00REMOZIO_SETUP_FDA_READ_PROOF\x00")
++        with self.assertRaisesRegex(RuntimeError, r"proof marker.*RemozioSetup"):
++            APP_CHECK.require_probe_free_bundle(self.app)
