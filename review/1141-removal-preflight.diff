@@ -1,0 +1,183 @@
+diff --git a/macos/core/Sources/RemozioCore/UninstallRemovalPermission.swift b/macos/core/Sources/RemozioCore/UninstallRemovalPermission.swift
+new file mode 100644
+--- /dev/null
++++ b/macos/core/Sources/RemozioCore/UninstallRemovalPermission.swift
+@@ -0,0 +1,18 @@
++import Darwin
++
++enum UninstallRemovalPermission: Error, Equatable {
++    case fullDiskAccessDenied
++    case fullDiskAccessIndeterminate
++
++    /// A signed Setup daemon correlated this read-only open with Open Directory deletion in the macOS 26.6.2 VM.
++    /// The caller checks again before each removal effect. Deletion can still report a permission error.
++    static func requireFullDiskAccess() throws {
++        let descriptor = open("/Library/Preferences/com.apple.TimeMachine.plist",
++            O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
++        guard descriptor >= 0 else {
++            let code = errno
++            throw code == EPERM ? Self.fullDiskAccessDenied : Self.fullDiskAccessIndeterminate
++        }
++        _ = close(descriptor)
++    }
++}
+diff --git a/macos/core/Sources/RemozioCore/UninstallDrainCoordinator.swift b/macos/core/Sources/RemozioCore/UninstallDrainCoordinator.swift
+--- a/macos/core/Sources/RemozioCore/UninstallDrainCoordinator.swift
++++ b/macos/core/Sources/RemozioCore/UninstallDrainCoordinator.swift
+@@ -81,11 +81,13 @@
+     private let expected: PreparationFileIdentity
+     private let admission: UpdateActivationAdmission
+     private let capture: () throws -> UninstallPreview
++    private let requireRemovalPermission: () throws -> Void
+ 
+     private init(journal: UninstallDrainJournal, placement: ReleaseDestinationLease, expected: PreparationFileIdentity,
+-                 admission: UpdateActivationAdmission, capture: @escaping () throws -> UninstallPreview) {
++                 admission: UpdateActivationAdmission, requireRemovalPermission: @escaping () throws -> Void,
++                 capture: @escaping () throws -> UninstallPreview) {
+         self.journal = journal; self.placement = placement; self.expected = expected
+-        self.admission = admission; self.capture = capture
++        self.admission = admission; self.requireRemovalPermission = requireRemovalPermission; self.capture = capture
+     }
+ 
+     static func open(configuration: AdministrativeSetupConfiguration) throws -> Self {
+@@ -118,7 +120,7 @@
+         let placement = try ReleaseDestinationLease.acquire(path: path)
+         let admission = try UpdateActivationAdmission.open(machineDirectory: path, expected: expected)
+         return .init(journal: .init(directory: directory, owner: 0), placement: placement, expected: expected,
+-            admission: admission, capture: {
++            admission: admission, requireRemovalPermission: UninstallRemovalPermission.requireFullDiskAccess, capture: {
+                 let current = try AdministrativeSetupConfiguration.load(path: AdministrativeSetupConfiguration.startupPath)
+                 guard current.canonicalBytes == configuration.canonicalBytes, try registration() == expected else {
+                     throw UninstallDrainError.wrongInstallation
+@@ -189,6 +191,7 @@
+ 
+     // Ordinary-owner tests can drive consent checks but cannot mint a native caller or use the installed store.
+     static func openOwned(anchor: String, relativeDirectory: String, expected: PreparationFileIdentity,
++                          requireRemovalPermission: @escaping () throws -> Void = {},
+                           capture: @escaping () throws -> UninstallPreview) throws -> Self {
+         try RuntimeMaintenanceOwnedControl.require()
+         let owner = getuid()
+@@ -198,7 +201,7 @@
+         let admission = try UpdateActivationAdmission(anchor: anchor, relativeDirectory: relativeDirectory,
+             owner: owner, expected: expected)
+         return .init(journal: .init(directory: journal, owner: owner), placement: placement, expected: expected,
+-            admission: admission, capture: capture)
++            admission: admission, requireRemovalPermission: requireRemovalPermission, capture: capture)
+     }
+ 
+     func offerOwned(observe: @escaping () throws -> Caller,
+@@ -218,6 +221,7 @@
+         guard try journal.read() == nil else { throw UninstallDrainError.alreadyStarted }
+         let before = try observe()
+         try before.requireConsoleUser()
++        try requireRemovalPermission()
+         let preview = try capture()
+         let offer = try Offer(coordinator: id, preview: preview, observe: observe, now: now)
+         guard offer.caller == before else { throw UninstallDrainError.wrongPeer }
+@@ -226,6 +230,7 @@
+ 
+     private func begin(_ request: UninstallDrainRequest, offer: Offer, authorize: () throws -> Void) throws -> Session {
+         try offer.consume(request, coordinator: id)
++        try requireRemovalPermission()
+         let record = try UninstallDrainRecord(phase: .admissionClosed, preview: offer.preview, admission: expected,
+             initiatingOwner: offer.caller.owner)
+         let drain = try admission.beginUninstallDrain()
+@@ -235,7 +240,10 @@
+             try offer.requireCurrent()
+             try drain.validateMachineBoundary(directory: placement, expected: expected)
+         }
+-        try journal.append(record, verifying: verify, beforePublication: authorize)
++        try journal.append(record, verifying: verify, beforePublication: {
++            try authorize()
++            try requireRemovalPermission()
++        })
+         return Session(coordinator: self, initial: record, drain: drain, initiatingCaller: offer.caller)
+     }
+ 
+diff --git a/macos/core/Sources/RemozioCore/SetupUninstallWire.swift b/macos/core/Sources/RemozioCore/SetupUninstallWire.swift
+--- a/macos/core/Sources/RemozioCore/SetupUninstallWire.swift
++++ b/macos/core/Sources/RemozioCore/SetupUninstallWire.swift
+@@ -18,6 +18,8 @@
+     case invalidRequest = 5
+     case alreadyStarted = 6
+     case unavailable = 7
++    case fullDiskAccessDenied = 8
++    case fullDiskAccessIndeterminate = 9
+ 
+     /// Decode the bounded failure payload from an authenticated Setup reply.
+     public static func decode(_ bytes: Data) throws -> Self {
+@@ -35,6 +37,8 @@
+         case UninstallDrainError.invalidOffer: self = .invalidOffer
+         case AdministrativeSetupChannelError.invalidMessage, is CBORError: self = .invalidRequest
+         case UninstallDrainError.alreadyStarted: self = .alreadyStarted
++        case UninstallRemovalPermission.fullDiskAccessDenied: self = .fullDiskAccessDenied
++        case UninstallRemovalPermission.fullDiskAccessIndeterminate: self = .fullDiskAccessIndeterminate
+         default: self = .unavailable
+         }
+     }
+diff --git a/macos/core/Tests/RemozioCoreTests/UninstallDrainTests.swift b/macos/core/Tests/RemozioCoreTests/UninstallDrainTests.swift
+--- a/macos/core/Tests/RemozioCoreTests/UninstallDrainTests.swift
++++ b/macos/core/Tests/RemozioCoreTests/UninstallDrainTests.swift
+@@ -36,6 +36,62 @@
+         let token = try f.open().acquireAdmission()
+         try token.validate()
+         token.close()
++    }
++
++    func testMissingFullDiskAccessRefusesOfferWithoutCapturingPreview() throws {
++        for failure in [UninstallRemovalPermission.fullDiskAccessDenied, .fullDiskAccessIndeterminate] {
++            let f = try UpdateAdmissionTestFixture(), peer = caller()
++            let host = try UninstallDrainCoordinator.openOwned(anchor: f.activity.root.path, relativeDirectory: "Machine",
++                expected: f.identity, requireRemovalPermission: { throw failure }, capture: {
++                    XCTFail("Captured an uninstall preview for a removal offer without Full Disk Access")
++                    return self.preview()
++                })
++            XCTAssertThrowsError(try host.offerOwned(observe: { peer })) {
++                XCTAssertEqual($0 as? UninstallRemovalPermission, failure)
++            }
++            try requireAdmissionOpen(f)
++            XCTAssertFalse(FileManager.default.fileExists(atPath: recordPath(f, .admissionClosed).path))
++        }
++    }
++
++    func testFullDiskAccessRevocationBeforeBeginLeavesAdmissionOpen() throws {
++        let f = try UpdateAdmissionTestFixture(), peer = caller()
++        var granted = true
++        let host = try UninstallDrainCoordinator.openOwned(anchor: f.activity.root.path, relativeDirectory: "Machine",
++            expected: f.identity, requireRemovalPermission: {
++                if !granted { throw UninstallRemovalPermission.fullDiskAccessDenied }
++            }, capture: { self.preview() })
++        let offer = try host.offerOwned(observe: { peer })
++        granted = false
++        XCTAssertThrowsError(try host.beginOwned(offer.request, offer: offer) { XCTFail("Imported authorization after revocation") }) {
++            XCTAssertEqual($0 as? UninstallRemovalPermission, .fullDiskAccessDenied)
++        }
++        try requireAdmissionOpen(f)
++        XCTAssertFalse(FileManager.default.fileExists(atPath: recordPath(f, .admissionClosed).path))
++    }
++
++    func testFullDiskAccessRevocationDuringAuthorizationLeavesNoRetainedDrain() throws {
++        let f = try UpdateAdmissionTestFixture(), peer = caller()
++        var granted = true
++        let host = try UninstallDrainCoordinator.openOwned(anchor: f.activity.root.path, relativeDirectory: "Machine",
++            expected: f.identity, requireRemovalPermission: {
++                if !granted { throw UninstallRemovalPermission.fullDiskAccessDenied }
++            }, capture: { self.preview() })
++        let offer = try host.offerOwned(observe: { peer })
++        XCTAssertThrowsError(try host.beginOwned(offer.request, offer: offer) { granted = false }) {
++            XCTAssertEqual($0 as? UninstallRemovalPermission, .fullDiskAccessDenied)
++        }
++        try requireAdmissionOpen(f)
++        XCTAssertFalse(FileManager.default.fileExists(atPath: recordPath(f, .admissionClosed).path))
++    }
++
++    func testFullDiskAccessFailuresHaveDistinctWireResults() throws {
++        let denied = SetupUninstallReplyError(UninstallRemovalPermission.fullDiskAccessDenied)
++        let indeterminate = SetupUninstallReplyError(UninstallRemovalPermission.fullDiskAccessIndeterminate)
++        XCTAssertEqual(denied, .fullDiskAccessDenied)
++        XCTAssertEqual(indeterminate, .fullDiskAccessIndeterminate)
++        XCTAssertEqual(try SetupUninstallReplyError.decode(SetupUninstallWire.failure(denied)), denied)
++        XCTAssertEqual(try SetupUninstallReplyError.decode(SetupUninstallWire.failure(indeterminate)), indeterminate)
+     }
+ 
+     func testPreviewCommitmentPinsRevisionAndBundleIdentity() throws {
