@@ -1,0 +1,1584 @@
+diff --git a/macos/core/Sources/RemozioCore/AdministrativeSetupPublication.swift b/macos/core/Sources/RemozioCore/AdministrativeSetupPublication.swift
+--- a/macos/core/Sources/RemozioCore/AdministrativeSetupPublication.swift
++++ b/macos/core/Sources/RemozioCore/AdministrativeSetupPublication.swift
+@@ -50,6 +50,7 @@
+         case startup, bootstrapIntent, bootstrapCompletion
+         case maintenanceCloseMarker, pairingColdDisableIntent
+         case uninstallDrain(UninstallDrainRecord.Phase), uninstallFenceLock
++        case uninstallRemovalPlan, uninstallRemovalStep(index: Int, completed: Bool)
+         case auditUpgradeStartupFence
+         case auditUpgradeMaterial(intentID: Data)
+         case auditUpgradeGraph(intentID: Data, contentDigest: Data)
+@@ -81,6 +82,9 @@
+             case .maintenanceCloseMarker: AuthorityMaintenanceCloseMarker.fileName
+             case .uninstallDrain(let phase): phase.fileName
+             case .uninstallFenceLock: UninstallDrainJournal.fenceLockName
++            case .uninstallRemovalPlan: UninstallRemovalJournal.planName
++            case .uninstallRemovalStep(let index, let completed):
++                UninstallRemovalJournal.stepName(index: index, completed: completed)
+             case .pairingColdDisableIntent: PairingColdDisableIntent.fileName
+             case .phoneRepairNotice(let phone, let epoch):
+                 "phone-repair-" + LowercaseHexadecimal.encode(phone) + "-" + LowercaseHexadecimal.encode(epoch) + ".cbor"
+@@ -117,6 +121,7 @@
+         var maximumBytes: Int {
+             if case .auditUpgradeGraph = self { return RuntimeAuditUpgradeGraph.maximumBytes }
+             if case .phoneRepairNotice = self { return PhoneRepairNoticeFrame.maximumBytes }
++            if case .uninstallRemovalPlan = self { return UninstallRemovalPlan.maximumBytes }
+             return ProtectedServiceConfiguration.maximumBytes
+         }
+         var mode: mode_t {
+@@ -146,6 +151,11 @@
+         func validate() throws {
+             let uid: uid_t
+             switch self {
++            case .uninstallRemovalStep(let index, _):
++                guard (0..<UninstallRemovalPlan.maximumEffects).contains(index) else {
++                    throw AdministrativeSetupPublicationError.invalidArtifact
++                }
++                return
+             case .phoneRepairNotice(let phone, let epoch):
+                 guard phone.count == 16, epoch.count == 16 else { throw AdministrativeSetupPublicationError.invalidArtifact }
+                 return
+@@ -613,6 +623,33 @@
+         return try directory.withDirectory(read)
+     }
+ 
++    static func removeUninstallJobPlist(_ retained: ProtectedServiceConfiguration.IdentityRead, accountID: Data,
++                                       role: AuthorityCodeRole, directory: ProtectedSetupDirectory,
++                                       verify: () throws -> Void) throws {
++        guard getuid() == 0, geteuid() == 0, directory.path == InstalledAccountJobManifest.directory else {
++            throw JournalLeaseError.unsafeMetadata
++        }
++        let file = File.accountJob(accountID: accountID, role: role)
++        try file.validate()
++        try directory.withSharedDirectory { parent in
++            try verify()
++            let descriptor = openat(parent, file.name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
++            guard descriptor >= 0 else { throw JournalLeaseError.system(errno) }
++            defer { _ = close(descriptor) }
++            try validateNamedFile(fd: descriptor, parent: parent, name: file.name, bytes: retained.bytes,
++                owner: 0, mode: file.mode, group: nil)
++            var held = stat()
++            guard fstat(descriptor, &held) == 0 else { throw JournalLeaseError.system(errno) }
++            guard PreparationFileIdentity(device: UInt32(bitPattern: held.st_dev), inode: held.st_ino)
++                    == retained.identity else { throw JournalLeaseError.identityChanged }
++            try verify()
++            try validateNamedFile(fd: descriptor, parent: parent, name: file.name, bytes: retained.bytes,
++                owner: 0, mode: file.mode, group: nil)
++            guard unlinkat(parent, file.name, 0) == 0, fsync(parent) == 0 else { throw JournalLeaseError.system(errno) }
++            try verify()
++        }
++    }
++
+     /// Remove only one exact uninstall record while the caller retains machine exclusion.
+     static func removeUninstallDrain(_ record: UninstallDrainRecord, directory: ProtectedSetupDirectory,
+                                     owner: uid_t, verify: () throws -> Void) throws {
+diff --git a/macos/core/Sources/RemozioCore/BoundedNativeCommand.swift b/macos/core/Sources/RemozioCore/BoundedNativeCommand.swift
+--- a/macos/core/Sources/RemozioCore/BoundedNativeCommand.swift
++++ b/macos/core/Sources/RemozioCore/BoundedNativeCommand.swift
+@@ -8,9 +8,11 @@
+     struct Result { let exitCode: Int32; let output: Data; let errorOutput: Data }
+     static func run(executable: String, arguments: [String], timeoutMilliseconds: UInt64 = 10_000,
+                     maximumOutputBytes: Int = 65_536) throws -> Result {
++        // launchctl dumpstate is the non-targeted observation for a user domain. Its output stays bounded and unlogged.
++        let outputLimit = executable == "/bin/launchctl" && arguments == ["dumpstate"] ? 16 * 1024 * 1024 : 65_536
+         guard executable.hasPrefix("/"), executable.utf8.count < Int(PATH_MAX), !executable.utf8.contains(0),
+               arguments.count <= 32, arguments.allSatisfy({ $0.utf8.count < 4096 && !$0.utf8.contains(0) }),
+-              (10...30_000).contains(timeoutMilliseconds), (1...65_536).contains(maximumOutputBytes) else { throw Failure.invalidConfiguration }
++              (10...30_000).contains(timeoutMilliseconds), (1...outputLimit).contains(maximumOutputBytes) else { throw Failure.invalidConfiguration }
+         func pipe() throws -> [Int32] {
+             var fds: [Int32] = [-1, -1]
+             guard Darwin.pipe(&fds) == 0 else { throw Failure.system(errno) }
+diff --git a/macos/core/Sources/RemozioCore/NativeServiceAccountDirectory.swift b/macos/core/Sources/RemozioCore/NativeServiceAccountDirectory.swift
+--- a/macos/core/Sources/RemozioCore/NativeServiceAccountDirectory.swift
++++ b/macos/core/Sources/RemozioCore/NativeServiceAccountDirectory.swift
+@@ -104,7 +104,65 @@
+         try DedicatedServiceAccount.rejectAdministrators(uid: claim.number)
+         guard try reader.state(claim: claim, kind: .user) == .retained else { throw ServiceAccountProvisioningError.conflictingRecord }
+     }
++    func removalState(_ claim: ServiceAccountClaim, kind: ServiceDirectoryKind,
++                      wasPresent: Bool) throws -> UninstallRemovalExecution.TargetState {
++        try requireClaim(claim)
++        if try reader.state(claim: claim, kind: kind) == .absent {
++            switch kind {
++            case .user:
++                guard try user(.name(claim.name)) == nil, try user(.number(claim.number)) == nil else {
++                    throw ServiceAccountProvisioningError.conflictingRecord
++                }
++            case .group:
++                guard try group(.name(claim.name)) == nil, try group(.number(claim.number)) == nil else {
++                    throw ServiceAccountProvisioningError.conflictingRecord
++                }
++            }
++            return .absent
++        }
++        guard wasPresent else { throw ServiceAccountProvisioningError.conflictingRecord }
++        switch kind {
++        case .user:
++            try validateUser(claim, ownerUID: ownerUID)
++        case .group:
++            try validateGroup(claim)
++            try requireNoPrimaryGroupUsers(claim)
++        }
++        return .exact
++    }
++
++    /// The caller rechecks its live scope, permission and process absence at the deletion boundary.
++    func removeForUninstall(_ claim: ServiceAccountClaim, kind: ServiceDirectoryKind, wasPresent: Bool,
++                            verifyForDeletion: () throws -> Void) throws {
++        guard try removalState(claim, kind: kind, wasPresent: wasPresent) == .exact else { return }
++        let numeric = kind == .user ? kODAttributeTypeUniqueID : kODAttributeTypePrimaryGroupID
++        try verifyForDeletion()
++        guard try removalState(claim, kind: kind, wasPresent: wasPresent) == .exact else { return }
++        let record = try checkedRecord(claim, kind: kind,
++            attributes: [numeric, kODAttributeTypeGUID, kODAttributeTypeRecordName]).record
++        // Keep the native error so the removal worker can distinguish a denied delete from a lost reply.
++        try record.delete()
++        guard try removalState(claim, kind: kind, wasPresent: wasPresent) == .absent else {
++            throw ServiceAccountProvisioningError.conflictingRecord
++        }
++    }
++
++    private func requireNoPrimaryGroupUsers(_ claim: ServiceAccountClaim) throws {
++        let search = try ODNode(session: ODSession.default(), name: "/Search")
++        let query = try ODQuery(node: search, forRecordTypes: kODRecordTypeUsers,
++            attribute: kODAttributeTypePrimaryGroupID, matchType: ODMatchType(kODMatchEqualTo),
++            queryValues: String(claim.number), returnAttributes: [], maximumResults: 1)
++        guard let users = try query.resultsAllowingPartial(false) as? [ODRecord], users.isEmpty else {
++            throw ServiceAccountProvisioningError.conflictingRecord
++        }
++    }
++
+     private func details(_ claim: ServiceAccountClaim, kind: ServiceDirectoryKind, attributes: [String]) throws -> [String: [String]] {
++        try checkedRecord(claim, kind: kind, attributes: attributes).values
++    }
++
++    private func checkedRecord(_ claim: ServiceAccountClaim, kind: ServiceDirectoryKind, attributes: [String]) throws
++        -> (record: ODRecord, values: [String: [String]]) {
+         // Read authentication policy only after all public indexes match this retained record claim.
+         guard try reader.state(claim: claim, kind: kind) == .retained else { throw ServiceAccountProvisioningError.conflictingRecord }
+         let record: ODRecord
+@@ -122,7 +180,7 @@
+         let observed = try ServiceDirectoryRecord.decode(numbers: values[numeric] ?? [], ids: values[kODAttributeTypeGUID] ?? [],
+             names: values[kODAttributeTypeRecordName] ?? [])
+         guard observed.matches(claim, kind: kind) else { throw ServiceAccountProvisioningError.conflictingRecord }
+-        return values
++        return (record, values)
+     }
+     private enum Index { case name(String), number(UInt32) }
+     private struct User: Equatable { let number: UInt32; let group: UInt32; let name: String; let shell: String }
+diff --git a/macos/core/Sources/RemozioCore/ProtectedServiceConfiguration.swift b/macos/core/Sources/RemozioCore/ProtectedServiceConfiguration.swift
+--- a/macos/core/Sources/RemozioCore/ProtectedServiceConfiguration.swift
++++ b/macos/core/Sources/RemozioCore/ProtectedServiceConfiguration.swift
+@@ -46,6 +46,11 @@
+         try readRecord(anchor: anchor, relativePath: relativePath, owner: owner,
+             privateFile: true, ancestorOwner: ancestorOwner, allowMissingLeaf: true)
+     }
++    static func readOptionalUninstallPlan(anchor: String, owner: uid_t) throws -> Data? {
++        try readRecord(anchor: anchor, relativePath: UninstallRemovalJournal.planName, owner: owner,
++            privateFile: true, ancestorOwner: nil, allowMissingLeaf: true, byteLimit: UninstallRemovalPlan.maximumBytes)
++    }
++
+     /// Reads a service-owned private file under Root-owned ancestors. The interactive account cannot select an anchor.
+     static func readServicePrivate(path: String, serviceUID: uid_t) throws -> Data {
+         guard serviceUID > 0, serviceUID < UInt32.max, getuid() == serviceUID, geteuid() == serviceUID else {
+diff --git a/macos/core/Sources/RemozioCore/SetupUninstallWire.swift b/macos/core/Sources/RemozioCore/SetupUninstallWire.swift
+--- a/macos/core/Sources/RemozioCore/SetupUninstallWire.swift
++++ b/macos/core/Sources/RemozioCore/SetupUninstallWire.swift
+@@ -18,6 +18,9 @@
+     case invalidRequest = 5
+     case alreadyStarted = 6
+     case unavailable = 7
++    case fullDiskAccessDenied = 8
++    case fullDiskAccessIndeterminate = 9
++    case fullDiskAccessProbeUnavailable = 10
+ 
+     /// Decode the bounded failure payload from an authenticated Setup reply.
+     public static func decode(_ bytes: Data) throws -> Self {
+@@ -35,6 +38,9 @@
+         case UninstallDrainError.invalidOffer: self = .invalidOffer
+         case AdministrativeSetupChannelError.invalidMessage, is CBORError: self = .invalidRequest
+         case UninstallDrainError.alreadyStarted: self = .alreadyStarted
++        case UninstallRemovalPermission.fullDiskAccessDenied: self = .fullDiskAccessDenied
++        case UninstallRemovalPermission.fullDiskAccessIndeterminate: self = .fullDiskAccessIndeterminate
++        case UninstallRemovalPermission.fullDiskAccessProbeUnavailable: self = .fullDiskAccessProbeUnavailable
+         default: self = .unavailable
+         }
+     }
+diff --git a/macos/core/Sources/RemozioCore/UninstallDrainCoordinator.swift b/macos/core/Sources/RemozioCore/UninstallDrainCoordinator.swift
+--- a/macos/core/Sources/RemozioCore/UninstallDrainCoordinator.swift
++++ b/macos/core/Sources/RemozioCore/UninstallDrainCoordinator.swift
+@@ -81,11 +81,16 @@
+     private let expected: PreparationFileIdentity
+     private let admission: UpdateActivationAdmission
+     private let capture: () throws -> UninstallPreview
++    private let requireRemovalPermission: () throws -> Void
++    private let verifyInstalledScope: (UninstallDrainRecord) throws -> Void
+ 
+     private init(journal: UninstallDrainJournal, placement: ReleaseDestinationLease, expected: PreparationFileIdentity,
+-                 admission: UpdateActivationAdmission, capture: @escaping () throws -> UninstallPreview) {
++                 admission: UpdateActivationAdmission, requireRemovalPermission: @escaping () throws -> Void,
++                 verifyInstalledScope: @escaping (UninstallDrainRecord) throws -> Void,
++                 capture: @escaping () throws -> UninstallPreview) {
+         self.journal = journal; self.placement = placement; self.expected = expected
+-        self.admission = admission; self.capture = capture
++        self.admission = admission; self.requireRemovalPermission = requireRemovalPermission
++        self.verifyInstalledScope = verifyInstalledScope; self.capture = capture
+     }
+ 
+     static func open(configuration: AdministrativeSetupConfiguration) throws -> Self {
+@@ -118,7 +123,14 @@
+         let placement = try ReleaseDestinationLease.acquire(path: path)
+         let admission = try UpdateActivationAdmission.open(machineDirectory: path, expected: expected)
+         return .init(journal: .init(directory: directory, owner: 0), placement: placement, expected: expected,
+-            admission: admission, capture: {
++            admission: admission, requireRemovalPermission: UninstallRemovalPermission.requireFullDiskAccess,
++            verifyInstalledScope: { record in
++                guard record.macID == configuration.macID, record.installationID == configuration.installationID,
++                      record.releaseDigest == configuration.releaseDigest, record.admission == expected,
++                      try registration() == expected,
++                      try AdministrativeSetupConfiguration.load(path: AdministrativeSetupConfiguration.startupPath).canonicalBytes
++                        == configuration.canonicalBytes else { throw UninstallDrainError.wrongInstallation }
++            }, capture: {
+                 let current = try AdministrativeSetupConfiguration.load(path: AdministrativeSetupConfiguration.startupPath)
+                 guard current.canonicalBytes == configuration.canonicalBytes, try registration() == expected else {
+                     throw UninstallDrainError.wrongInstallation
+@@ -170,7 +182,7 @@
+     private func readStatus() -> UninstallDrainStatus {
+         do {
+             guard let record = try journal.read() else { return .inactive }
+-            try requireCurrent(record)
++            try verifyForDrainProgress(record)
+             switch record.phase {
+             case .admissionClosed: return .admissionClosed
+             case .activityQuiesced: return .activityQuiesced
+@@ -189,6 +201,7 @@
+ 
+     // Ordinary-owner tests can drive consent checks but cannot mint a native caller or use the installed store.
+     static func openOwned(anchor: String, relativeDirectory: String, expected: PreparationFileIdentity,
++                          requireRemovalPermission: @escaping () throws -> Void = {},
+                           capture: @escaping () throws -> UninstallPreview) throws -> Self {
+         try RuntimeMaintenanceOwnedControl.require()
+         let owner = getuid()
+@@ -198,7 +211,10 @@
+         let admission = try UpdateActivationAdmission(anchor: anchor, relativeDirectory: relativeDirectory,
+             owner: owner, expected: expected)
+         return .init(journal: .init(directory: journal, owner: owner), placement: placement, expected: expected,
+-            admission: admission, capture: capture)
++            admission: admission, requireRemovalPermission: requireRemovalPermission,
++            verifyInstalledScope: { record in
++                guard record.admission == expected else { throw UninstallDrainError.wrongInstallation }
++            }, capture: capture)
+     }
+ 
+     func offerOwned(observe: @escaping () throws -> Caller,
+@@ -218,6 +234,7 @@
+         guard try journal.read() == nil else { throw UninstallDrainError.alreadyStarted }
+         let before = try observe()
+         try before.requireConsoleUser()
++        try requireRemovalPermission()
+         let preview = try capture()
+         let offer = try Offer(coordinator: id, preview: preview, observe: observe, now: now)
+         guard offer.caller == before else { throw UninstallDrainError.wrongPeer }
+@@ -226,6 +243,7 @@
+ 
+     private func begin(_ request: UninstallDrainRequest, offer: Offer, authorize: () throws -> Void) throws -> Session {
+         try offer.consume(request, coordinator: id)
++        try requireRemovalPermission()
+         let record = try UninstallDrainRecord(phase: .admissionClosed, preview: offer.preview, admission: expected,
+             initiatingOwner: offer.caller.owner)
+         let drain = try admission.beginUninstallDrain()
+@@ -235,7 +253,10 @@
+             try offer.requireCurrent()
+             try drain.validateMachineBoundary(directory: placement, expected: expected)
+         }
+-        try journal.append(record, verifying: verify, beforePublication: authorize)
++        try journal.append(record, verifying: verify, beforePublication: {
++            try authorize()
++            try requireRemovalPermission()
++        })
+         return Session(coordinator: self, initial: record, drain: drain, initiatingCaller: offer.caller)
+     }
+ 
+@@ -251,8 +272,12 @@
+         guard let record = try journal.read() else { return nil }
+         func verify() throws {
+             try drain.validateMachineBoundary(directory: placement, expected: expected)
+-            if cancelOnly { try requireInstallation(record) }
+-            else { try requireCurrent(record) }
++            if cancelOnly {
++                guard try removalJournal.plan() == nil else { throw UninstallDrainError.removalCommitted }
++                try requireInstallation(record)
++            } else {
++                try verifyForDrainProgress(record)
++            }
+         }
+         try verify()
+         // Retain the already-published record through the verified directory before acknowledging recovery.
+@@ -267,6 +292,20 @@
+         guard record.macID == preview.macID, record.installationID == preview.installationID,
+               record.releaseDigest == preview.releaseDigest, record.admission == expected else {
+             throw UninstallDrainError.wrongInstallation
++        }
++    }
++
++    private var removalJournal: UninstallRemovalJournal {
++        .init(directory: journal.directory, owner: journal.owner)
++    }
++
++    private func verifyForDrainProgress(_ record: UninstallDrainRecord) throws {
++        if let plan = try removalJournal.plan() {
++            guard plan.drain == record.recording(.activityQuiesced),
++                  try journal.read() == plan.drain else { throw UninstallDrainError.invalidRecord }
++            try verifyInstalledScope(plan.drain)
++        } else {
++            try requireCurrent(record)
+         }
+     }
+ 
+@@ -371,6 +410,92 @@
+             state = .cancelled
+         }
+ 
++        /// Reserved for the signed finalizer experiment. The XPC service exports no removal selector.
++        func advanceRemovalPreparation(invocation: XPCInvocationGuard, authorization: Data,
++                                       policy: AuthorityCodePolicy) throws -> UninstallRemovalExecution.Progress {
++            guard coordinator.journal.owner == 0 else { throw JournalLeaseError.rootRequired }
++            let console = try SetupRunConsole(changed: {})
++            _ = try commitRemoval(invocation: invocation, authorization: authorization)
++            return try lock.withLock {
++                guard case .holding(let hold) = state else { throw UpdateAdmissionBarrierError.busy }
++                let peer = try UninstallDrainCoordinator.caller(invocation: invocation, console: console)
++                guard peer.owner == initial.initiatingOwner, initiatingCaller == nil || initiatingCaller == peer else {
++                    throw UninstallDrainError.wrongPeer
++                }
++
++                let journal = coordinator.removalJournal
++                guard let plan = try journal.plan(), plan.drain == initial.recording(.activityQuiesced) else {
++                    throw UninstallDrainError.invalidRecord
++                }
++                func verify() throws {
++                    try hold.validateMachineBoundary(directory: coordinator.placement, expected: coordinator.expected)
++                    guard try UninstallDrainCoordinator.caller(invocation: invocation, console: console) == peer,
++                          try journal.plan() == plan else { throw UninstallDrainError.wrongPeer }
++                    try coordinator.verifyForDrainProgress(plan.drain)
++                    try SetupAdministratorAuthorization.validate(externalForm: authorization, invocation: invocation)
++                }
++                try verify()
++                return try hold.withExclusiveActivity { activity in
++                    let effects = try UninstallNativeRemovalPreparation(plan: plan, policy: policy,
++                        activity: activity, verify: verify)
++                    return try UninstallRemovalExecution(journal: journal, verify: verify,
++                        requirePermission: UninstallRemovalPermission.requireFullDiskAccess,
++                        inspect: effects.inspect, perform: effects.perform).advance(plan)
++                }
++            }
++        }
++
++        func commitRemoval(invocation: XPCInvocationGuard, authorization: Data) throws -> UninstallRemovalPlan {
++            guard coordinator.journal.owner == 0 else { throw JournalLeaseError.rootRequired }
++            let console = try SetupRunConsole(changed: {})
++            return try commitRemoval(observe: { try UninstallDrainCoordinator.caller(invocation: invocation, console: console) },
++                authorize: { try SetupAdministratorAuthorization.validate(externalForm: authorization, invocation: invocation) })
++        }
++
++        func commitRemovalOwned(observe: () throws -> Caller, authorize: () throws -> Void) throws -> UninstallRemovalPlan {
++            try RuntimeMaintenanceOwnedControl.require()
++            guard coordinator.journal.owner == getuid() else { throw UninstallDrainError.wrongPeer }
++            return try commitRemoval(observe: observe, authorize: authorize)
++        }
++
++        private func commitRemoval(observe: () throws -> Caller, authorize: () throws -> Void) throws -> UninstallRemovalPlan {
++            try lock.withLock {
++                guard case .holding(let hold) = state else { throw UpdateAdmissionBarrierError.busy }
++                let peer = try observe()
++                try peer.requireConsoleUser()
++                guard peer.owner == initial.initiatingOwner, initiatingCaller == nil || initiatingCaller == peer else {
++                    throw UninstallDrainError.wrongPeer
++                }
++                let finished = initial.recording(.activityQuiesced)
++                func verify() throws {
++                    try hold.validateMachineBoundary(directory: coordinator.placement, expected: coordinator.expected)
++                    guard try observe() == peer, try coordinator.journal.read() == finished else {
++                        throw UninstallDrainError.invalidRecord
++                    }
++                    try coordinator.verifyForDrainProgress(finished)
++                }
++
++                try verify()
++                try authorize()
++                try coordinator.requireRemovalPermission()
++                var retained: UninstallRemovalPlan?
++                try coordinator.journal.withExclusiveFence(verifying: verify) {
++                    let journal = coordinator.removalJournal
++                    let plan: UninstallRemovalPlan
++                    if let existing = try journal.plan() {
++                        plan = existing
++                    } else {
++                        plan = try UninstallRemovalPlan(drain: finished, preview: coordinator.capture())
++                    }
++                    try coordinator.requireRemovalPermission()
++                    try journal.retain(plan, verify: verify)
++                    retained = plan
++                }
++                guard let retained else { throw UninstallDrainError.invalidRecord }
++                return retained
++            }
++        }
++
+         /// Quiescence covers the machine activity lease. Native job and process checks belong to the next phase.
+         func poll() throws -> Progress {
+             try lock.withLock {
+@@ -378,7 +503,7 @@
+                 switch state {
+                 case .draining(let drain):
+                     try drain.validateMachineBoundary(directory: coordinator.placement, expected: coordinator.expected)
+-                    try coordinator.requireCurrent(initial)
++                    try coordinator.verifyForDrainProgress(initial)
+                     guard let lease = try drain.acquireQuiescence() else { return .waitingForActivity }
+                     state = .holding(lease)
+                     hold = lease
+@@ -389,7 +514,7 @@
+                 let finished = initial.recording(.activityQuiesced)
+                 func verify() throws {
+                     try hold.validateMachineBoundary(directory: coordinator.placement, expected: coordinator.expected)
+-                    try coordinator.requireCurrent(initial)
++                    try coordinator.verifyForDrainProgress(initial)
+                 }
+                 try coordinator.journal.append(finished, verifying: verify)
+                 return .activityQuiesced
+diff --git a/macos/core/Sources/RemozioCore/UninstallDrainJournal.swift b/macos/core/Sources/RemozioCore/UninstallDrainJournal.swift
+--- a/macos/core/Sources/RemozioCore/UninstallDrainJournal.swift
++++ b/macos/core/Sources/RemozioCore/UninstallDrainJournal.swift
+@@ -5,7 +5,7 @@
+ 
+ enum UninstallDrainError: Error, Equatable {
+     case invalidRecord, stalePreview, invalidOffer, offerExpired, wrongPeer, wrongInstallation, alreadyStarted
+-    case authorizationRequired
++    case authorizationRequired, removalCommitted
+ }
+ 
+ /// A protected commitment to the reviewed scope. This record never stores the caller's authorization.
+@@ -104,9 +104,11 @@
+ 
+     static func requireAbsent(parent: Int32) throws {
+         // An unreadable, malformed or orphaned record closes the gate too.
+-        for phase in [UninstallDrainRecord.Phase.admissionClosed, .activityQuiesced] {
++        let names = [UninstallDrainRecord.Phase.admissionClosed.fileName,
++                     UninstallDrainRecord.Phase.activityQuiesced.fileName, UninstallRemovalJournal.planName]
++        for name in names {
+             var info = stat()
+-            guard fstatat(parent, phase.fileName, &info, AT_SYMLINK_NOFOLLOW) != 0 else {
++            guard fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) != 0 else {
+                 throw UpdateAdmissionBarrierError.busy
+             }
+             guard errno == ENOENT else { throw JournalLeaseError.system(errno) }
+@@ -187,6 +189,9 @@
+                 afterQuiescedRemoval: () throws -> Void = {}) throws {
+         precondition(initial.phase == .admissionClosed)
+         try verify()
++        guard try UninstallRemovalJournal(directory: directory, owner: owner).plan() == nil else {
++            throw UninstallDrainError.removalCommitted
++        }
+         if let retained = try read() {
+             guard retained.recording(.admissionClosed) == initial else { throw UninstallDrainError.invalidRecord }
+             if retained.phase == .activityQuiesced {
+diff --git a/macos/core/Sources/RemozioCore/UninstallNativeAccountEffects.swift b/macos/core/Sources/RemozioCore/UninstallNativeAccountEffects.swift
+new file mode 100644
+--- /dev/null
++++ b/macos/core/Sources/RemozioCore/UninstallNativeAccountEffects.swift
+@@ -0,0 +1,83 @@
++import Darwin
++
++/// Only a removal session can lend this adapter its live scope and quiescence verification.
++struct UninstallNativeAccountEffects {
++    let plan: UninstallRemovalPlan
++    let verify: () throws -> Void
++
++    func inspect(_ effect: UninstallRemovalPlan.Effect) throws -> UninstallRemovalExecution.TargetState {
++        try verify()
++        switch effect {
++        case .verifyServiceProcesses:
++            try requireDedicatedProcessesAbsent()
++            return .absent
++        case .deleteUser(let account):
++            return try inspectAccount(account, kind: .user)
++        case .deleteGroup(let account):
++            return try inspectAccount(account, kind: .group)
++        default:
++            throw UninstallDrainError.invalidRecord
++        }
++    }
++
++    func perform(_ effect: UninstallRemovalPlan.Effect) throws {
++        switch effect {
++        case .deleteUser(let account):
++            try removeAccount(account, kind: .user)
++        case .deleteGroup(let account):
++            try removeAccount(account, kind: .group)
++        default:
++            throw UninstallDrainError.invalidRecord
++        }
++    }
++
++    private func openAccount(_ account: UninstallPreview.DedicatedAccount) throws
++        -> (NativeServiceAccountDirectory, ServiceAccountClaim) {
++        try verify()
++        guard plan.preview.dedicatedAccounts.contains(account),
++              let owner = plan.preview.accounts.first(where: { $0.accountID == account.accountID }),
++              let role = ServiceAccountRole(rawValue: account.role) else {
++            throw UninstallDrainError.invalidRecord
++        }
++        let claim = try ServiceAccountClaim(accountID: account.accountID, role: role, number: account.number,
++            userID: account.userID, groupID: account.groupID)
++        guard claim.name == account.name else { throw UninstallDrainError.invalidRecord }
++        return (try .init(accountID: account.accountID, ownerUID: owner.ownerUID), claim)
++    }
++
++    private func inspectAccount(_ account: UninstallPreview.DedicatedAccount,
++                                kind: ServiceDirectoryKind) throws -> UninstallRemovalExecution.TargetState {
++        let (directory, claim) = try openAccount(account)
++        return try directory.removalState(claim, kind: kind, wasPresent: wasPresent(account, kind: kind))
++    }
++
++    private func removeAccount(_ account: UninstallPreview.DedicatedAccount, kind: ServiceDirectoryKind) throws {
++        let (directory, claim) = try openAccount(account)
++        try directory.removeForUninstall(claim, kind: kind, wasPresent: wasPresent(account, kind: kind),
++            verifyForDeletion: {
++                try verify()
++                try requireDedicatedProcessesAbsent()
++                try UninstallRemovalPermission.requireFullDiskAccess()
++            })
++    }
++
++    private func wasPresent(_ account: UninstallPreview.DedicatedAccount, kind: ServiceDirectoryKind) -> Bool {
++        kind == .user ? account.userPresent : account.groupPresent
++    }
++
++    private func requireDedicatedProcessesAbsent() throws {
++        guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
++        for account in plan.preview.dedicatedAccounts {
++            guard account.number > 0 else { throw UninstallDrainError.invalidRecord }
++            for filter in [PROC_UID_ONLY, PROC_RUID_ONLY] {
++                var pid: pid_t = 0
++                errno = 0
++                let bytes = proc_listpids(UInt32(filter), account.number, &pid, Int32(MemoryLayout<pid_t>.size))
++                let code = errno
++                guard bytes >= 0, code == 0 else { throw JournalLeaseError.system(code == 0 ? EIO : code) }
++                guard bytes == 0 else { throw JournalLeaseError.busy }
++            }
++        }
++        try verify()
++    }
++}
+diff --git a/macos/core/Sources/RemozioCore/UninstallNativeJobEffects.swift b/macos/core/Sources/RemozioCore/UninstallNativeJobEffects.swift
+new file mode 100644
+--- /dev/null
++++ b/macos/core/Sources/RemozioCore/UninstallNativeJobEffects.swift
+@@ -0,0 +1,175 @@
++import CryptoKit
++import Darwin
++import Foundation
++
++/// Reuses the native stop session and protected plist identity checks for the sealed account jobs.
++final class UninstallNativeJobEffects {
++    private let plan: UninstallRemovalPlan
++    private let policy: AuthorityCodePolicy
++    private let activity: ReleaseActivityToken
++    private let verify: () throws -> Void
++    private var stops: [String: RuntimeJobStopSession] = [:]
++
++    init(plan: UninstallRemovalPlan, policy: AuthorityCodePolicy, activity: ReleaseActivityToken,
++         verify: @escaping () throws -> Void) throws {
++        guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
++        guard plan.preview.bundlePath == MachineBootstrap.bundlePath else { throw UninstallDrainError.wrongInstallation }
++        try activity.validateExclusive()
++        try verify()
++        self.plan = plan
++        self.policy = policy
++        self.activity = activity
++        self.verify = verify
++    }
++
++    func inspect(_ effect: UninstallRemovalPlan.Effect) throws -> UninstallRemovalExecution.TargetState {
++        try verify()
++        switch effect {
++        case .stopJob(let expected):
++            let (matches, loaded) = try observeJob(expected)
++            guard loaded else {
++                if let stop = stops[expected.label] { try stop.requireRemoved() }
++                return .absent
++            }
++            guard matches != nil else { throw RuntimeActivationError.conflictingPlan }
++            return .exact
++        case .removePlist(let expected):
++            return try inspectPlist(expected) == nil ? .absent : .exact
++        default:
++            throw UninstallDrainError.invalidRecord
++        }
++    }
++
++    func perform(_ effect: UninstallRemovalPlan.Effect) throws {
++        try verify()
++        switch effect {
++        case .stopJob(let expected):
++            let (manifest, loaded) = try observeJob(expected)
++            guard loaded else { return }
++            guard let manifest else { throw RuntimeActivationError.conflictingPlan }
++            let stop: RuntimeJobStopSession
++            if let retained = stops[expected.label] {
++                stop = retained
++            } else {
++                stop = try RuntimeJobStopSession.open(job: manifest, policy: policy, rootActivity: activity,
++                    verifyOwnerAndFence: { [verify] in
++                        try verify()
++                        try UninstallRemovalPermission.requireFullDiskAccess()
++                    })
++                stops[expected.label] = stop
++            }
++            guard try stop.poll() == .registrationRemoved else { throw JournalLeaseError.busy }
++        case .removePlist(let expected):
++            try removePlist(expected)
++        default:
++            throw UninstallDrainError.invalidRecord
++        }
++    }
++
++    /// Detects a stopped Root account-job executable that survived the launchd registration.
++    func requireRootAccountProcessesAbsent() throws {
++        try verify()
++        let rootJobs = plan.preview.recordedJobs.filter { $0.accountID != nil && $0.executionUID == 0 }
++        let executables = Set(try rootJobs.flatMap { try manifests($0).map(\.executablePath) })
++        guard !executables.isEmpty else { return }
++        let capacity = 8_192
++        let capacityBytes = capacity * MemoryLayout<pid_t>.stride
++        var pids = [pid_t](repeating: 0, count: capacity)
++        for filter in [PROC_UID_ONLY, PROC_RUID_ONLY] {
++            errno = 0
++            let bytes = pids.withUnsafeMutableBytes { buffer in
++                proc_listpids(UInt32(filter), 0, buffer.baseAddress, Int32(capacityBytes))
++            }
++            let code = errno
++            guard code == 0, bytes >= 0, Int(bytes) < capacityBytes, bytes % Int32(MemoryLayout<pid_t>.stride) == 0 else {
++                throw JournalLeaseError.system(code == 0 ? EIO : code)
++            }
++            for pid in pids.prefix(Int(bytes) / MemoryLayout<pid_t>.stride) where pid > 1 {
++                var path = [CChar](repeating: 0, count: Int(PROC_PIDPATHINFO_MAXSIZE))
++                errno = 0
++                let size = path.withUnsafeMutableBytes { buffer in
++                    proc_pidpath(pid, buffer.baseAddress, UInt32(buffer.count))
++                }
++                let error = errno
++                if size == 0 && error == ESRCH { continue }
++                guard size > 0 else { throw JournalLeaseError.system(error == 0 ? EIO : error) }
++                guard let name = path.withUnsafeBufferPointer({ buffer in
++                    buffer.baseAddress.flatMap { String(validatingCString: $0) }
++                }) else { throw JournalLeaseError.unsafeMetadata }
++                guard !executables.contains(name) else { throw JournalLeaseError.busy }
++            }
++        }
++        try verify()
++    }
++
++    private func manifests(_ expected: UninstallPreview.Job) throws -> [InstalledAccountJobManifest] {
++        guard plan.preview.recordedJobs.contains(expected), let accountID = expected.accountID,
++              let role = AuthorityCodeRole(rawValue: expected.role), expected.domainUID == nil else {
++            throw UninstallDrainError.invalidRecord
++        }
++        let name: String
++        if role == .authority {
++            name = "root"
++        } else {
++            let serviceRole: ServiceAccountRole = role == .notificationGateway ? .gateway : .transport
++            guard plan.preview.dedicatedAccounts.contains(where: {
++                $0.accountID == accountID && $0.role == serviceRole.rawValue && $0.number == expected.executionUID
++            }) else { throw UninstallDrainError.invalidRecord }
++            name = ServiceAccountClaim.recordName(accountID: accountID, role: serviceRole)
++        }
++        func make(gatewayControl: Bool = false, settingsHost: Bool = false,
++                  readiness: Bool = false, setupHealth: Bool = false) throws -> InstalledAccountJobManifest {
++            try .init(accountID: accountID, role: role, executionUID: expected.executionUID, userName: name,
++                bundlePath: plan.preview.bundlePath, gatewaySettingsControlEnabled: gatewayControl,
++                settingsConsumerHostEnabled: settingsHost, installedReadinessEnabled: readiness,
++                retainedSetupHealthEnabled: setupHealth)
++        }
++        let ordinary = try make()
++        guard ordinary.declaration.label == expected.label, ordinary.path == expected.plistPath else {
++            throw UninstallDrainError.invalidRecord
++        }
++        if role == .authority {
++            return [ordinary, try make(gatewayControl: true), try make(gatewayControl: true, readiness: true),
++                    try make(gatewayControl: true, setupHealth: true),
++                    try make(gatewayControl: true, readiness: true, setupHealth: true)]
++        }
++        return [ordinary, try make(settingsHost: true)]
++    }
++
++    private func observeJob(_ expected: UninstallPreview.Job) throws -> (InstalledAccountJobManifest?, Bool) {
++        try verify()
++        let candidates = try manifests(expected)
++        let target = "system/" + expected.label
++        let result = try BoundedNativeCommand.run(executable: "/bin/launchctl", arguments: ["print", target])
++        if RuntimeJobStopSession.isExactAbsence(result, label: expected.label) { return (nil, false) }
++        guard result.exitCode == 0, result.errorOutput.isEmpty else { throw RuntimeActivationError.unavailable }
++        let loaded = try LaunchdJobObservation.decode(result.output, target: target)
++        let matches = candidates.filter { loaded.matches($0) }
++        guard matches.count == 1 else { throw RuntimeActivationError.conflictingPlan }
++        return (matches[0], true)
++    }
++
++    private func inspectPlist(_ expected: UninstallPreview.Job) throws -> ProtectedServiceConfiguration.IdentityRead? {
++        let options = try manifests(expected)
++        guard let fixed = options.first else { throw UninstallDrainError.invalidRecord }
++        guard let retained = try ProtectedServiceConfiguration.readOptionalInstalledJob(path: fixed.path) else { return nil }
++        guard let identity = expected.plistIdentity, let digest = expected.plistDigest,
++              retained.identity == PreparationFileIdentity(device: identity.device, inode: identity.inode),
++              Data(SHA256.hash(data: retained.bytes)) == digest else { throw JournalLeaseError.identityChanged }
++        return retained
++    }
++
++    private func removePlist(_ expected: UninstallPreview.Job) throws {
++        guard let retained = try inspectPlist(expected),
++              let accountID = expected.accountID, let role = AuthorityCodeRole(rawValue: expected.role) else { return }
++        guard try !observeJob(expected).1 else { throw JournalLeaseError.busy }
++        let parent = try ProtectedSetupDirectory(anchor: "/", relativePath: String(InstalledAccountJobManifest.directory.dropFirst()),
++            owner: 0, visibility: .sharedMetadata, createIfMissing: false)
++        defer { parent.close() }
++        try AdministrativeSetupPublication.removeUninstallJobPlist(retained, accountID: accountID, role: role,
++            directory: parent, verify: {
++                try self.verify()
++                try UninstallRemovalPermission.requireFullDiskAccess()
++            })
++    }
++}
+diff --git a/macos/core/Sources/RemozioCore/UninstallNativeReceipts.swift b/macos/core/Sources/RemozioCore/UninstallNativeReceipts.swift
+new file mode 100644
+--- /dev/null
++++ b/macos/core/Sources/RemozioCore/UninstallNativeReceipts.swift
+@@ -0,0 +1,30 @@
++import Darwin
++import Foundation
++
++/// Queries and forgets only the two package receipts in the retained preview.
++struct UninstallNativeReceipts {
++    let plan: UninstallRemovalPlan
++    let verify: () throws -> Void
++
++    func inspect(_ identifier: String) throws -> UninstallRemovalExecution.TargetState {
++        guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
++        guard plan.preview.receiptIdentifiers.contains(identifier) else { throw UninstallDrainError.invalidRecord }
++        try verify()
++        let regex = "^" + NSRegularExpression.escapedPattern(for: identifier) + "$"
++        let result = try BoundedNativeCommand.run(executable: "/usr/sbin/pkgutil",
++            arguments: ["--volume", "/", "--pkgs=" + regex])
++        guard result.exitCode == 0, result.errorOutput.isEmpty else { throw RuntimeActivationError.unavailable }
++        if result.output.isEmpty { return .absent }
++        guard result.output == Data((identifier + "\n").utf8) else { throw UninstallDrainError.invalidRecord }
++        return .exact
++    }
++
++    func forget(_ identifier: String) throws {
++        guard try inspect(identifier) == .exact else { return }
++        try verify()
++        try UninstallRemovalPermission.requireFullDiskAccess()
++        _ = try BoundedNativeCommand.run(executable: "/usr/sbin/pkgutil",
++            arguments: ["--volume", "/", "--forget", identifier])
++        guard try inspect(identifier) == .absent else { throw RuntimeActivationError.unavailable }
++    }
++}
+diff --git a/macos/core/Sources/RemozioCore/UninstallNativeRemovalPreparation.swift b/macos/core/Sources/RemozioCore/UninstallNativeRemovalPreparation.swift
+new file mode 100644
+--- /dev/null
++++ b/macos/core/Sources/RemozioCore/UninstallNativeRemovalPreparation.swift
+@@ -0,0 +1,51 @@
++import Foundation
++
++/// Native work that must finish while the signed Setup service stays registered.
++struct UninstallNativeRemovalPreparation {
++    let accounts: UninstallNativeAccountEffects
++    let jobs: UninstallNativeJobEffects
++    let receipts: UninstallNativeReceipts
++    let domains: UninstallNativeUserDomains
++
++    init(plan: UninstallRemovalPlan, policy: AuthorityCodePolicy, activity: ReleaseActivityToken,
++         verify: @escaping () throws -> Void) throws {
++        let accounts = UninstallNativeAccountEffects(plan: plan, verify: verify)
++        self.accounts = accounts
++        jobs = try .init(plan: plan, policy: policy, activity: activity, verify: verify)
++        receipts = .init(plan: plan, verify: verify)
++        domains = .init(accounts: accounts)
++    }
++
++    func inspect(_ effect: UninstallRemovalPlan.Effect) throws -> UninstallRemovalExecution.TargetState {
++        switch effect {
++        case .stopJob, .removePlist:
++            return try jobs.inspect(effect)
++        case .retireDomain(let account):
++            return try domains.inspect(account)
++        case .verifyServiceProcesses:
++            try jobs.requireRootAccountProcessesAbsent()
++            return try accounts.inspect(effect)
++        case .deleteUser, .deleteGroup:
++            return try accounts.inspect(effect)
++        case .forgetReceipt(let identifier):
++            return try receipts.inspect(identifier)
++        case .unregisterSetup, .removeProtectedFiles:
++            throw UninstallDrainError.invalidRecord
++        }
++    }
++
++    func perform(_ effect: UninstallRemovalPlan.Effect) throws {
++        switch effect {
++        case .stopJob, .removePlist:
++            try jobs.perform(effect)
++        case .retireDomain(let account):
++            try domains.retire(account)
++        case .deleteUser, .deleteGroup:
++            try accounts.perform(effect)
++        case .forgetReceipt(let identifier):
++            try receipts.forget(identifier)
++        case .verifyServiceProcesses, .unregisterSetup, .removeProtectedFiles:
++            throw UninstallDrainError.invalidRecord
++        }
++    }
++}
+diff --git a/macos/core/Sources/RemozioCore/UninstallNativeUserDomains.swift b/macos/core/Sources/RemozioCore/UninstallNativeUserDomains.swift
+new file mode 100644
+--- /dev/null
++++ b/macos/core/Sources/RemozioCore/UninstallNativeUserDomains.swift
+@@ -0,0 +1,55 @@
++import Darwin
++import Foundation
++
++struct UninstallNativeUserDomains {
++    let accounts: UninstallNativeAccountEffects
++
++    func inspect(_ account: UninstallPreview.DedicatedAccount) throws -> UninstallRemovalExecution.TargetState {
++        guard accounts.plan.preview.dedicatedAccounts.contains(account), account.number > 0 else {
++            throw UninstallDrainError.invalidRecord
++        }
++        try accounts.verify()
++        let result = try BoundedNativeCommand.run(executable: "/bin/launchctl", arguments: ["dumpstate"],
++            timeoutMilliseconds: 2_000, maximumOutputBytes: 16 * 1024 * 1024)
++        let present = try Self.containsDomain(result, uid: account.number)
++        try accounts.verify()
++        return present ? .exact : .absent
++    }
++
++    /// The unscoped snapshot does not instantiate user domains. A targeted bootout can do so briefly.
++    func retire(_ account: UninstallPreview.DedicatedAccount) throws {
++        guard try inspect(account) == .exact else { return }
++        guard try accounts.inspect(.deleteUser(account)) == .exact else {
++            throw ServiceAccountProvisioningError.conflictingRecord
++        }
++        try accounts.verify()
++        try UninstallRemovalPermission.requireFullDiskAccess()
++        _ = try BoundedNativeCommand.run(executable: "/bin/launchctl",
++            arguments: ["bootout", "user/" + String(account.number)], timeoutMilliseconds: 3_000)
++
++        let clock = ContinuousClock()
++        let deadline = clock.now + .seconds(5)
++        repeat {
++            if try inspect(account) == .absent { return }
++            if clock.now < deadline { usleep(100_000) }
++        } while clock.now < deadline
++        throw JournalLeaseError.busy
++    }
++
++    static func containsDomain(_ result: BoundedNativeCommand.Result, uid: uid_t) throws -> Bool {
++        guard result.exitCode == 0, result.errorOutput.isEmpty,
++              let text = String(data: result.output, encoding: .utf8), text.last == "\n", !text.utf8.contains(0) else {
++            throw RuntimeActivationError.unavailable
++        }
++        let target = "user/" + String(uid)
++        var sawSystem = false
++        var sawTarget = false
++        for line in text.split(separator: "\n") {
++            if line == "system = {" { sawSystem = true }
++            let trimmed = line.trimmingCharacters(in: .whitespaces)
++            if trimmed == target || trimmed == target + " = {" { sawTarget = true }
++        }
++        guard sawSystem else { throw RuntimeActivationError.unavailable }
++        return sawTarget
++    }
++}
+diff --git a/macos/core/Sources/RemozioCore/UninstallPreview.swift b/macos/core/Sources/RemozioCore/UninstallPreview.swift
+--- a/macos/core/Sources/RemozioCore/UninstallPreview.swift
++++ b/macos/core/Sources/RemozioCore/UninstallPreview.swift
+@@ -9,7 +9,7 @@
+ 
+ /// A snapshot of exact identities for review by Root. Each effect needs fresh authorization and verification.
+ public struct UninstallPreview: Encodable, Equatable, Sendable {
+-    struct FileIdentity: Encodable, Equatable, Sendable {
++    struct FileIdentity: Codable, Equatable, Sendable {
+         let device: UInt32
+         let inode: UInt64
+ 
+@@ -19,14 +19,14 @@
+         }
+     }
+ 
+-    struct Account: Encodable, Equatable, Sendable {
++    struct Account: Codable, Equatable, Sendable {
+         let accountID: Data
+         let ownerUID: UInt32
+         let ownerDirectoryID: UUID
+         let enrolled: Bool
+     }
+ 
+-    struct DedicatedAccount: Encodable, Equatable, Sendable {
++    struct DedicatedAccount: Codable, Equatable, Sendable {
+         let accountID: Data
+         let role: UInt64
+         let name: String
+@@ -37,7 +37,7 @@
+         let groupPresent: Bool
+     }
+ 
+-    struct Job: Encodable, Equatable, Sendable {
++    struct Job: Codable, Equatable, Sendable {
+         let role: UInt64
+         let accountID: Data?
+         let domainUID: UInt32?
+@@ -194,3 +194,28 @@
+             applicationEntryIdentity: shortcut.map(FileIdentity.init), accounts: accounts, dedicatedAccounts: dedicated, recordedJobs: jobs)
+     }
+ }
++
++extension UninstallPreview: Decodable {
++    public init(from decoder: any Decoder) throws {
++        enum Key: String, CodingKey {
++            case macID, installationID, inventoryRevision, releaseDigest, bundlePath, bundleIdentity, protectedRootPath
++            case applicationEntryPath, applicationEntryIdentity, accounts, dedicatedAccounts, recordedJobs, receiptIdentifiers
++        }
++        let fields = try decoder.container(keyedBy: Key.self)
++        try self.init(macID: fields.decode(Data.self, forKey: .macID),
++            installationID: fields.decode(Data.self, forKey: .installationID),
++            inventoryRevision: fields.decode(Data.self, forKey: .inventoryRevision),
++            releaseDigest: fields.decode(Data.self, forKey: .releaseDigest),
++            bundlePath: fields.decode(String.self, forKey: .bundlePath),
++            bundleIdentity: fields.decode(FileIdentity.self, forKey: .bundleIdentity),
++            protectedRootPath: fields.decode(String.self, forKey: .protectedRootPath),
++            applicationEntryIdentity: fields.decodeIfPresent(FileIdentity.self, forKey: .applicationEntryIdentity),
++            accounts: fields.decode([Account].self, forKey: .accounts),
++            dedicatedAccounts: fields.decode([DedicatedAccount].self, forKey: .dedicatedAccounts),
++            recordedJobs: fields.decode([Job].self, forKey: .recordedJobs))
++        guard try fields.decode(String.self, forKey: .applicationEntryPath) == applicationEntryPath,
++              try fields.decode([String].self, forKey: .receiptIdentifiers) == receiptIdentifiers else {
++            throw UninstallPreviewError.unsupportedScope
++        }
++    }
++}
+diff --git a/macos/core/Sources/RemozioCore/UninstallRemovalExecution.swift b/macos/core/Sources/RemozioCore/UninstallRemovalExecution.swift
+new file mode 100644
+--- /dev/null
++++ b/macos/core/Sources/RemozioCore/UninstallRemovalExecution.swift
+@@ -0,0 +1,41 @@
++import Foundation
++
++/// One bounded effect after commit. The owner supplies native adapters built from the authenticated plan.
++struct UninstallRemovalExecution {
++    enum TargetState: Equatable { case exact, absent }
++    enum Progress: Equatable { case advanced(Int), readyForFinalizer }
++    enum Failure: Error, Equatable { case directoryPermissionDenied, effectNotVerified }
++
++    let journal: UninstallRemovalJournal
++    let verify: () throws -> Void
++    let requirePermission: () throws -> Void
++    let inspect: (UninstallRemovalPlan.Effect) throws -> TargetState
++    let perform: (UninstallRemovalPlan.Effect) throws -> Void
++
++    /// A permission failure keeps the same intent. Recovery observes the exact target again.
++    func advance(_ plan: UninstallRemovalPlan) throws -> Progress {
++        try verify()
++        let position = try journal.position(for: plan)
++        let index = position.next
++        guard plan.effects.indices.contains(index) else { throw UninstallDrainError.invalidRecord }
++        let effect = plan.effects[index]
++        if effect == .unregisterSetup { return .readyForFinalizer }
++        guard effect != .removeProtectedFiles else { throw UninstallDrainError.invalidRecord }
++        // Retaining an existing intent flushes it again after an interrupted publication.
++        try journal.retainIntent(for: plan, at: index, verify: verify)
++        try verify()
++        if try inspect(effect) == .exact {
++            try verify()
++            try requirePermission()
++            do {
++                try perform(effect)
++            } catch let error as NSError where error.domain == "com.apple.OpenDirectory" && error.code == 4001 {
++                throw Failure.directoryPermissionDenied
++            }
++            try verify()
++        }
++        guard try inspect(effect) == .absent else { throw Failure.effectNotVerified }
++        try journal.retainCompletion(for: plan, at: index, verify: verify)
++        return .advanced(index)
++    }
++}
+diff --git a/macos/core/Sources/RemozioCore/UninstallRemovalJournal.swift b/macos/core/Sources/RemozioCore/UninstallRemovalJournal.swift
+new file mode 100644
+--- /dev/null
++++ b/macos/core/Sources/RemozioCore/UninstallRemovalJournal.swift
+@@ -0,0 +1,104 @@
++import Foundation
++import RemozioProtocol
++
++/// The caller owns live uninstall exclusion. The journal binds every intent and completion to the sealed plan.
++struct UninstallRemovalJournal {
++    static let planName = "uninstall-removal-plan.cbor"
++
++    private struct StepRecord: Equatable {
++        enum Phase: UInt64 { case intent = 0, completed = 1 }
++        private static let limits = try! CBORLimits(maxBytes: 128, maxDepth: 1, maxItems: 9)
++        let planDigest: Data
++        let index: Int
++        let phase: Phase
++
++        var bytes: Data { get throws {
++            try DeterministicCBOR.encode(.map([0: .unsigned(1), 1: .bytes(planDigest),
++                2: .unsigned(UInt64(index)), 3: .unsigned(phase.rawValue)]), limits: Self.limits)
++        } }
++    }
++
++    struct Position: Equatable {
++        let next: Int
++        let hasIntent: Bool
++    }
++
++    let directory: ProtectedSetupDirectory
++    let owner: uid_t
++
++    func plan() throws -> UninstallRemovalPlan? {
++        try directory.validate()
++        let bytes = try ProtectedServiceConfiguration.readOptionalUninstallPlan(anchor: directory.path, owner: owner)
++        try directory.validate()
++        return try bytes.map(UninstallRemovalPlan.decode)
++    }
++
++    func retain(_ plan: UninstallRemovalPlan, verify: () throws -> Void) throws {
++        _ = try AdministrativeSetupPublication.publish(plan.bytes, file: .uninstallRemovalPlan,
++            directory: directory, owner: owner, verify: verify)
++        guard try self.plan() == plan else { throw UninstallDrainError.invalidRecord }
++    }
++
++    func position(for plan: UninstallRemovalPlan) throws -> Position {
++        guard try self.plan() == plan else { throw UninstallDrainError.invalidRecord }
++        let digest = try plan.digest
++        var position = Position(next: 0, hasIntent: false)
++        for index in plan.effects.indices {
++            let intent = try checkedRecord(.init(planDigest: digest, index: index, phase: .intent))
++            let completion = try checkedRecord(.init(planDigest: digest, index: index, phase: .completed))
++            guard !completion || intent,
++                  (!intent && !completion) || (position.next == index && !position.hasIntent) else {
++                throw UninstallDrainError.invalidRecord
++            }
++            if completion {
++                position = Position(next: index + 1, hasIntent: false)
++            } else if intent {
++                position = Position(next: index, hasIntent: true)
++            }
++        }
++        return position
++    }
++
++    func retainIntent(for plan: UninstallRemovalPlan, at index: Int, verify: () throws -> Void) throws {
++        try retain(.intent, for: plan, at: index, verify: verify)
++    }
++
++    func retainCompletion(for plan: UninstallRemovalPlan, at index: Int, verify: () throws -> Void) throws {
++        try retain(.completed, for: plan, at: index, verify: verify)
++    }
++
++    private func retain(_ phase: StepRecord.Phase, for plan: UninstallRemovalPlan, at index: Int,
++                        verify: () throws -> Void) throws {
++        guard plan.effects.indices.contains(index), try self.plan() == plan else { throw UninstallDrainError.invalidRecord }
++        let digest = try plan.digest
++        if index > 0 {
++            guard try checkedRecord(.init(planDigest: digest, index: index - 1, phase: .completed)) else {
++                throw UninstallDrainError.invalidRecord
++            }
++        }
++        if phase == .completed {
++            guard try checkedRecord(.init(planDigest: digest, index: index, phase: .intent)) else {
++                throw UninstallDrainError.invalidRecord
++            }
++        }
++        let record = StepRecord(planDigest: digest, index: index, phase: phase)
++        _ = try AdministrativeSetupPublication.publish(record.bytes,
++            file: .uninstallRemovalStep(index: index, completed: phase == .completed),
++            directory: directory, owner: owner, verify: verify)
++        guard try checkedRecord(record) else { throw UninstallDrainError.invalidRecord }
++    }
++
++    private func checkedRecord(_ record: StepRecord) throws -> Bool {
++        let name = Self.stepName(index: record.index, completed: record.phase == .completed)
++        try directory.validate()
++        let bytes = try ProtectedServiceConfiguration.readOptionalPrivate(anchor: directory.path, relativePath: name, owner: owner)
++        try directory.validate()
++        guard let bytes else { return false }
++        guard try bytes == record.bytes else { throw UninstallDrainError.invalidRecord }
++        return true
++    }
++
++    static func stepName(index: Int, completed: Bool) -> String {
++        "uninstall-removal-\(index)-" + (completed ? "done.cbor" : "intent.cbor")
++    }
++}
+diff --git a/macos/core/Sources/RemozioCore/UninstallRemovalPermission.swift b/macos/core/Sources/RemozioCore/UninstallRemovalPermission.swift
+new file mode 100644
+--- /dev/null
++++ b/macos/core/Sources/RemozioCore/UninstallRemovalPermission.swift
+@@ -0,0 +1,22 @@
++import Darwin
++
++enum UninstallRemovalPermission: Error, Equatable {
++    case fullDiskAccessDenied
++    case fullDiskAccessIndeterminate
++    case fullDiskAccessProbeUnavailable
++
++    /// A signed Setup daemon correlated this read-only open with Open Directory deletion in the macOS 26.6.2 VM.
++    /// The caller checks again before each removal effect. Deletion can still report a permission error.
++    static func requireFullDiskAccess() throws {
++        let descriptor = open("/Library/Preferences/com.apple.TimeMachine.plist",
++            O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
++        guard descriptor >= 0 else {
++            switch errno {
++            case EPERM: throw Self.fullDiskAccessDenied
++            case ENOENT: throw Self.fullDiskAccessProbeUnavailable
++            default: throw Self.fullDiskAccessIndeterminate
++            }
++        }
++        _ = close(descriptor)
++    }
++}
+diff --git a/macos/core/Sources/RemozioCore/UninstallRemovalPlan.swift b/macos/core/Sources/RemozioCore/UninstallRemovalPlan.swift
+new file mode 100644
+--- /dev/null
++++ b/macos/core/Sources/RemozioCore/UninstallRemovalPlan.swift
+@@ -0,0 +1,77 @@
++import CryptoKit
++import Foundation
++import RemozioProtocol
++
++/// The removal commitment preserves the reviewed scope after its contents begin to change.
++struct UninstallRemovalPlan: Equatable, Sendable {
++    enum Effect: Equatable, Sendable {
++        case stopJob(UninstallPreview.Job)
++        case retireDomain(UninstallPreview.DedicatedAccount)
++        case verifyServiceProcesses
++        case deleteUser(UninstallPreview.DedicatedAccount)
++        case deleteGroup(UninstallPreview.DedicatedAccount)
++        case removePlist(UninstallPreview.Job)
++        case forgetReceipt(String)
++        case unregisterSetup
++        case removeProtectedFiles
++    }
++
++    static let maximumEffects = 2_048
++    static let maximumBytes = SetupUninstallWire.maximumPreviewBytes + 1_024
++    private static let limits = try! CBORLimits(maxBytes: maximumBytes, maxDepth: 1, maxItems: 7)
++
++    let drain: UninstallDrainRecord
++    let preview: UninstallPreview
++    let effects: [Effect]
++
++    init(drain: UninstallDrainRecord, preview: UninstallPreview) throws {
++        guard drain.phase == .activityQuiesced,
++              try UninstallDrainRecord(phase: drain.phase, preview: preview, admission: drain.admission,
++                                       initiatingOwner: drain.initiatingOwner) == drain else {
++            throw UninstallDrainError.stalePreview
++        }
++        let jobs = preview.recordedJobs.filter { $0.accountID != nil }
++        let accounts = preview.dedicatedAccounts
++        guard jobs.count <= Self.maximumEffects, accounts.count <= Self.maximumEffects,
++              Set(jobs.map(\.label)).count == jobs.count,
++              Set(accounts.map(\.number)).count == accounts.count,
++              jobs.allSatisfy({ job in
++                  guard let role = AuthorityCodeRole(rawValue: job.role) else { return false }
++                  return role == .authority || role == .transport || role == .notificationGateway
++              }) else { throw UninstallDrainError.invalidRecord }
++
++        var effects: [Effect] = jobs.map(Effect.stopJob)
++        effects += accounts.map(Effect.retireDomain)
++        effects.append(.verifyServiceProcesses)
++        effects += accounts.map(Effect.deleteUser)
++        effects += accounts.map(Effect.deleteGroup)
++        effects += jobs.map(Effect.removePlist)
++        effects += preview.receiptIdentifiers.map(Effect.forgetReceipt)
++        effects += [.unregisterSetup, .removeProtectedFiles]
++        guard effects.count <= Self.maximumEffects else { throw UninstallDrainError.invalidRecord }
++
++        self.drain = drain
++        self.preview = preview
++        self.effects = effects
++    }
++
++    var bytes: Data { get throws {
++        let previewBytes = try UninstallDrainRecord.previewBytes(preview)
++        guard previewBytes.count <= SetupUninstallWire.maximumPreviewBytes else { throw UninstallDrainError.invalidRecord }
++        return try DeterministicCBOR.encode(.map([0: .unsigned(1), 1: .bytes(drain.bytes), 2: .bytes(previewBytes)]),
++                                            limits: Self.limits)
++    } }
++
++    var digest: Data { get throws { Data(SHA256.hash(data: try bytes)) } }
++
++    static func decode(_ bytes: Data) throws -> Self {
++        guard case .map(let fields) = try DeterministicCBOR.decode(bytes, limits: limits),
++              Set(fields.keys) == [0, 1, 2], fields[0] == .unsigned(1),
++              case .bytes(let record) = fields[1], case .bytes(let previewBytes) = fields[2],
++              previewBytes.count <= SetupUninstallWire.maximumPreviewBytes else { throw UninstallDrainError.invalidRecord }
++        let preview = try JSONDecoder().decode(UninstallPreview.self, from: previewBytes)
++        let result = try Self(drain: UninstallDrainRecord.decode(record), preview: preview)
++        guard try result.bytes == bytes else { throw UninstallDrainError.invalidRecord }
++        return result
++    }
++}
+diff --git a/macos/core/Tests/RemozioCoreTests/RuntimeAuditUpgradeOperationTests.swift b/macos/core/Tests/RemozioCoreTests/RuntimeAuditUpgradeOperationTests.swift
+--- a/macos/core/Tests/RemozioCoreTests/RuntimeAuditUpgradeOperationTests.swift
++++ b/macos/core/Tests/RemozioCoreTests/RuntimeAuditUpgradeOperationTests.swift
+@@ -23,9 +23,11 @@
+         var loseRestartReply = false
+         var quiescenceValidationFails = false, quiescenceCloseFails = false
+         var afterRestart: (() -> Void)?
+-        init(gateway: Bool = false, pending: Bool = false) throws {
++        var duringPreparation: ((PreparationIntentStore) throws -> Void)?
++        init(gateway: Bool = false, pending: Bool = false, activity: ReleaseActivityFixture? = nil) throws {
+             base = try .init(gateway: gateway, activeAndPending: pending)
+-            activity = try .init(); installer = try activity.open(); try base.runtime.machine.close()
++            self.activity = try activity ?? ReleaseActivityFixture()
++            installer = try self.activity.open(); try base.runtime.machine.close()
+         }
+         func owner(auditUpgradeCleanup: SetupAuditUpgradeCleanupOwner = .init()) throws -> SetupAccountOwner {
+             try .init(openMachine: { try self.base.runtime.f.open() }, expectedReleaseDigest: base.runtime.f.release,
+@@ -48,8 +50,9 @@
+         }
+         func operation(scope: SetupAuditUpgradeScope) throws -> RuntimeAuditUpgradeOperation {
+             try .openOwned(scope: scope, installedRelease: base.release, activity: activity.open(),
+-                openMachine: { try self.base.runtime.f.open() }, adapters: .init(fencePresent: fencePresent, prepare: { _, token, verify in
++                openMachine: { try self.base.runtime.f.open() }, adapters: .init(fencePresent: fencePresent, prepare: { machine, token, verify in
+                     try token.validateExclusive(); try verify(); self.preparations += 1
++                    try self.duringPreparation?(machine)
+                     return .init(graph: self.base.graph, record: self.base.stored)
+                 }, restore: { machine, record, verify in
+                     self.restores += 1
+@@ -146,6 +149,48 @@
+         XCTAssertFalse(try h.fencePresent())
+         try h.machine { _ in () }
+     }
++    func testUninstallDrainCannotPublishQuiescenceDuringAnAuditStoreWrite() throws {
++        let f = try UpdateAdmissionTestFixture()
++        let h = try Harness(activity: f.activity), owner = try h.owner()
++        defer { try? owner.close() }
++        let preview = UninstallPreview(macID: Data(repeating: 1, count: 16), installationID: Data(repeating: 2, count: 16),
++            inventoryRevision: Data(repeating: 3, count: 16), releaseDigest: Data(repeating: 4, count: 32),
++            bundlePath: MachineBootstrap.bundlePath, bundleIdentity: .init(.init(device: 1, inode: 20)),
++            protectedRootPath: "/synthetic/remozio", applicationEntryIdentity: nil, accounts: [],
++            dedicatedAccounts: [], recordedJobs: [])
++        let drain = try UninstallDrainCoordinator.openOwned(anchor: f.activity.root.path, relativeDirectory: "Machine",
++            expected: f.identity, capture: { preview })
++        let peer = UninstallDrainCoordinator.Caller(peer: .init(processID: 456, userID: 501, auditSessionID: 9),
++            incarnation: UUID(), consoleUID: 501, directoryID: UUID())
++        let offer = try drain.offerOwned(observe: { peer })
++        var session: UninstallDrainCoordinator.Session?
++        defer { session?.close() }
++        let op = try h.operation(owner)
++        defer { try? op.close() }
++        h.duringPreparation = { [unowned h] machine in
++            let selected = try machine.selectRuntimeAuditCutover(h.base.graph, record: h.base.stored,
++                installedRelease: h.base.release, currentPolicy: h.base.policy)
++            var checks = 0
++            let written = try machine.advanceRuntimeAuditCutover(selected, graph: h.base.graph, to: .filesChanging,
++                installedRelease: h.base.release, currentPolicy: h.base.policy, verifyBarrierAndArtifacts: {
++                    checks += 1
++                    // The third validation runs after the row write and before SQLite commits.
++                    guard checks == 3 else { return }
++                    let started = try drain.beginOwned(offer.request, offer: offer) {}
++                    session = started
++                    XCTAssertEqual(try started.poll(), .waitingForActivity)
++                    XCTAssertFalse(FileManager.default.fileExists(atPath: f.activity.directory
++                        .appendingPathComponent(UninstallDrainRecord.Phase.activityQuiesced.fileName).path))
++                })
++            XCTAssertEqual(checks, 3)
++            XCTAssertEqual(written.phase, .filesChanging)
++        }
++        XCTAssertEqual(try op.advance(), .graphPrepared)
++        try op.close()
++        let started = try XCTUnwrap(session)
++        XCTAssertEqual(try started.poll(), .activityQuiesced)
++    }
++
+     func testInterruptedFilePhaseRestoresTheSelectedGraphWithoutRecapturingSource() throws {
+         let h = try Harness(), owner = try h.owner(); defer { try? owner.close() }
+         let first = try h.operation(owner)
+diff --git a/macos/core/Tests/RemozioCoreTests/UninstallDrainTests.swift b/macos/core/Tests/RemozioCoreTests/UninstallDrainTests.swift
+--- a/macos/core/Tests/RemozioCoreTests/UninstallDrainTests.swift
++++ b/macos/core/Tests/RemozioCoreTests/UninstallDrainTests.swift
+@@ -36,6 +36,65 @@
+         let token = try f.open().acquireAdmission()
+         try token.validate()
+         token.close()
++    }
++
++    func testMissingFullDiskAccessRefusesOfferWithoutCapturingPreview() throws {
++        for failure in [UninstallRemovalPermission.fullDiskAccessDenied, .fullDiskAccessIndeterminate, .fullDiskAccessProbeUnavailable] {
++            let f = try UpdateAdmissionTestFixture(), peer = caller()
++            let host = try UninstallDrainCoordinator.openOwned(anchor: f.activity.root.path, relativeDirectory: "Machine",
++                expected: f.identity, requireRemovalPermission: { throw failure }, capture: {
++                    XCTFail("Captured an uninstall preview for a removal offer without Full Disk Access")
++                    return self.preview()
++                })
++            XCTAssertThrowsError(try host.offerOwned(observe: { peer })) {
++                XCTAssertEqual($0 as? UninstallRemovalPermission, failure)
++            }
++            try requireAdmissionOpen(f)
++            XCTAssertFalse(FileManager.default.fileExists(atPath: recordPath(f, .admissionClosed).path))
++        }
++    }
++
++    func testFullDiskAccessRevocationBeforeBeginLeavesAdmissionOpen() throws {
++        let f = try UpdateAdmissionTestFixture(), peer = caller()
++        var granted = true
++        let host = try UninstallDrainCoordinator.openOwned(anchor: f.activity.root.path, relativeDirectory: "Machine",
++            expected: f.identity, requireRemovalPermission: {
++                if !granted { throw UninstallRemovalPermission.fullDiskAccessDenied }
++            }, capture: { self.preview() })
++        let offer = try host.offerOwned(observe: { peer })
++        granted = false
++        XCTAssertThrowsError(try host.beginOwned(offer.request, offer: offer) { XCTFail("Imported authorization after revocation") }) {
++            XCTAssertEqual($0 as? UninstallRemovalPermission, .fullDiskAccessDenied)
++        }
++        try requireAdmissionOpen(f)
++        XCTAssertFalse(FileManager.default.fileExists(atPath: recordPath(f, .admissionClosed).path))
++    }
++
++    func testFullDiskAccessRevocationDuringAuthorizationLeavesNoRetainedDrain() throws {
++        let f = try UpdateAdmissionTestFixture(), peer = caller()
++        var granted = true
++        let host = try UninstallDrainCoordinator.openOwned(anchor: f.activity.root.path, relativeDirectory: "Machine",
++            expected: f.identity, requireRemovalPermission: {
++                if !granted { throw UninstallRemovalPermission.fullDiskAccessDenied }
++            }, capture: { self.preview() })
++        let offer = try host.offerOwned(observe: { peer })
++        XCTAssertThrowsError(try host.beginOwned(offer.request, offer: offer) { granted = false }) {
++            XCTAssertEqual($0 as? UninstallRemovalPermission, .fullDiskAccessDenied)
++        }
++        try requireAdmissionOpen(f)
++        XCTAssertFalse(FileManager.default.fileExists(atPath: recordPath(f, .admissionClosed).path))
++    }
++
++    func testFullDiskAccessFailuresHaveDistinctWireResults() throws {
++        let denied = SetupUninstallReplyError(UninstallRemovalPermission.fullDiskAccessDenied)
++        let indeterminate = SetupUninstallReplyError(UninstallRemovalPermission.fullDiskAccessIndeterminate)
++        let unavailable = SetupUninstallReplyError(UninstallRemovalPermission.fullDiskAccessProbeUnavailable)
++        XCTAssertEqual(unavailable, .fullDiskAccessProbeUnavailable)
++        XCTAssertEqual(try SetupUninstallReplyError.decode(SetupUninstallWire.failure(unavailable)), unavailable)
++        XCTAssertEqual(denied, .fullDiskAccessDenied)
++        XCTAssertEqual(indeterminate, .fullDiskAccessIndeterminate)
++        XCTAssertEqual(try SetupUninstallReplyError.decode(SetupUninstallWire.failure(denied)), denied)
++        XCTAssertEqual(try SetupUninstallReplyError.decode(SetupUninstallWire.failure(indeterminate)), indeterminate)
+     }
+ 
+     func testPreviewCommitmentPinsRevisionAndBundleIdentity() throws {
+diff --git a/macos/core/Tests/RemozioCoreTests/UninstallNativeUserDomainsTests.swift b/macos/core/Tests/RemozioCoreTests/UninstallNativeUserDomainsTests.swift
+new file mode 100644
+--- /dev/null
++++ b/macos/core/Tests/RemozioCoreTests/UninstallNativeUserDomainsTests.swift
+@@ -0,0 +1,24 @@
++import Foundation
++import XCTest
++@testable import RemozioCore
++
++final class UninstallNativeUserDomainsTests: XCTestCase {
++    func testSnapshotNamesOnlyMatchTheExactUserDomain() throws {
++        let header = "system = {\n}\n"
++        XCTAssertFalse(try UninstallNativeUserDomains.containsDomain(result(header + "user/499960 = {\n}\n"), uid: 49996))
++        XCTAssertTrue(try UninstallNativeUserDomains.containsDomain(result(header + "user/49996 = {\n}\n"), uid: 49996))
++        XCTAssertTrue(try UninstallNativeUserDomains.containsDomain(result(header + "\t\tuser/49996\n"), uid: 49996))
++        XCTAssertFalse(try UninstallNativeUserDomains.containsDomain(result(header), uid: 49996))
++    }
++
++    func testMissingOrFailedSnapshotCannotAuthorizeRemoval() throws {
++        XCTAssertThrowsError(try UninstallNativeUserDomains.containsDomain(result("unrecognized\n"), uid: 49996))
++        XCTAssertThrowsError(try UninstallNativeUserDomains.containsDomain(result("system = {\n}"), uid: 49996))
++        let denied = BoundedNativeCommand.Result(exitCode: 1, output: Data(), errorOutput: Data("denied\n".utf8))
++        XCTAssertThrowsError(try UninstallNativeUserDomains.containsDomain(denied, uid: 49996))
++    }
++
++    private func result(_ output: String) -> BoundedNativeCommand.Result {
++        .init(exitCode: 0, output: Data(output.utf8), errorOutput: Data())
++    }
++}
+diff --git a/macos/core/Tests/RemozioCoreTests/UninstallRemovalJournalTests.swift b/macos/core/Tests/RemozioCoreTests/UninstallRemovalJournalTests.swift
+new file mode 100644
+--- /dev/null
++++ b/macos/core/Tests/RemozioCoreTests/UninstallRemovalJournalTests.swift
+@@ -0,0 +1,169 @@
++import Darwin
++import Foundation
++import XCTest
++@testable import RemozioCore
++
++final class UninstallRemovalJournalTests: XCTestCase {
++    private enum Fault: Error { case interrupted }
++
++    private func fixture() throws -> (UpdateAdmissionTestFixture, UninstallRemovalJournal, UninstallRemovalPlan) {
++        let f = try UpdateAdmissionTestFixture()
++        let directory = try ProtectedSetupDirectory(anchor: f.activity.root.path, relativePath: "Machine",
++            owner: getuid(), createIfMissing: false)
++        let accountID = Data(repeating: 3, count: 16)
++        let group = UUID()
++        let user = UUID()
++        let preview = UninstallPreview(macID: Data(repeating: 1, count: 16), installationID: Data(repeating: 2, count: 16),
++            inventoryRevision: Data(repeating: 3, count: 16), releaseDigest: Data(repeating: 4, count: 32),
++            bundlePath: MachineBootstrap.bundlePath, bundleIdentity: .init(.init(device: 1, inode: 20)),
++            protectedRootPath: "/synthetic/remozio", applicationEntryIdentity: nil,
++            accounts: [.init(accountID: accountID, ownerUID: 501, ownerDirectoryID: UUID(), enrolled: true)],
++            dedicatedAccounts: [.init(accountID: accountID, role: ServiceAccountRole.transport.rawValue,
++                name: ServiceAccountClaim.recordName(accountID: accountID, role: .transport), number: 49997,
++                userID: user, groupID: group, userPresent: true, groupPresent: true)], recordedJobs: [])
++        let drain = try UninstallDrainRecord(phase: .activityQuiesced, preview: preview, admission: f.identity,
++            initiatingOwner: .init(uid: 501, directoryID: UUID()))
++        return (f, .init(directory: directory, owner: getuid()), try .init(drain: drain, preview: preview))
++    }
++
++    func testPlanRetainsTheOriginalScopeAndEffectOrder() throws {
++        let (f, journal, plan) = try fixture()
++        try withExtendedLifetime(f) {
++            try journal.retain(plan, verify: {})
++            XCTAssertEqual(try journal.plan(), plan)
++            XCTAssertEqual(Array(plan.effects.dropLast(4)), [
++                .retireDomain(plan.preview.dedicatedAccounts[0]), .verifyServiceProcesses,
++                .deleteUser(plan.preview.dedicatedAccounts[0]), .deleteGroup(plan.preview.dedicatedAccounts[0]),
++            ])
++            let wrongScope = try UninstallDrainRecord(phase: .activityQuiesced, preview: plan.preview, admission: f.identity,
++                initiatingOwner: .init(uid: 501, directoryID: UUID()))
++            let replacement = try UninstallRemovalPlan(drain: wrongScope, preview: plan.preview)
++            XCTAssertThrowsError(try journal.retain(replacement, verify: {}))
++            XCTAssertEqual(try journal.plan(), plan)
++        }
++    }
++
++    func testPermissionErrorKeepsTheSamePendingDeletionAcrossReopen() throws {
++        let (f, journal, plan) = try fixture()
++        try journal.retain(plan, verify: {})
++        for index in 0..<2 {
++            try journal.retainIntent(for: plan, at: index, verify: {})
++            try journal.retainCompletion(for: plan, at: index, verify: {})
++        }
++
++        let denied = UninstallRemovalExecution(journal: journal, verify: {}, requirePermission: {},
++            inspect: { _ in .exact }, perform: { effect in
++                XCTAssertEqual(effect, .deleteUser(plan.preview.dedicatedAccounts[0]))
++                throw NSError(domain: "com.apple.OpenDirectory", code: 4001)
++            })
++        XCTAssertThrowsError(try denied.advance(plan)) {
++            XCTAssertEqual($0 as? UninstallRemovalExecution.Failure, .directoryPermissionDenied)
++        }
++
++        let reopenedDirectory = try ProtectedSetupDirectory(anchor: f.activity.root.path, relativePath: "Machine",
++            owner: getuid(), createIfMissing: false)
++        let reopened = UninstallRemovalJournal(directory: reopenedDirectory, owner: getuid())
++        let retained = try XCTUnwrap(reopened.plan())
++        XCTAssertEqual(try reopened.position(for: retained), .init(next: 2, hasIntent: true))
++        var absent = false
++        let recovered = UninstallRemovalExecution(journal: reopened, verify: {}, requirePermission: {},
++            inspect: { _ in absent ? .absent : .exact }, perform: { effect in
++                XCTAssertEqual(effect, .deleteUser(retained.preview.dedicatedAccounts[0]))
++                absent = true
++            })
++        XCTAssertEqual(try recovered.advance(retained), .advanced(2))
++        XCTAssertEqual(try reopened.position(for: retained), .init(next: 3, hasIntent: false))
++    }
++
++    func testInterruptedEffectWithVerifiedAbsenceDoesNotRepeat() throws {
++        let (f, journal, plan) = try fixture()
++        try withExtendedLifetime(f) {
++            try journal.retain(plan, verify: {})
++            var absent = false
++            let interrupted = UninstallRemovalExecution(journal: journal, verify: {}, requirePermission: {},
++                inspect: { _ in absent ? .absent : .exact }, perform: { _ in
++                    absent = true
++                    throw Fault.interrupted
++                })
++            XCTAssertThrowsError(try interrupted.advance(plan))
++            XCTAssertEqual(try journal.position(for: plan), .init(next: 0, hasIntent: true))
++            let recovered = UninstallRemovalExecution(journal: journal, verify: {}, requirePermission: {},
++                inspect: { _ in .absent }, perform: { _ in XCTFail("Repeated an observed effect") })
++            XCTAssertEqual(try recovered.advance(plan), .advanced(0))
++            XCTAssertEqual(try journal.position(for: plan), .init(next: 1, hasIntent: false))
++        }
++    }
++
++    func testLostPermissionStopsBeforeTheEffect() throws {
++        let (f, journal, plan) = try fixture()
++        try withExtendedLifetime(f) {
++            try journal.retain(plan, verify: {})
++            let denied = UninstallRemovalExecution(journal: journal, verify: {},
++                requirePermission: { throw UninstallRemovalPermission.fullDiskAccessDenied },
++                inspect: { _ in .exact }, perform: { _ in XCTFail("Started an effect without permission") })
++            XCTAssertThrowsError(try denied.advance(plan)) {
++                XCTAssertEqual($0 as? UninstallRemovalPermission, .fullDiskAccessDenied)
++            }
++            XCTAssertEqual(try journal.position(for: plan), .init(next: 0, hasIntent: true))
++            XCTAssertThrowsError(try journal.retainCompletion(for: plan, at: 1, verify: {}))
++        }
++    }
++
++    func testCommittedRemovalReacquiresQuiescenceWithoutRecapturingTheOldPreview() throws {
++        let (f, journal, oldPlan) = try fixture()
++        let peer = UninstallDrainCoordinator.Caller(peer: .init(processID: 456, userID: 501, auditSessionID: 9),
++            incarnation: UUID(), consoleUID: 501, directoryID: UUID())
++        var removalStarted = false
++        let host = try UninstallDrainCoordinator.openOwned(anchor: f.activity.root.path, relativeDirectory: "Machine",
++            expected: f.identity, capture: {
++                if removalStarted { throw Fault.interrupted }
++                return oldPlan.preview
++            })
++        let offer = try host.offerOwned(observe: { peer })
++        let session = try host.beginOwned(offer.request, offer: offer) {}
++        defer { session.close() }
++        XCTAssertThrowsError(try session.commitRemovalOwned(observe: { peer }) { XCTFail("Authorized before quiescence") })
++        XCTAssertEqual(try session.poll(), .activityQuiesced)
++        let plan = try session.commitRemovalOwned(observe: { peer }) {}
++        removalStarted = true
++        session.close()
++        XCTAssertEqual(try journal.plan(), plan)
++        let recovered = try XCTUnwrap(host.resume())
++        defer { recovered.close() }
++        XCTAssertEqual(try recovered.poll(), .activityQuiesced)
++        XCTAssertEqual(try recovered.commitRemovalOwned(observe: { peer }) {}, plan)
++        XCTAssertThrowsError(try recovered.cancelOwned(observe: { peer }, authorizeRecovery: {}))
++        XCTAssertThrowsError(try f.open().acquireAdmission())
++    }
++
++    func testPreparationStopsBeforeUnregisterWithoutPublishingIntent() throws {
++        let (f, journal, plan) = try fixture()
++        try withExtendedLifetime(f) {
++            try journal.retain(plan, verify: {})
++            let handoff = try XCTUnwrap(plan.effects.firstIndex(of: .unregisterSetup))
++            for index in 0..<handoff {
++                try journal.retainIntent(for: plan, at: index, verify: {})
++                try journal.retainCompletion(for: plan, at: index, verify: {})
++            }
++            let worker = UninstallRemovalExecution(journal: journal, verify: {}, requirePermission: {},
++                inspect: { _ in XCTFail("Inspected after the finalizer boundary"); return .exact },
++                perform: { _ in XCTFail("Executed after the finalizer boundary") })
++            XCTAssertEqual(try worker.advance(plan), .readyForFinalizer)
++            XCTAssertEqual(try journal.position(for: plan), .init(next: handoff, hasIntent: false))
++        }
++    }
++
++    func testCommittedPlanRefusesCancellationAndBlocksAdmission() throws {
++        let (f, journal, plan) = try fixture()
++        try withExtendedLifetime(f) {
++            try journal.retain(plan, verify: {})
++            let drain = UninstallDrainJournal(directory: journal.directory, owner: getuid())
++            XCTAssertThrowsError(try drain.cancel(plan.drain.recording(.admissionClosed), verifying: {})) {
++                XCTAssertEqual($0 as? UninstallDrainError, .removalCommitted)
++            }
++            XCTAssertThrowsError(try f.activity.open().acquireShared()) {
++                XCTAssertEqual($0 as? ReleaseActivityError, .busy)
++            }
++        }
++    }
++}
