@@ -1,0 +1,68 @@
+diff --git a/macos/app/App/UninstallSheet.swift b/macos/app/App/UninstallSheet.swift
+index 60e372c9358c1b8848c1598e3a62d171a7ff93b5..9a87b217deb1cccfe5b88f69ec61f6e98d14b0e1 100644
+--- a/macos/app/App/UninstallSheet.swift
++++ b/macos/app/App/UninstallSheet.swift
+@@ -86,6 +86,9 @@ struct UninstallSheet: View {
+         case .invalidOffer, .invalidRequest: "Setup refused the request. Review the installation again."
+         case .alreadyStarted: "Uninstall preparation is already active."
+         case .unavailable: "Remozio could not confirm the result. Check the current status."
++        case .fullDiskAccessDenied: "Allow Full Disk Access for Remozio in System Settings, then try again."
++        case .fullDiskAccessIndeterminate: "Remozio could not check Full Disk Access. Try again."
++        case .fullDiskAccessProbeUnavailable: "The system file used to check Full Disk Access is missing. Uninstall cannot continue."
+         }
+     }
+ }
+diff --git a/macos/app/App/en.lproj/Localizable.strings b/macos/app/App/en.lproj/Localizable.strings
+index 05f512ba870b7af2192709df189ef884f69635af..89ca954fc3f51357da03559f5d981956d445151f 100644
+--- a/macos/app/App/en.lproj/Localizable.strings
++++ b/macos/app/App/en.lproj/Localizable.strings
+@@ -375,6 +375,9 @@
+ "Setup refused the request. Review the installation again." = "Setup refused the request. Review the installation again.";
+ "Uninstall preparation is already active." = "Uninstall preparation is already active.";
+ "Remozio could not confirm the result. Check the current status." = "Remozio could not confirm the result. Check the current status.";
++"Allow Full Disk Access for Remozio in System Settings, then try again." = "Allow Full Disk Access for Remozio in System Settings, then try again.";
++"Remozio could not check Full Disk Access. Try again." = "Remozio could not check Full Disk Access. Try again.";
++"The system file used to check Full Disk Access is missing. Uninstall cannot continue." = "The system file used to check Full Disk Access is missing. Uninstall cannot continue.";
+ "Installation scope" = "Installation scope";
+ "App and protected files" = "App and protected files";
+ "Mac accounts with Remozio setup" = "Mac accounts with Remozio setup";
+diff --git a/macos/core/Sources/RemozioCore/UninstallDrainCoordinator.swift b/macos/core/Sources/RemozioCore/UninstallDrainCoordinator.swift
+index 8be571ec9c710f03381a507122825751c270c87d..f68dad8bed56978d3f66ccb3224dd7dc699b916a 100644
+--- a/macos/core/Sources/RemozioCore/UninstallDrainCoordinator.swift
++++ b/macos/core/Sources/RemozioCore/UninstallDrainCoordinator.swift
+@@ -17,7 +17,7 @@ public enum UninstallDrainStatus: UInt64, Sendable {
+             if case .system(let code) = lease, [EAGAIN, EINTR, ETIMEDOUT].contains(code) { return .retry }
+         }
+         if let storage = error as? PreparationStoreError, case .storage(let code) = storage,
+-           [SQLITE_BUSY, SQLITE_LOCKED, SQLITE_IOERR, SQLITE_INTERRUPT].contains(code & 0xff) { return .retry }
++           [SQLITE_BUSY, SQLITE_LOCKED, SQLITE_INTERRUPT].contains(code & 0xff) { return .retry }
+         if let native = error as? BoundedNativeCommand.Failure, native == .timedOut || native == .outputLimit {
+             return .retry
+         }
+@@ -193,7 +193,11 @@ final class UninstallDrainCoordinator {
+     private func readStatus() -> UninstallDrainStatus {
+         do {
+             guard let record = try journal.read() else { return .inactive }
+-            try verifyForDrainProgress(record)
++            do { try verifyForDrainProgress(record) }
++            catch UninstallDrainError.stalePreview {
++                try requireInstallation(record)
++                return .cancelOnly
++            }
+             switch record.phase {
+             case .admissionClosed: return .admissionClosed
+             case .activityQuiesced: return .activityQuiesced
+diff --git a/macos/core/Tests/RemozioCoreTests/SetupUninstallXPCWireTests.swift b/macos/core/Tests/RemozioCoreTests/SetupUninstallXPCWireTests.swift
+index 360a3a48cea2a64136e4d1a6fdb7cae9375d954e..206d5732bfa21b7764d5de91164bf0abdc1faf02 100644
+--- a/macos/core/Tests/RemozioCoreTests/SetupUninstallXPCWireTests.swift
++++ b/macos/core/Tests/RemozioCoreTests/SetupUninstallXPCWireTests.swift
+@@ -102,6 +102,9 @@ final class SetupUninstallXPCWireTests: XCTestCase {
+             (UninstallDrainError.invalidOffer, .invalidOffer),
+             (CBORError.trailingBytes, .invalidRequest),
+             (UninstallDrainError.alreadyStarted, .alreadyStarted),
++            (UninstallRemovalPermission.fullDiskAccessDenied, .fullDiskAccessDenied),
++            (UninstallRemovalPermission.fullDiskAccessIndeterminate, .fullDiskAccessIndeterminate),
++            (UninstallRemovalPermission.fullDiskAccessProbeUnavailable, .fullDiskAccessProbeUnavailable),
+         ]
+         for (error, expected) in failures {
+             h.endpoint.beginError = error
