@@ -14,10 +14,11 @@ struct AuthorityUpdateAdmissionStartup: Sendable {
     static func capture(machine: PreparationIntentStore, macID: Data, installationID: Data, accountID: Data,
         activity: ReleaseActivityBarrier, candidate: SignedReleaseEvidence? = nil, readCurrent: @escaping @Sendable () throws -> MachineUpdateAdmissionState,
         readMaintenance: (@Sendable (PreparationIntentStore) throws -> RuntimeMaintenanceAdmissionProjection)? = nil,
-        openBarrier: (UpdateAdmissionScope, PreparationFileIdentity) throws -> UpdateAdmissionBarrier) throws -> Self? {
+        openBarrier: (UpdateAdmissionScope, UpdateAdmissionLockIdentity) throws -> UpdateAdmissionBarrier) throws -> Self? {
         guard macID.count == 16, installationID.count == 16, accountID.count == 16 else { throw RuntimePreparationError.changedScope }
         let initial = try candidate.map { try machine.updateAdmissionState(candidate: $0) } ?? machine.updateAdmissionState()
         guard let registration = initial.registration else { return nil }
+        try registration.requirePersistentLocks()
         guard let inventory = initial.inventory, inventory.macID == macID, inventory.installationID == installationID,
               registration.macID == macID, registration.installationID == installationID,
               inventory.accounts.contains(where: { $0.accountID == accountID }) else { throw RuntimePreparationError.changedScope }

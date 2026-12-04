@@ -13,7 +13,7 @@ final class AuthorityMaintenanceGateMessageTests: XCTestCase {
         let target = try AuthorityMaintenanceBinding(accountID: data(1), attemptID: data(2), revision: data(3),
             incarnation: data(4), connectionID: data(5))
         return try .init(accountID: data(1), attemptID: data(2), revision: revision ?? data(6), installationID: data(7),
-            gate: .init(device: 8, inode: inode), target: target, challenge: challenge ?? data(9))
+            gate: .init(testVolume: 8, fileID: inode), target: target, challenge: challenge ?? data(9))
     }
     private func fields(_ bytes: Data) throws -> [UInt64: CBORValue] {
         guard case .map(let f) = try DeterministicCBOR.decode(bytes, limits: wide) else { throw RuntimePreparationError.invalidRecord }

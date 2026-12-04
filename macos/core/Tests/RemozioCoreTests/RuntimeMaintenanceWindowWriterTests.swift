@@ -31,7 +31,7 @@ private func maintenanceScope(mac: Data = maintenanceData(1), installation: Data
 }
 private func maintenanceValue(_ phase: Window.Phase = .authorized, previous: Window? = nil,
     operation: Window.OperationOutcome? = nil, service: Window.ServiceOutcome? = nil, scope: Window.Scope? = nil,
-    id: Data? = nil, revision: Data? = nil, gateIdentity: PreparationFileIdentity = .init(device: 1, inode: 1),
+    id: Data? = nil, revision: Data? = nil, gateIdentity: UpdateAdmissionLockIdentity = .init(testVolume: 1, fileID: 1),
     requestRevision: Data? = nil) throws -> Window {
     let early = [Window.Phase.authorized, .draining, .stopping, .stopped].contains(phase)
     let outcome = operation ?? (phase == .executing ? .unknown : early ? .notStarted : previous?.operation ?? .unknown)

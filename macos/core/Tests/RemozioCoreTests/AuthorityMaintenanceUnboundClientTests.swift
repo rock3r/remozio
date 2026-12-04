@@ -89,7 +89,7 @@ final class AuthorityMaintenanceUnboundClientTests: XCTestCase, @unchecked Senda
     private func fixture(_ body: @escaping @Sendable (ExplicitStartupFixture) async throws -> Void) throws {
         try RuntimeMaintenanceExplicitRestorationTests().withFixture(body)
     }
-    private static func intent(_ f: ExplicitStartupFixture) async throws -> (Joined, Row, PreparationFileIdentity) {
+    private static func intent(_ f: ExplicitStartupFixture) async throws -> (Joined, Row, UpdateAdmissionLockIdentity) {
         try f.h.seed(.authorized)
         let joined = try await f.join(), phases = try joined.restorationPhases()
         let pending = try await phases.run {
@@ -101,7 +101,7 @@ final class AuthorityMaintenanceUnboundClientTests: XCTestCase, @unchecked Senda
         let gate = try XCTUnwrap(f.h.frame().source.actual.admission.accounts.first { $0.accountID == pending.scope.authority.accountID })
         return (joined, pending, gate.identity)
     }
-    private static func client(_ row: Row, gate: PreparationFileIdentity, driver: Driver,
+    private static func client(_ row: Row, gate: UpdateAdmissionLockIdentity, driver: Driver,
         joined: Joined) throws -> AuthorityMaintenanceXPCClient {
         let context = try AuthorityMaintenanceChannelRequest(action: .open, accountID: row.scope.authority.accountID,
             attemptID: row.id, revision: row.revision, installationID: row.scope.installationID, gate: gate, binding: nil,

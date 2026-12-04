@@ -177,7 +177,7 @@ final class RuntimeMaintenanceRestorationTests: XCTestCase, @unchecked Sendable 
         let context = try owner.openRequest(challenge: maintenanceCloseBytes(133, 32))
         let wrong = try AuthorityMaintenanceChannelRequest(action: .open, accountID: context.accountID,
             attemptID: context.attemptID, revision: context.revision, installationID: context.installationID,
-            gate: .init(device: context.gate.device, inode: context.gate.inode + 1), binding: nil, challenge: context.challenge)
+            gate: .init(volumeUUID: context.gate.volumeUUID!, fileID: context.gate.fileID + 1), binding: nil, challenge: context.challenge)
         let client = try AuthorityMaintenanceXPCClient.openOwned(context: wrong, driver: MaintenanceStopTestDriver())
         do {
             _ = try await client.restoreHealthyOwned(owner: owner, until: .now.advanced(by: .seconds(1)),
@@ -443,7 +443,7 @@ final class RuntimeMaintenanceRestorationFloorTests: XCTestCase {
             try restoring.requireReplacement(restoring.record, replacing: settled)
             XCTAssertThrowsError(try restoring.requireReplacement(restoring.record, replacing: XCTUnwrap(receipts[.executing]).record))
             XCTAssertThrowsError(try XCTUnwrap(receipts[.workSettled]).requireReplacement(restoring.record, replacing: settled))
-            func floors(_ window: Row, machine: PreparationFileIdentity? = nil, account: PreparationFileIdentity? = nil) throws {
+            func floors(_ window: Row, machine: UpdateAdmissionLockIdentity? = nil, account: UpdateAdmissionLockIdentity? = nil) throws {
                 try RuntimeMaintenanceRestoration.requireFloors(machine: f.machine(), release: f.candidate, window: window,
                     expected: before, machineIdentity: machine ?? before.admission.machine, accountID: f.authority.accountID,
                     accountIdentity: account ?? gate.identity)

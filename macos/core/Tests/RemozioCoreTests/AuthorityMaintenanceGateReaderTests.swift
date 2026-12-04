@@ -21,7 +21,7 @@ final class AuthorityMaintenanceGateReaderTests: XCTestCase {
                 scope: scope, phase: .reopenPending, service: .notStopped, shutdownBinding: target)
             try f.edit([RuntimeMaintenanceWindowStorage.createSQL, "PRAGMA user_version=29",
                 "INSERT INTO runtime_maintenance_windows_v1 VALUES(X'\(hex(f.authority.accountID))',X'\(hex(row.id))',X'\(hex(row.revision))',\(row.phase.rawValue),X'\(try hex(row.encoded))')"])
-            func request(revision: Data? = nil, gate: PreparationFileIdentity? = nil, binding: AuthorityMaintenanceBinding? = nil) throws -> AuthorityMaintenanceGateRequest {
+            func request(revision: Data? = nil, gate: UpdateAdmissionLockIdentity? = nil, binding: AuthorityMaintenanceBinding? = nil) throws -> AuthorityMaintenanceGateRequest {
                 try .init(accountID: f.authority.accountID, attemptID: row.id, revision: revision ?? row.revision,
                     installationID: scope.installationID, gate: gate ?? identity, target: binding ?? target, challenge: bytes(17))
             }
@@ -29,7 +29,7 @@ final class AuthorityMaintenanceGateReaderTests: XCTestCase {
             XCTAssertEqual(try f.machine().runtimeMaintenanceGateRecord(request(), account: f.authority, candidate: f.candidate), row)
             let foreign = try AuthorityMaintenanceBinding(accountID: target.accountID, attemptID: target.attemptID, revision: target.revision,
                 incarnation: bytes(99), connectionID: target.connectionID)
-            for q in [try request(revision: target.revision), try request(gate: .init(device: identity.device, inode: identity.inode + 1)),
+            for q in [try request(revision: target.revision), try request(gate: .init(volumeUUID: identity.volumeUUID!, fileID: identity.fileID + 1)),
                       try request(binding: foreign)] {
                 XCTAssertThrowsError(try f.machine().runtimeMaintenanceGateRecord(q, account: f.authority, candidate: f.candidate))
             }

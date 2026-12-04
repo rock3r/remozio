@@ -244,8 +244,8 @@ final class RuntimeMaintenanceRestoration: @unchecked Sendable {
 
     /// Reads the machine frame with the real release: frame, exact window row, frame. No floor write; B's completion is not required.
     static func requireFloors(machine: PreparationIntentStore, release: SignedReleaseEvidence, window: Record,
-        expected: MachineUpdateStableReleaseSnapshot, machineIdentity: PreparationFileIdentity, accountID: Data,
-        accountIdentity: PreparationFileIdentity) throws {
+        expected: MachineUpdateStableReleaseSnapshot, machineIdentity: UpdateAdmissionLockIdentity, accountID: Data,
+        accountIdentity: UpdateAdmissionLockIdentity) throws {
         let before = try machine.stableMachineUpdateSnapshot(candidate: release)
         try machine.requireRuntimeMaintenanceObservationWindow(window, candidate: release)
         let after = try machine.stableMachineUpdateSnapshot(candidate: release)

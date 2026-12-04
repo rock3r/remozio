@@ -63,8 +63,8 @@ def declarations(role):
             values.append(format_declaration(name, [1]))
     if role in (2, 8):
         values.append(format_declaration('authority.update-scheduling-candidate', [1]))
-        values.append(format_declaration('authority.update-admission-registration', [1]))
-        values.append(format_declaration('authority.machine-update-activation', [1, 2, 3, 4]))
+        values.append({0: 'authority.update-admission-registration', 1: [1, 2], 2: [2], 3: {}})
+        values.append({0: 'authority.machine-update-activation', 1: list(range(1, 9)), 2: list(range(5, 9)), 3: {}})
         values.append(format_declaration('authority.machine-update-replacement', [1]))
         values.append(format_declaration('authority.machine-update-completion-intent', [1]))
         values.append(format_declaration('authority.machine-update-policy-intent', [1]))
@@ -74,6 +74,7 @@ def declarations(role):
     if role == 1:
         values.append({0: 'setup.portable', 1: [1, 2, 3, 4], 2: [], 3: {}})
     if role == 8:
+        values.append({0: 'setup.registered-uninstall-drain', 1: [1, 3], 2: [3], 3: {}})
         for name, versions in [('setup.portable', [1, 2, 3, 4]), ('setup.shared-import-journal', [2]),
                                ('setup.shared-import-relay-plan', [1]), ('setup.shared-import-relay-provisioning', [1]),
                                ('setup.shared-import-access-application', [1]), ('setup.shared-import-dns', [1])]:
@@ -97,7 +98,7 @@ def declarations(role):
         values.append({0: 'authority.retained-setup-completion-intent', 1: [1, 2], 2: [2] if role == 8 else [], 3: {}})
         values.append({0: 'authority.retained-setup-promotion-intent', 1: [1], 2: [1] if role == 8 else [], 3: {}})
         values.append({0: 'authority.retained-setup-promotion-ready', 1: [1], 2: [], 3: {}})
-        values.append({0: 'runtime.maintenance-window-record', 1: [1, 2, 3], 2: [1, 3] if role == 8 else [], 3: {}})
+        values.append({0: 'runtime.maintenance-window-record', 1: [1, 2, 3, 4, 5], 2: [1, 3, 4] if role == 8 else [], 3: {}})
     if role in (2, 12):
         values.append({0: 'command.monitor-activity', 1: [1], 2: [1] if role == 2 else [], 3: {}})
     # Recovery fences include the retained settings revision and selected commit.
@@ -140,12 +141,12 @@ def declarations(role):
     if role in (2, 4, 6, 8):
         values.append({0: 'runtime.audit-upgrade-startup-fence', 1: [1], 2: [1] if role == 8 else [], 3: {}})
     if role in (2, 8):
-        # Channel version 3 also dispatches unbound commands. Swift pins AuthorityMaintenanceChannelScope.protocolVersion.
-        values.append({0: 'authority.maintenance-channel', 1: [3], 2: [3], 3: {}})
-        values.append({0: 'authority.maintenance-gate', 1: [1], 2: [1], 3: {}})
+        # Swift pins the channel version in AuthorityMaintenanceChannelScope.
+        values.append({0: 'authority.maintenance-channel', 1: [4], 2: [4], 3: {}})
+        values.append({0: 'authority.maintenance-gate', 1: [2], 2: [2], 3: {}})
         for name in ('authority.maintenance-unbound-release', 'authority.maintenance-unbound-gate'):
-            values.append({0: name, 1: [1], 2: [1], 3: {}})
-        values.append({0: 'authority.maintenance-close-marker', 1: [1], 2: [1] if role == 2 else [], 3: {}})
+            values.append({0: name, 1: [2], 2: [2], 3: {}})
+        values.append({0: 'authority.maintenance-close-marker', 1: [1, 2], 2: [2] if role == 2 else [], 3: {}})
     host_formats = {
         2: [('runtime.activation-plan', [1, 2, 3, 4, 5, 6], []),
             ('runtime.gateway-settings-consumer-host', [1, 2, 3, 4], []),

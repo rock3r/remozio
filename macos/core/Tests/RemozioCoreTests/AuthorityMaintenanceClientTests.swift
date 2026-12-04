@@ -17,7 +17,7 @@ final class AuthorityMaintenanceClientTests: XCTestCase, @unchecked Sendable {
     private func context() throws -> Request {
         try .init(action: .open, accountID: Data(repeating: 1, count: 16), attemptID: Data(repeating: 2, count: 16),
             revision: Data(repeating: 3, count: 16), installationID: Data(repeating: 7, count: 16),
-            gate: .init(device: 8, inode: 9), binding: nil, challenge: Data(repeating: 6, count: 32))
+            gate: .init(testVolume: 8, fileID: 9), binding: nil, challenge: Data(repeating: 6, count: 32))
     }
     private final class Driver: AuthorityMaintenanceClientDriver, Sendable {
         enum Mode: Sendable { case normal, nilReply(Request.Action), malformed(Request.Action), wrongChallenge(Request.Action), foreignBinding(Request.Action), hold(Request.Action), refused(Request.Action) }

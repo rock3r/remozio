@@ -8,34 +8,33 @@ struct AuthorityMaintenanceGateRequest: Equatable, Sendable {
     static func requireFormats(_ release: SignedReleaseEvidence) throws {
         for role: AuthorityCodeRole in [.authority, .setupController] {
             guard let format = release.manifest.components.first(where: { $0.role == role })?.formats.first(where: { $0.name == formatName }),
-                  format.readers.contains(1), format.writers.contains(1) else { throw PreparationStoreError.incompatibleStore }
+                  format.readers.contains(2), format.writers.contains(2) else { throw PreparationStoreError.incompatibleStore }
         }
     }
     let accountID: Data, attemptID: Data, revision: Data, installationID: Data, challenge: Data
-    let gate: PreparationFileIdentity
+    let gate: UpdateAdmissionLockIdentity
     let target: AuthorityMaintenanceBinding
     init(accountID: Data, attemptID: Data, revision: Data, installationID: Data,
-        gate: PreparationFileIdentity, target: AuthorityMaintenanceBinding, challenge: Data) throws {
+        gate: UpdateAdmissionLockIdentity, target: AuthorityMaintenanceBinding, challenge: Data) throws {
         guard [accountID, attemptID, revision, installationID, challenge].allSatisfy({ $0.count == 16 }),
-              gate.inode > 0, target.accountID == accountID, target.attemptID == attemptID else {
+              gate.isValid, target.accountID == accountID, target.attemptID == attemptID else {
             throw RuntimePreparationError.invalidRecord
         }
         self.accountID = accountID; self.attemptID = attemptID; self.revision = revision
         self.installationID = installationID; self.challenge = challenge; self.gate = gate; self.target = target
     }
     var encoded: Data { get throws {
-        try DeterministicCBOR.encode(.map([0: .unsigned(1), 1: .text("authority.maintenance-gate-request"),
+        try DeterministicCBOR.encode(.map([0: .unsigned(2), 1: .text("authority.maintenance-gate-request"),
             2: .bytes(accountID), 3: .bytes(attemptID), 4: .bytes(revision), 5: .bytes(installationID),
-            6: .unsigned(UInt64(gate.device)), 7: .unsigned(gate.inode), 8: .bytes(target.encoded),
+            6: .bytes(gate.volumeBytes), 7: .unsigned(gate.fileID), 8: .bytes(target.encoded),
             9: .bytes(challenge)]), limits: Self.limits)
     } }
     static func decode(_ bytes: Data) throws -> Self {
         guard case .map(let f) = try DeterministicCBOR.decode(bytes, limits: limits), Set(f.keys) == Set(UInt64(0)...9),
-              f[0] == .unsigned(1), f[1] == .text("authority.maintenance-gate-request"),
+              f[0] == .unsigned(2), f[1] == .text("authority.maintenance-gate-request"),
               case .bytes(let target) = f[8] else { throw RuntimePreparationError.invalidRecord }
-        let device = try gateUInt(f[6]); guard device <= UInt64(UInt32.max) else { throw RuntimePreparationError.invalidRecord }
         let value = try Self(accountID: gateData(f[2]), attemptID: gateData(f[3]), revision: gateData(f[4]),
-            installationID: gateData(f[5]), gate: .init(device: UInt32(device), inode: gateUInt(f[7])),
+            installationID: gateData(f[5]), gate: .init(volumeBytes: gateData(f[6]), fileID: gateUInt(f[7])),
             target: .decode(target), challenge: gateData(f[9]))
         guard try value.encoded == bytes else { throw RuntimePreparationError.invalidRecord }; return value
     }
@@ -55,13 +54,13 @@ struct AuthorityMaintenanceGateResponse: Equatable, Sendable {
         self.request = request; self.authorityIncarnation = authorityIncarnation; self.hold = hold; self.admission = admission
     }
     var encoded: Data { get throws {
-        try DeterministicCBOR.encode(.map([0: .unsigned(1), 1: .text("authority.maintenance-gate-response"),
+        try DeterministicCBOR.encode(.map([0: .unsigned(2), 1: .text("authority.maintenance-gate-response"),
             2: .bytes(request.encoded), 3: .bytes(authorityIncarnation),
             4: .unsigned(hold.rawValue), 5: .unsigned(admission.rawValue)]), limits: Self.limits)
     } }
     static func decode(_ bytes: Data, expected: AuthorityMaintenanceGateRequest) throws -> Self {
         guard case .map(let f) = try DeterministicCBOR.decode(bytes, limits: limits), Set(f.keys) == Set(UInt64(0)...5),
-              f[0] == .unsigned(1), f[1] == .text("authority.maintenance-gate-response"),
+              f[0] == .unsigned(2), f[1] == .text("authority.maintenance-gate-response"),
               f[2] == .bytes(try expected.encoded), let hold = Readback.Hold(rawValue: try gateUInt(f[4])),
               let admission = Readback.Admission(rawValue: try gateUInt(f[5])) else {
             throw RuntimePreparationError.invalidRecord

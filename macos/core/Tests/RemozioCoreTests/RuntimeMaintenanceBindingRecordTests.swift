@@ -86,7 +86,7 @@ final class RuntimeMaintenanceBindingRecordTests: XCTestCase {
                 phase: step.0, operation: step.1, service: step.2, shutdownBinding: target)
             try next.requireReplacing(row); XCTAssertEqual(next.formatVersion, 2); row = next
         }
-        let gate = try Record.GateReadback(attemptID: row.id, requestRevision: row.revision, identity: .init(device: 1, inode: 2),
+        let gate = try Record.GateReadback(attemptID: row.id, requestRevision: row.revision, identity: .init(testVolume: 1, fileID: 2),
             authorityIncarnation: target.incarnation, challenge: d(40), responseDigest: d(41, 32), hold: .released, admission: .available)
         let restored = try Record(id: row.id, revision: d(42), purpose: row.purpose, scope: row.scope, phase: .restored,
             operation: .committed, service: .healthy, gate: gate)

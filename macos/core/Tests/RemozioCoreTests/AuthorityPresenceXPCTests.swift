@@ -895,7 +895,7 @@ final class AuthorityPresenceXPCTests: XCTestCase, @unchecked Sendable {
         func call(_ action: AuthorityMaintenanceChannelRequest.Action, binding: AuthorityMaintenanceBinding? = nil) async throws -> AuthorityMaintenanceChannelResponse {
             let request = try AuthorityMaintenanceChannelRequest(action: action, accountID: Data(repeating: 2, count: 16),
                 attemptID: Data(repeating: 5, count: 16), revision: Data(repeating: 6, count: 16), installationID: Data(repeating: 7, count: 16),
-                gate: .init(device: 8, inode: 9), binding: binding, challenge: Data(repeating: 6, count: 32))
+                gate: .init(testVolume: 8, fileID: 9), binding: binding, challenge: Data(repeating: 6, count: 32))
             let result = Box<(Bool, Data?)>((false, nil))
             (connection.remoteObjectProxyWithErrorHandler({ _ in result.value = (true, nil) }) as? any AuthorityMaintenanceXPCProtocol)?.exchange(try request.encoded) { result.value = (true, $0) }
             return try AuthorityMaintenanceChannelResponse.decode(await wait(result), expected: request)

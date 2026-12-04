@@ -26,7 +26,7 @@ enum AuthorityMaintenanceGateObservation {
     /// Both protected reads close before returning. No store or hold lock crosses the ordinary admission probe.
     static func captureUnbound(request: AuthorityMaintenanceUnboundRequest, incarnation: Data,
         hold: AuthorityMaintenanceAdmissionHold,
-        boundary: UpdateAdmissionBoundary, gateIdentity: PreparationFileIdentity,
+        boundary: UpdateAdmissionBoundary, gateIdentity: UpdateAdmissionLockIdentity,
         read: () throws -> RuntimeMaintenanceWindowRecord) throws -> AuthorityMaintenanceUnboundGateResponse {
         guard request.kind == .gate, request.authorityIncarnation == incarnation else {
             throw RuntimePreparationError.changedScope

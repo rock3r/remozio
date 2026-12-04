@@ -10,7 +10,7 @@ final class AuthorityMaintenanceCommandReaderTests: XCTestCase {
     private func data(_ n: UInt8, _ count: Int = 16) -> Data { Data(repeating: n, count: count) }
     private func hex(_ bytes: Data) -> String { bytes.map { String(format: "%02x", $0) }.joined() }
     private func fixture(phase: Record.Phase = .draining, service: Record.ServiceOutcome = .notStopped,
-        gateIncarnation: Data? = nil, bound: Bool = true, _ body: (RuntimeMaintenanceReaderFixture, Record, PreparationFileIdentity) throws -> Void) throws {
+        gateIncarnation: Data? = nil, bound: Bool = true, _ body: (RuntimeMaintenanceReaderFixture, Record, UpdateAdmissionLockIdentity) throws -> Void) throws {
         try MachineUpdateReplacementTests.withMaintenanceReaderFixture { f in
             let snapshot = try f.machine().stableMachineUpdateSnapshot(candidate: f.candidate)
             let gate = try XCTUnwrap(snapshot.admission.accounts.first { $0.accountID == f.authority.accountID }).identity
@@ -30,7 +30,7 @@ final class AuthorityMaintenanceCommandReaderTests: XCTestCase {
             try body(f, record, gate)
         }
     }
-    private func request(_ record: Record, gate: PreparationFileIdentity, action: Request.Action = .open,
+    private func request(_ record: Record, gate: UpdateAdmissionLockIdentity, action: Request.Action = .open,
         installation: Data? = nil, attempt: Data? = nil, revision: Data? = nil, incarnation: Data? = nil,
         bindingRevision: Data? = nil) throws -> Request {
         let current = revision ?? ([.open, .reopen].contains(action) ? record.revision : record.shutdownBinding?.revision ?? record.revision), attempt = attempt ?? record.id
@@ -56,7 +56,7 @@ final class AuthorityMaintenanceCommandReaderTests: XCTestCase {
     func testInstallationAndActualRegisteredGateMustMatchTheRequest() throws {
         try fixture { f, record, gate in
             XCTAssertThrowsError(try read(f, request(record, gate: gate, installation: data(99))))
-            for foreign in [PreparationFileIdentity(device: gate.device, inode: gate.inode + 1), .init(device: gate.device + 1, inode: gate.inode)] {
+            for foreign in [UpdateAdmissionLockIdentity(volumeUUID: gate.volumeUUID!, fileID: gate.fileID + 1), .init(volumeUUID: UUID(), fileID: gate.fileID)] {
                 XCTAssertThrowsError(try read(f, request(record, gate: foreign)))
             }
             XCTAssertEqual(try read(f, request(record, gate: gate)), record)

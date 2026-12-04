@@ -18,7 +18,7 @@ final class RuntimeMaintenanceWindowRecordTests: XCTestCase {
     }
     private func gate(hold: Record.GateReadback.Hold = .released, admission: Record.GateReadback.Admission = .available,
         attempt: Data? = nil) throws -> Record.GateReadback {
-        try .init(attemptID: attempt ?? bytes(3), requestRevision: bytes(4), identity: .init(device: 7, inode: 17),
+        try .init(attemptID: attempt ?? bytes(3), requestRevision: bytes(4), identity: .init(testVolume: 7, fileID: 17),
             authorityIncarnation: bytes(5), challenge: bytes(6), responseDigest: bytes(40, 32), hold: hold, admission: admission)
     }
     private func record(purpose: Record.Purpose = .retainedRuntime, phase: Record.Phase = .authorized,
@@ -189,8 +189,8 @@ final class RuntimeMaintenanceWindowRecordTests: XCTestCase {
         a = scopeFields; target = try array(a[3]); target[1] = .unsigned(UInt64(UInt32.max) - 1); a[3] = .array(target)
         f = original; f[5] = .array(a); XCTAssertNoThrow(try decode(f))
         var maximumGate = readback; maximumGate[2] = .unsigned(UInt64(UInt32.max)); maximumGate[3] = .unsigned(UInt64.max)
-        f = restored; f[10] = .array(maximumGate)
-        XCTAssertEqual(try decode(f).gate?.identity, PreparationFileIdentity(device: UInt32.max, inode: UInt64.max))
+        f = restored; f[0] = .unsigned(1); f[10] = .array(maximumGate)
+        XCTAssertEqual(try decode(f).gate?.identity, UpdateAdmissionLockIdentity(historicalDevice: UInt32.max, fileID: UInt64.max))
         for key in [UInt64(2), 3] {
             f = original; f[key] = .bytes(bytes(9, 15)); XCTAssertThrowsError(try decode(f))
         }

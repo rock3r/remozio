@@ -95,7 +95,7 @@ final class RuntimeMaintenanceBootstrapAdmissionTests: XCTestCase {
     func testGateAppearingDisappearingOrChangingBetweenCaptureAndAcquireRefuses() throws {
         try fixture { _, barrier, account in
             let changed = UpdateAdmissionRegistrationRecord.Account(accountID: accountID,
-                identity: .init(device: account.identity.device, inode: account.identity.inode ^ 1))
+                identity: .init(volumeUUID: account.identity.volumeUUID!, fileID: account.identity.fileID ^ 1))
             for after in [nil, changed] as [UpdateAdmissionRegistrationRecord.Account?] {
                 var current: UpdateAdmissionRegistrationRecord.Account? = account
                 XCTAssertThrowsError(try RuntimeMaintenanceBootstrapGuard.withOwnedRegistration(capture: { current },

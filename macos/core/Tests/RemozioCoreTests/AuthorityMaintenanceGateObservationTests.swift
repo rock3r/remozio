@@ -11,7 +11,7 @@ final class AuthorityMaintenanceGateObservationTests: XCTestCase {
     private typealias Request = AuthorityMaintenanceGateRequest
     private func data(_ n: UInt8, _ count: Int = 16) -> Data { Data(repeating: n, count: count) }
     private final class Fixture: @unchecked Sendable {
-        let files: UpdateAdmissionTestFixture, identity: PreparationFileIdentity
+        let files: UpdateAdmissionTestFixture, identity: UpdateAdmissionLockIdentity
         let clock: AuthorityClock, incarnation: Data
         let row: Record, request: Request, hold: AuthorityMaintenanceAdmissionHold, boundary: UpdateAdmissionBoundary
         init(clock: AuthorityClock? = nil, binding: AuthorityMaintenanceBinding? = nil) throws {

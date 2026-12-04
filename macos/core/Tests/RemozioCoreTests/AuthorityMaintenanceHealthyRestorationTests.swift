@@ -11,7 +11,7 @@ final class AuthorityMaintenanceHealthyRestorationTests: XCTestCase {
     private typealias Record = RuntimeMaintenanceWindowRecord
     private typealias Request = AuthorityMaintenanceChannelRequest
     private final class Fixture: @unchecked Sendable {
-        let files: RuntimeMaintenanceReaderFixture, restoring: Record, gate: PreparationFileIdentity
+        let files: RuntimeMaintenanceReaderFixture, restoring: Record, gate: UpdateAdmissionLockIdentity
         let admission: AuthorityMaintenancePairingAdmission, hold: AuthorityMaintenanceAdmissionHold
         let epoch = Data(repeating: 44, count: 16)
         let ready = Mutex(true), reads = Mutex(0)
@@ -41,7 +41,7 @@ final class AuthorityMaintenanceHealthyRestorationTests: XCTestCase {
         }
         static func hex(_ d: Data) -> String { d.map { String(format: "%02x", $0) }.joined() }
         func request(_ action: Request.Action = .open, binding: AuthorityMaintenanceBinding? = nil,
-            revision: Data? = nil, gate: PreparationFileIdentity? = nil) throws -> Request {
+            revision: Data? = nil, gate: UpdateAdmissionLockIdentity? = nil) throws -> Request {
             try .init(action: action, accountID: restoring.scope.authority.accountID, attemptID: restoring.id,
                 revision: revision ?? restoring.revision, installationID: restoring.scope.installationID,
                 gate: gate ?? self.gate, binding: binding, challenge: AccountPreparationIntent.randomID() + AccountPreparationIntent.randomID())
@@ -253,7 +253,7 @@ final class AuthorityMaintenanceHealthyRestorationTests: XCTestCase {
                 let opened = try XCTUnwrap(f.call(endpoint, f.request())), pending = try f.pending(); try f.persist(pending)
                 let bad = try f.request(.reopen, binding: opened.binding,
                     revision: foreignGate ? pending.revision : f.restoring.revision,
-                    gate: foreignGate ? .init(device: f.gate.device, inode: f.gate.inode + 1) : nil)
+                    gate: foreignGate ? .init(volumeUUID: f.gate.volumeUUID!, fileID: f.gate.fileID + 1) : nil)
                 XCTAssertEqual(try f.call(endpoint, bad)?.outcome, .refused)
                 XCTAssertEqual(try f.hold.gateHold(attemptID: f.restoring.id), .held)
             }

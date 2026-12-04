@@ -157,13 +157,13 @@ final class SetupRetainedOrphanClaim: @unchecked Sendable, CustomStringConvertib
                 self.issuer = issuer; issuerID = ObjectIdentifier(issuer); self.request = request
             }
             func requireCurrent(joined: Joined, row: RuntimeMaintenanceWindowRecord,
-                gate: PreparationFileIdentity) throws {
+                gate: UpdateAdmissionLockIdentity) throws {
                 guard issuer === joined, issuerID == ObjectIdentifier(joined) else { throw RuntimePreparationError.changedScope }
                 try joined.requireUnboundIntentInMemory(row)
                 try request.requireWindow(row, gateIdentity: gate)
             }
         }
-        func issueUnboundGateChallenge(row: RuntimeMaintenanceWindowRecord, gate: PreparationFileIdentity,
+        func issueUnboundGateChallenge(row: RuntimeMaintenanceWindowRecord, gate: UpdateAdmissionLockIdentity,
             probedIncarnation: Data) throws -> UnboundGateChallenge {
             try requireCurrentAuthorization(); try requireUnboundIntentInMemory(row)
             guard let descriptor = row.unboundRelease else { throw RuntimePreparationError.changedScope }

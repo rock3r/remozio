@@ -21,6 +21,7 @@ struct UpdateAdmissionFirstRegistrationIntent: Codable, Equatable {
 
     func checkedRegistration() throws -> UpdateAdmissionRegistrationRecord {
         let registration = try UpdateAdmissionRegistrationRecord.decode(registrationBytes)
+        try registration.requirePersistentLocks()
         guard (6...14).contains(sourceSchema), inventoryRevision.count == 16, releaseDigest.count == 32,
               registration.designatedOwner == nil else { throw PreparationStoreError.corruptRecord }
         return registration

@@ -118,7 +118,7 @@ final class AuthorityMaintenanceAdmissionHoldTests: XCTestCase {
         let row = try Record(id: binding.attemptID, revision: data(14), purpose: .retainedRuntime, scope: scope,
             phase: .reopenPending, service: .notStopped, shutdownBinding: binding)
         let registration = try UpdateAdmissionRegistrationRecord(macID: scope.macID, installationID: scope.installationID,
-            machine: .init(device: 1, inode: 2), accounts: [.init(accountID: authority.accountID, identity: .init(device: 1, inode: 3))],
+            machine: .init(testVolume: 1, fileID: 2), accounts: [.init(accountID: authority.accountID, identity: .init(testVolume: 1, fileID: 3))],
             designatedOwner: nil)
         let projection = try RuntimeMaintenanceAdmissionProjection(record: row, macID: scope.macID,
             installationID: scope.installationID, account: authority, registration: registration)

@@ -6,8 +6,8 @@ struct RuntimeMaintenanceAuthorityCohort {
     let job: InstalledAccountJobManifest
     let accountID: Data
     let targetAccountID: Data
-    let machineIdentity: PreparationFileIdentity
-    let accountIdentity: PreparationFileIdentity
+    let machineIdentity: UpdateAdmissionLockIdentity
+    let accountIdentity: UpdateAdmissionLockIdentity
 
     /// Checked startup declarations only. The fresh custody is issued separately.
     init(startupJob job: InstalledAccountJobManifest, host: InstalledAuthorityCommandConfiguration,

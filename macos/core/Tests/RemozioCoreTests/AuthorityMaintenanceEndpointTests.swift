@@ -72,7 +72,7 @@ final class AuthorityMaintenanceEndpointTests: XCTestCase, @unchecked Sendable {
     private func request(_ action: Request.Action, binding: AuthorityMaintenanceBinding? = nil,
                          installation: UInt8 = 7, inode: UInt64 = 9, challenge: UInt8 = 6) throws -> Request {
         try .init(action: action, accountID: binding?.accountID ?? bytes(1), attemptID: binding?.attemptID ?? bytes(2),
-            revision: binding?.revision ?? bytes(3), installationID: bytes(installation), gate: .init(device: 8, inode: inode),
+            revision: binding?.revision ?? bytes(3), installationID: bytes(installation), gate: .init(testVolume: 8, fileID: inode),
             binding: binding, challenge: bytes(challenge, 32))
     }
     private func invoke(_ e: AuthorityMaintenanceXPCEndpoint, _ data: Data, _ reply: @escaping @Sendable (Data?) -> Void) {

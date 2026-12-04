@@ -112,7 +112,7 @@ final class AuthorityMaintenanceUnboundOperationTests: XCTestCase, @unchecked Se
     func testWrongGateIdentityRefusesBeforeAnyProtectedRead() throws {
         try fixture { owner in
             let operation = try owner.operation(), request = try owner.records.request(.release,
-                gate: .init(device: owner.records.gate.device, inode: owner.records.gate.inode + 1))
+                gate: .init(volumeUUID: owner.records.gate.volumeUUID!, fileID: owner.records.gate.fileID + 1))
             XCTAssertThrowsError(try operation.release(request)); XCTAssertEqual(owner.reads.withLock { $0 }, 0)
             XCTAssertThrowsError(try owner.hold.requireOpen())
         }

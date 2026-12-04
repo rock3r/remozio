@@ -27,8 +27,8 @@ final class UpdateCandidateStorageFixture {
                 return try ReleaseFormat(name: format.name, readers: format.readers.union(versions), writers: format.writers.union(versions))
             }
             formats.append(try .init(name: UpdateSchedulingCandidateRecord.formatName, readers: [1], writers: [1]))
-            if admission { formats.append(try .init(name: UpdateAdmissionRegistrationRecord.formatName, readers: [1], writers: [1])) }
-            if activation { formats.append(try .init(name: MachineUpdateActivationRecord.formatName, readers: [1, 2], writers: [1, 2])) }
+            if admission { formats.append(try .init(name: UpdateAdmissionRegistrationRecord.formatName, readers: [1, 2], writers: [2])) }
+            if activation { formats.append(try .init(name: MachineUpdateActivationRecord.formatName, readers: [1, 2, 5, 6], writers: [5, 6])) }
             if replacement { formats.append(try .init(name: MachineUpdateReplacementRecord.formatName, readers: [1], writers: [1])) }
             if installedReadiness {
                 for required in try MachineUpdateAuthorityReadinessJobTransition.formatRequirements where required.role == component.role {

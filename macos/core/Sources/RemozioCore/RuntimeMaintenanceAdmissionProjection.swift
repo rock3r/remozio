@@ -27,6 +27,7 @@ struct RuntimeMaintenanceAdmissionProjection: Equatable, Sendable, CustomStringC
     }
     init(record: RuntimeMaintenanceWindowRecord?, macID: Data, installationID: Data,
          account: RuntimeMaintenanceWindowRecord.Account, registration: UpdateAdmissionRegistrationRecord) throws {
+        try registration.requirePersistentLocks()
         guard macID.count == 16, installationID.count == 16,
               registration.macID == macID, registration.installationID == installationID else {
             throw RuntimePreparationError.changedScope

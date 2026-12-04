@@ -22,10 +22,10 @@ final class AuthorityMaintenanceListenerScopeTests: XCTestCase {
                          edit: (ReleaseComponent) throws -> ReleaseComponent = { $0 }) throws -> SignedReleaseEvidence {
         let components = try [AuthorityCodeRole.app, .authority, .setupController].map { role in
             var selected = try formats(role)
-            if role != .app { selected.append(try .init(name: AuthorityMaintenanceCloseMarker.formatName, readers: [1], writers: role == .authority ? [1] : [])) }
+            if role != .app { selected.append(try .init(name: AuthorityMaintenanceCloseMarker.formatName, readers: [1, 2], writers: role == .authority ? [2] : [])) }
             if role != .app {
                 for kind in [AuthorityMaintenanceUnboundRequest.Kind.release, .gate] {
-                    selected.append(try .init(name: kind.rawValue, readers: [1], writers: [1]))
+                    selected.append(try .init(name: kind.rawValue, readers: [2], writers: [2]))
                 }
             }
             return try edit(.init(role: role, identifier: identifier(role), generation: 4, relativePath: path(role),

@@ -138,7 +138,7 @@ final class AuthorityMaintenanceIncarnationProbeTests: XCTestCase, @unchecked Se
         let target = try AuthorityMaintenanceBinding(accountID: Self.account, attemptID: data(2), revision: data(3),
             incarnation: f.incarnation, connectionID: data(5))
         let gate = try AuthorityMaintenanceGateRequest(accountID: Self.account, attemptID: data(2), revision: data(8),
-            installationID: data(7), gate: .init(device: 8, inode: 9), target: target, challenge: data(11))
+            installationID: data(7), gate: .init(testVolume: 8, fileID: 9), target: target, challenge: data(11))
         f.endpoint.readGate(try gate.encoded) { _ in }
         XCTAssertEqual(f.entered.wait(timeout: .now() + 3), .success); XCTAssertFalse(f.budget.acquire())
         XCTAssertNil(try f.probe()); XCTAssertEqual(f.invalidations.withLock { $0 }, 1); XCTAssertFalse(f.budget.acquire())
@@ -162,7 +162,7 @@ final class AuthorityMaintenanceIncarnationProbeTests: XCTestCase, @unchecked Se
         let target = try AuthorityMaintenanceBinding(accountID: Self.account, attemptID: data(2), revision: data(3),
             incarnation: gate.incarnation, connectionID: data(5))
         let request = try AuthorityMaintenanceGateRequest(accountID: Self.account, attemptID: data(2), revision: data(8),
-            installationID: data(7), gate: .init(device: 8, inode: 9), target: target, challenge: data(11)).encoded
+            installationID: data(7), gate: .init(testVolume: 8, fileID: 9), target: target, challenge: data(11)).encoded
         let (gateReply, gateSeen) = try gate.invalidationsAtReply { gate.endpoint.readGate(request, reply: $0) }
         XCTAssertNil(gateReply); XCTAssertEqual(gateSeen, 1); XCTAssertEqual(gate.gates.withLock { $0 }, 1)
     }
@@ -223,7 +223,7 @@ final class AuthorityMaintenanceIncarnationProbeTests: XCTestCase, @unchecked Se
     }
     private func context() throws -> Request {
         try .init(action: .open, accountID: Self.account, attemptID: data(2), revision: data(3), installationID: data(7),
-            gate: .init(device: 8, inode: 9), binding: nil, challenge: data(6, 32))
+            gate: .init(testVolume: 8, fileID: 9), binding: nil, challenge: data(6, 32))
     }
     private func client(_ driver: any AuthorityMaintenanceClientDriver) throws -> AuthorityMaintenanceXPCClient {
         try .openOwned(context: context(), driver: driver, timeoutMilliseconds: 500, intervalMilliseconds: 2)

@@ -12,7 +12,7 @@ final class AuthorityMaintenancePairCaptureTests: XCTestCase {
         try f.journal.close(); f.store.close(); return f
     }
     private func open(_ f: MaintenanceStopTestFixture, scope: UpdateOrdinaryAdmissionLease.Scope,
-        drain: UpdateDrainToken? = nil, expected: PreparationFileIdentity? = nil,
+        drain: UpdateDrainToken? = nil, expected: UpdateAdmissionLockIdentity? = nil,
         stores: CheckpointedJournalTests.Fixture, opened: (() -> Void)? = nil,
         verify: @escaping () throws -> Void = {}) throws -> AuthorityJournalCutoverInspection {
         try .openOwnedForMaintenance(accountID: f.cohort.accountID, policy: f.runtime.plan.host.codePolicy,
@@ -51,7 +51,7 @@ final class AuthorityMaintenancePairCaptureTests: XCTestCase {
         let f = try MaintenanceStopTestFixture(), storage = try stores(f.runtime.plan.host.codePolicy)
         var opens = 0
         try f.ordinary.withMachineAdmission { scope in
-            let wrong = PreparationFileIdentity(device: f.cohort.accountIdentity.device, inode: f.cohort.accountIdentity.inode + 1)
+            let wrong = UpdateAdmissionLockIdentity(volumeUUID: f.cohort.accountIdentity.volumeUUID!, fileID: f.cohort.accountIdentity.fileID + 1)
             XCTAssertThrowsError(try open(f, scope: scope, expected: wrong, stores: storage, opened: { opens += 1 }))
             XCTAssertThrowsError(try open(f, scope: scope, stores: storage, opened: { opens += 1 }, verify: { f.drain.close() }))
         }

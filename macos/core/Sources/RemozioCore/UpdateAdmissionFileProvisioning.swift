@@ -7,12 +7,12 @@ enum UpdateAdmissionFileProvisioning {
     enum Mode { case createIfAbsent, requireExisting }
     enum Stage { case staged(UpdateAdmissionScope), published(UpdateAdmissionScope) }
     struct Result: Equatable, Sendable {
-        let identities: [UpdateAdmissionScope: PreparationFileIdentity]
+        let identities: [UpdateAdmissionScope: UpdateAdmissionLockIdentity]
         let createdScopes: Set<UpdateAdmissionScope>
     }
 
     static func prepare(machineDirectory: String, accountID: Data, activity: ReleaseActivityToken,
-        mode: Mode, expected: [UpdateAdmissionScope: PreparationFileIdentity]?,
+        mode: Mode, expected: [UpdateAdmissionScope: UpdateAdmissionLockIdentity]?,
         verifyCurrent: @escaping () throws -> Void) throws -> Result {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         let directory = try ReleaseDestinationLease.acquire(path: machineDirectory)
@@ -23,7 +23,7 @@ enum UpdateAdmissionFileProvisioning {
 
     // Same-owner fixtures exercise the actual files. They cannot grant Root installation authority.
     static func prepare(directory: ReleaseDestinationLease, owner: uid_t, accountID: Data, activity: ReleaseActivityToken,
-        mode: Mode, expected: [UpdateAdmissionScope: PreparationFileIdentity]?,
+        mode: Mode, expected: [UpdateAdmissionScope: UpdateAdmissionLockIdentity]?,
         verifyCurrent: @escaping () throws -> Void, didStage: (Stage) throws -> Void = { _ in }) throws -> Result {
         let scopes: [UpdateAdmissionScope] = [.machine, .account(accountID)]
         let names = try Dictionary(uniqueKeysWithValues: scopes.map { ($0, try $0.fileName) })
@@ -40,7 +40,7 @@ enum UpdateAdmissionFileProvisioning {
         try verify()
         // The loan keeps the exclusive lock through publication even if the token closes concurrently.
         return try activity.withExclusiveLoan(in: directory) { try directory.withDirectory { parent in
-            var identities: [UpdateAdmissionScope: PreparationFileIdentity] = [:], created = Set<UpdateAdmissionScope>()
+            var identities: [UpdateAdmissionScope: UpdateAdmissionLockIdentity] = [:], created = Set<UpdateAdmissionScope>()
             for scope in scopes {
                 let name = names[scope]!
                 let fd = openat(parent, name, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
@@ -102,45 +102,42 @@ enum UpdateAdmissionFileProvisioning {
         didStage: (Stage) throws -> Void) throws -> UpdateAdmissionRegistrationRecord {
         let revision = UUID()
         let scopes = [UpdateAdmissionScope.machine] + inventory.accounts.map { UpdateAdmissionScope.account($0.accountID) }
-        var staging: [(name: String, identity: PreparationFileIdentity)] = []
+        var stagedFiles: [(name: String, fd: Int32)] = []
+        var identities: [UpdateAdmissionLockIdentity] = []
         var retaining = false
         defer {
             if !retaining {
-                for file in staging {
-                    var info = stat()
-                    if fstatat(parent, file.name, &info, AT_SYMLINK_NOFOLLOW) == 0,
-                       UInt32(bitPattern: info.st_dev) == file.identity.device, info.st_ino == file.identity.inode {
+                for file in stagedFiles {
+                    var held = stat(), named = stat()
+                    if fstat(file.fd, &held) == 0, fstatat(parent, file.name, &named, AT_SYMLINK_NOFOLLOW) == 0,
+                       (try? UpdateAdmissionLockIdentity.requireSameFile(held, named)) != nil {
                         _ = unlinkat(parent, file.name, 0)
                     }
                 }
                 _ = fsync(parent)
             }
+            for file in stagedFiles { _ = Darwin.close(file.fd) }
         }
         for (index, scope) in scopes.enumerated() {
             try verify()
             let name = stagingName(revision, index)
             let fd = openat(parent, name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
             guard fd >= 0 else { throw JournalLeaseError.system(errno) }
-            defer { _ = Darwin.close(fd) }
-            var info = stat()
-            guard fstat(fd, &info) == 0 else { throw JournalLeaseError.system(errno) }
-            staging.append((name, .init(device: UInt32(bitPattern: info.st_dev), inode: info.st_ino)))
+            stagedFiles.append((name, fd))
             guard let acl = acl_init(0) else { throw JournalLeaseError.system(errno) }
             defer { acl_free(UnsafeMutableRawPointer(acl)) }
             guard acl_set_fd(fd, acl) == 0 else { throw JournalLeaseError.system(errno) }
-            guard try inspect(fd, parent: parent, name: name, owner: owner) == staging[index].identity else {
-                throw JournalLeaseError.identityChanged
-            }
+            identities.append(try inspect(fd, parent: parent, name: name, owner: owner))
             try synchronize(fd)
             try didStage(.staged(scope))
         }
         try synchronize(parent)
         try verify()
-        let accounts = zip(inventory.accounts, staging.dropFirst()).map { account, file in
-            UpdateAdmissionRegistrationRecord.Account(accountID: account.accountID, identity: file.identity)
+        let accounts = zip(inventory.accounts, identities.dropFirst()).map { account, identity in
+            UpdateAdmissionRegistrationRecord.Account(accountID: account.accountID, identity: identity)
         }
         let value = try UpdateAdmissionRegistrationRecord(macID: inventory.macID, installationID: inventory.installationID,
-            machine: staging[0].identity, accounts: accounts, designatedOwner: nil, revision: revision)
+            machine: identities[0], accounts: accounts, designatedOwner: nil, revision: revision)
         // A failed intent publication may already have reached the directory. Retain the staged files in that case.
         retaining = true
         try retain(value)
@@ -205,15 +202,15 @@ enum UpdateAdmissionFileProvisioning {
         ".remozio-first-admission-\(revision.uuidString)-\(index)"
     }
 
-    private static func inspect(_ fd: Int32, parent: Int32, name: String, owner: uid_t) throws -> PreparationFileIdentity {
+    private static func inspect(_ fd: Int32, parent: Int32, name: String, owner: uid_t) throws -> UpdateAdmissionLockIdentity {
         var held = stat(), named = stat()
         guard fstat(fd, &held) == 0, fstatat(parent, name, &named, AT_SYMLINK_NOFOLLOW) == 0 else { throw JournalLeaseError.system(errno) }
-        guard held.st_dev == named.st_dev, held.st_ino == named.st_ino, held.st_size == 0,
-              held.st_mode & 0o7777 == 0o600 else { throw JournalLeaseError.unsafeMetadata }
+        try UpdateAdmissionLockIdentity.requireSameFile(held, named)
+        guard held.st_size == 0, held.st_mode & 0o7777 == 0o600 else { throw JournalLeaseError.unsafeMetadata }
         let flags = fcntl(fd, F_GETFD)
         guard flags >= 0, flags & FD_CLOEXEC != 0 else { throw JournalLeaseError.unsafeMetadata }
         try ProtectedStorageMetadata.validate(fd, held, directory: false, privateObject: true, owner: owner, ancestorOwner: owner)
-        return .init(device: UInt32(bitPattern: held.st_dev), inode: held.st_ino)
+        return try UpdateAdmissionLockIdentity.read(from: fd)
     }
     private static func synchronize(_ fd: Int32) throws { guard fsync(fd) == 0 else { throw JournalLeaseError.system(errno) } }
 }
