@@ -73,9 +73,9 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
         return AuthorityJournal(requests: requests)
     }
     private func relay(_ journal: AuthorityJournal) -> PushRelayRoot {
-        let registration = try! GatewayRegistrationIdentity(ownerID: id(20), macID: id(1), accountID: id(2), gatewayID: id(21),
-            lifecycleEpoch: id(22), rootPublicKey: signer.publicKey)
-        return PushRelayRoot(journal: journal, signer: signer, registration: PushRelayRegistration(registration: registration, relaySenderID: id(23)),
+        let identity = try! PushRelayBindingIdentity(ownerID: id(20), macID: id(1), accountID: id(2), relaySenderID: id(23),
+            lifecycleEpoch: id(22))
+        return PushRelayRoot(journal: journal, signer: signer, registration: PushRelayRegistration(identity: identity),
             clock: { [clock] in clock.now() }, wall: { [clock] in clock.wall() },
             routing: { _, _ in PresenceRouting(destination: .phones, reason: .manualAway, detectionLimited: false) })
     }

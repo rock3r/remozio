@@ -58,7 +58,6 @@ public struct InstalledAuthorityCommandConfiguration: Sendable, CustomStringConv
         }
         try requirePolicy(command.presence.endpoint.appPolicy, role: .app)
         try requirePolicy(command.presence.wake.request.service.transportPolicy, role: .transport)
-        try requirePolicy(command.presence.wake.gatewayPolicy, role: .notificationGateway)
         if jobPlacement == .systemAccount {
             let paths = try RuntimePreparationPaths(accountID: command.accountID)
             guard machineDirectory == MachineBootstrap.machineDirectory,

@@ -48,3 +48,15 @@ public struct AuthorityPhonePushStartupConfiguration: Sendable, CustomStringConv
     }
     private static var limits: CBORLimits { get throws { try .init(maxBytes: 2048, maxDepth: 1, maxItems: 16) } }
 }
+
+/// Routing compatibility from protected setup. Constructing this value does not authenticate installation.
+public struct AuthorityPhonePushPolicy: Sendable {
+    public let registration: GatewayRegistrationIdentity
+    public let projectID: String
+    public let senderID: String
+    public let packageName: String
+    public init(registration: GatewayRegistrationIdentity, projectID: String, senderID: String, packageName: String) throws {
+        _ = try PhonePushTokenOffer(token: "validation", projectID: projectID, senderID: senderID, packageName: packageName)
+        self.registration = registration; self.projectID = projectID; self.senderID = senderID; self.packageName = packageName
+    }
+}
