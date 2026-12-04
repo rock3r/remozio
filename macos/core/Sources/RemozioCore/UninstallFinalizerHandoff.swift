@@ -156,29 +156,30 @@ struct UninstallFinalizerHandoff {
                 identity: binding.protectedRoot, owner: 0)
             try custody.shortcut.verifyRetired(plan, verifying: custody.validate)
             guard try retirement.inspect() == .exact else { throw UninstallFinalizerExecution.Failure.retirementUnverified }
+            let deadline = started + UninstallFinalizerExecution.maximumLifetime
+            var fullDiskAccessReset = false
             try finish(verifyJobsAbsent: {
                 try Self.requireDaemonAbsent(binding.daemonPID)
                 try UninstallFinalizerJobAbsence.verify(plan: plan)
                 try custody.shortcut.verifyRetired(plan, verifying: custody.validate)
             }, inspectRetirement: retirement.inspect, retire: {
-                try retirement.retire {
+                try retirement.retire(beforeMove: {
+                    fullDiskAccessReset = resetFullDiskAccess(until: deadline)
+                }, verifying: {
                     try custody.validate()
                     try UninstallDrainCoordinator.verifyLegacyFinalizerPlan(plan)
                     try custody.shortcut.verifyRetired(plan, verifying: custody.validate)
-                    guard ContinuousClock.now < started + UninstallFinalizerExecution.maximumLifetime else {
+                    guard ContinuousClock.now < deadline else {
                         throw UninstallFinalizerExecution.Failure.expired
                     }
                     guard try UninstallFinalizerHandoff.validateProtectedRoot(plan) == binding.protectedRoot else {
                         throw UninstallDrainError.wrongInstallation
                     }
-                }
+                })
             })
-            let deadline = started + UninstallFinalizerExecution.maximumLifetime
             try UninstallPackageRecovery.completeFromFinalizer(plan: plan, profile: profile, authority: authority,
                 custody: custody, binding: binding, deadline: deadline) {
-                    // Finish using Full Disk Access before clearing the app's grant.
-                    let reset = resetFullDiskAccess(until: deadline)
-                    try channel.send(.completed(attempt: binding.attempt, fullDiskAccessReset: reset), until: deadline)
+                    try channel.send(.completed(attempt: binding.attempt, fullDiskAccessReset: fullDiskAccessReset), until: deadline)
                 }
         }
 

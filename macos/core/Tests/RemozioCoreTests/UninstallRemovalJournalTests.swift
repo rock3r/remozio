@@ -600,7 +600,14 @@ final class UninstallRemovalJournalTests: XCTestCase {
             }
             try requireByte(1)
             XCTAssertEqual(try retirement.inspect(), .exact)
-            try retirement.retire(verifying: {})
+            var beforeMoveCount = 0
+            try retirement.retire(beforeMove: {
+                beforeMoveCount += 1
+                XCTAssertTrue(FileManager.default.fileExists(atPath: executable.path))
+            }, verifying: {
+                XCTAssertTrue(FileManager.default.fileExists(atPath: executable.path))
+            })
+            XCTAssertEqual(beforeMoveCount, 1)
             XCTAssertEqual(try retirement.inspect(), .retired)
             XCTAssertFalse(FileManager.default.fileExists(atPath: tree.path))
             let moved = URL(fileURLWithPath: destination.path).appendingPathComponent("Remozio.retired/observer")

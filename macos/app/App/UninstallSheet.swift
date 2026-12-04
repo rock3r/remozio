@@ -49,9 +49,6 @@ struct UninstallSheet: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { Task { await controls.refresh() } }
         }
-        .onChange(of: controls.removalResult) { _, result in
-            if case .completed? = result { dismiss() }
-        }
         .onDisappear { controls.close() }
     }
 

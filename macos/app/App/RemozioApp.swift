@@ -35,7 +35,7 @@ struct RemozioApp: App {
                 CommandCallerSettingsForm()
                 AuditUpgradeSettingsSection()
                 GatewaySettingsSection()
-                UninstallSettingsSection()
+                UninstallSettingsSection(applicationDelegate: applicationDelegate)
             }
             .formStyle(.grouped)
             .frame(minWidth: 440, idealWidth: 500, minHeight: 240)
@@ -44,8 +44,10 @@ struct RemozioApp: App {
 }
 
 private struct UninstallSettingsSection: View {
+    let applicationDelegate: RemozioApplicationDelegate
     @State private var showingUninstall = false
     @State private var uninstallControls = MacUninstallControls()
+    @State private var settingsWindow: NSWindow?
     @State private var completionMessage = String(localized: "Remozio was removed")
     @State private var fullDiskAccessWarning = String(localized: "If Remozio is still listed under Full Disk Access in System Settings, remove it.")
     @State private var preferencesDomain = Bundle.main.bundleIdentifier
@@ -53,26 +55,37 @@ private struct UninstallSettingsSection: View {
     var body: some View {
         Section("Uninstall") {
             Button("Uninstall Remozio…") {
+                settingsWindow = NSApp.keyWindow
                 uninstallControls = MacUninstallControls()
                 showingUninstall = true
             }
         }
-        .sheet(isPresented: $showingUninstall, onDismiss: uninstallDismissed) {
+        .sheet(isPresented: $showingUninstall, onDismiss: presentUninstallCompletion) {
             UninstallSheet(controls: uninstallControls)
+        }
+        .onChange(of: uninstallControls.removalResult) { _, result in
+            guard case .completed? = result else { return }
+            showingUninstall = false
+            presentUninstallCompletion()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndSheetNotification)) { event in
+            guard let window = event.object as? NSWindow, window === settingsWindow else { return }
+            presentUninstallCompletion()
         }
     }
 
-    private func uninstallDismissed() {
-        uninstallControls.close()
-        uninstallControls.reportCompletionAfterDismissal { fullDiskAccessReset in
-            let alert = NSAlert()
-            alert.messageText = completionMessage
-            if !fullDiskAccessReset { alert.informativeText = fullDiskAccessWarning }
-            alert.runModal()
-            if let preferencesDomain {
-                UserDefaults.standard.removePersistentDomain(forName: preferencesDomain)
+    private func presentUninstallCompletion() {
+        Task { @MainActor in
+            guard !showingUninstall, settingsWindow?.attachedSheet == nil else { return }
+            uninstallControls.close()
+            uninstallControls.reportCompletionAfterDismissal { fullDiskAccessReset in
+                let alert = NSAlert()
+                alert.messageText = completionMessage
+                if !fullDiskAccessReset { alert.informativeText = fullDiskAccessWarning }
+                NSApp.activate()
+                alert.runModal()
+                applicationDelegate.terminateAfterUninstall(preferencesDomain: preferencesDomain)
             }
-            NSApp.terminate(nil)
         }
     }
 }
@@ -81,12 +94,21 @@ private struct UninstallSettingsSection: View {
 final class RemozioApplicationDelegate: NSObject, NSApplicationDelegate {
     let recovery = MacSetupRecoveryControls()
     private var terminating = false
+    private var uninstallPreferencesDomain: String?
+
+    func terminateAfterUninstall(preferencesDomain: String?) {
+        uninstallPreferencesDomain = preferencesDomain
+        NSApp.terminate(nil)
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !terminating else { return .terminateLater }
         terminating = true
         Task {
             await recovery.close()
+            if let uninstallPreferencesDomain {
+                UserDefaults.standard.removePersistentDomain(forName: uninstallPreferencesDomain)
+            }
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
