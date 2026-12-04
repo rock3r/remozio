@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import OSLog
 import RemozioProtocol
 
 public enum AdministrativeSetupServiceError: Error, Equatable { case invalidConfiguration, changedConfiguration, wrongRelease, wrongExecutable }
@@ -223,6 +224,20 @@ public final class AdministrativeSetupService: @unchecked Sendable {
                 }, verifyExecutable: self.validateRunningExecutable)
             }
         }
+        func recoverFirstUpdateAdmission() {
+            let logger = Logger(subsystem: "dev.sebastiano.remozio.macos.setup", category: "update-admission")
+            do {
+                let outcome = try UpdateAdmissionFirstRegistrationRecovery.recoverAtStartup(configuration: configuration,
+                    activity: activity, verifyHost: verifyHost)
+                if outcome == .recoveryRequired { logger.error("Update admission startup: recovery-required") }
+            } catch ReleaseActivityError.busy {
+                logger.notice("Update admission startup: deferred-busy")
+            } catch UpdateAdmissionBarrierError.busy {
+                logger.notice("Update admission startup: recovery-priority")
+            } catch {
+                logger.error("Update admission startup: recovery-failed")
+            }
+        }
         func checkHost() throws -> AdministrativeSetupLifecycle.HostCheck {
             let inspected = try checkedStartup()
             return .init(verifyInventory: { inventory in
@@ -305,17 +320,24 @@ public final class AdministrativeSetupService: @unchecked Sendable {
 
     /// The startup hold ends before a pending lifecycle can block an existing exclusive cutover.
     private static func startupSequence<Verified, Value>(_ activity: ReleaseActivityBarrier,
-        verify: () throws -> Verified, makePending: (Verified) throws -> Value) throws -> Value {
-        let startup = try activity.acquireSetupStartupInspection()
+        verify: () throws -> Verified, hasRecovery: (Verified) throws -> Bool,
+        recover: (Verified) throws -> Void, makePending: (Verified) throws -> Value) throws -> Value {
+        var startup = try activity.acquireSetupStartupInspection()
         defer { startup.close() }
         let verified = try verify()
+        if try hasRecovery(verified) {
+            startup.close()
+            try recover(verified)
+            startup = try activity.acquireSetupStartupInspection()
+        }
         return try makePending(verified)
     }
     /// Runs the same startup ownership sequence with ordinary fixtures. It cannot run Root checks or a native listener.
     static func openOwnedStartup<Verified, Value>(_ activity: ReleaseActivityBarrier,
-        verify: () throws -> Verified, makePending: (Verified) throws -> Value) throws -> Value {
+        verify: () throws -> Verified, hasRecovery: (Verified) throws -> Bool = { _ in false },
+        recover: (Verified) throws -> Void = { _ in }, makePending: (Verified) throws -> Value) throws -> Value {
         try RuntimeMaintenanceOwnedControl.require()
-        return try startupSequence(activity, verify: verify, makePending: makePending)
+        return try startupSequence(activity, verify: verify, hasRecovery: hasRecovery, recover: recover, makePending: makePending)
     }
     public static func open(configurationPath: String) throws -> AdministrativeSetupService {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
@@ -345,6 +367,11 @@ public final class AdministrativeSetupService: @unchecked Sendable {
                     path: path, bundle: bundle, placement: placement, processLease: instance, activity: activity, release: release, nativeMode: nativeMode)
                 try host.validateStartup()
                 return host
+            }, hasRecovery: { host in
+                try UpdateAdmissionFirstRegistrationRecovery.isPending(machineDirectory: host.configuration.machineDirectory)
+            }, recover: { host in
+                host.recoverFirstUpdateAdmission()
+                try host.validateStartup()
             }, makePending: { host in
                 let routing = AdministrativeSetupLifecycle.Routing(validateStartup: { try host.shutdown.validateRecoveryCustody() })
                 let signal = Signal()
