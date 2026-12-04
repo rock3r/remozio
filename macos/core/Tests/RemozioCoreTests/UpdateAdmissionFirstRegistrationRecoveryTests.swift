@@ -156,10 +156,10 @@ final class UpdateAdmissionFirstRegistrationRecoveryTests: XCTestCase {
         XCTAssertEqual(try f.machine.store.retainedRuntimeCompatibilityInputs().schemaVersion, 16)
         XCTAssertFalse(try hasIntent(f))
         for (scope, identity) in [(UpdateAdmissionScope.machine, registration.machine)] + registration.accounts.map({ (.account($0.accountID), $0.identity) }) {
-            var info = stat()
-            XCTAssertEqual(lstat(try f.path(scope), &info), 0)
-            XCTAssertEqual(UInt32(bitPattern: info.st_dev), identity.device)
-            XCTAssertEqual(info.st_ino, identity.inode)
+            let file = Darwin.open(try f.path(scope), O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+            guard file >= 0 else { throw JournalLeaseError.system(errno) }
+            defer { _ = Darwin.close(file) }
+            XCTAssertEqual(try UpdateAdmissionLockIdentity.read(from: file), identity)
         }
     }
 
