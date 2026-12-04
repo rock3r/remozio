@@ -41,7 +41,7 @@ enum JournalContinuityDigest {
             guard let name = sqlite3_column_text(row, 0) else { throw JournalDatabaseError.incompatibleStore }
             tables.insert(String(cString: name))
         }
-        guard (12...18).contains(tier), !permanentReplay || (recoveryFormat && tier >= 15), !pushRelay || permanentReplay else {
+        guard (12...18).contains(tier), !permanentReplay || (recoveryFormat && tier >= 15) else {
             throw JournalDatabaseError.incompatibleStore
         }
         if permanentReplay { try PermanentReplayJournal.validateSchema(on: db) }

@@ -285,12 +285,11 @@ public final class JournalDatabase {
         return PairingRecoveryStageJournal(db: db)
     }
 
-    /// Nil until the first push relay write installs the relay format.
+    /// Nil until the first push relay write creates the relay tables.
     fileprivate func pushRelay(_ token: UUID, install: Bool) throws -> PushRelayJournal? {
         _ = try access(token)
         guard let db else { throw JournalDatabaseError.expiredTransaction }
-        // Startup installs permanent replay before any relay write, so the relay format follows format 20 directly.
-        if install { try AuthorityJournalSchema.installPushRelayFormat(on: db) }
+        if install { try AuthorityJournalSchema.installPushRelayTables(on: db) }
         guard try AuthorityJournalSchema.pushRelayInstalled(on: db) else { return nil }
         return PushRelayJournal(db: db)
     }
@@ -549,8 +548,8 @@ public final class JournalDatabase {
         let version = try expectedVersion ?? AuthorityJournalSchema.featureTier(on: db)
         if format >= AuthorityJournalSchema.recoveryFormat {
             _ = try JournalContinuityDigest.requireCatalog(db, recoveryFormat: true, tier: version,
-                permanentReplay: format >= AuthorityJournalSchema.permanentReplayFormat,
-                pushRelay: format >= AuthorityJournalSchema.pushRelayFormat)
+                permanentReplay: format == AuthorityJournalSchema.permanentReplayFormat,
+                pushRelay: AuthorityJournalSchema.pushRelayInstalled(on: db))
             try PairingRecoveryStageJournal.validateStorage(on: db)
         } else {
             try statement("""

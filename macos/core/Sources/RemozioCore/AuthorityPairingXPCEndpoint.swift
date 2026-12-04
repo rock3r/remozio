@@ -537,12 +537,19 @@ final class AuthorityPairingXPCEndpoint: NSObject, AuthorityPairingXPCProtocol, 
 }
 
 /// Existing presence selectors keep version 1. Pairing has an independent version handshake on the signed app channel.
-@objc public protocol AuthorityAppXPCProtocol: AuthorityPresenceXPCProtocol, AuthorityPairingXPCProtocol, AuthorityVersionedPairedPhoneXPCProtocol, AuthorityInstalledPairingXPCProtocol {}
+@objc public protocol AuthorityAppXPCProtocol: AuthorityPresenceXPCProtocol, AuthorityPairingXPCProtocol, AuthorityVersionedPairedPhoneXPCProtocol, AuthorityInstalledPairingXPCProtocol, AuthorityPushRelayXPCProtocol {}
 
 final class AuthorityAppXPCEndpoint: NSObject, AuthorityAppXPCProtocol, @unchecked Sendable {
     let presence: AuthorityPresenceXPCEndpoint
     let pairing: AuthorityPairingXPCEndpoint
-    init(presence: AuthorityPresenceXPCEndpoint, pairing: AuthorityPairingXPCEndpoint) { self.presence = presence; self.pairing = pairing }
+    let pushRelay: PushRelayControlEndpoint?
+    init(presence: AuthorityPresenceXPCEndpoint, pairing: AuthorityPairingXPCEndpoint, pushRelay: PushRelayControlEndpoint? = nil) {
+        self.presence = presence; self.pairing = pairing; self.pushRelay = pushRelay
+    }
+    func pushRelayControl(_ payload: Data, reply: @escaping @Sendable (Data?) -> Void) {
+        guard let pushRelay else { reply(nil); return }
+        pushRelay.pushRelayControl(payload, reply: reply)
+    }
     func hello(reply: @escaping @Sendable (UInt64) -> Void) { presence.hello(reply: reply) }
     func current(reply: @escaping @Sendable (Data?) -> Void) { presence.current(reply: reply) }
     func publish(_ payload: Data, reply: @escaping @Sendable (Data?) -> Void) { presence.publish(payload, reply: reply) }

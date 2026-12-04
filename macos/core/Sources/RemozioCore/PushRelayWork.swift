@@ -38,7 +38,7 @@ public struct PushRelayWorkBatch: Sendable, Equatable {
         })
     }
 
-    private static var limits: CBORLimits { get throws { try CBORLimits(maxBytes: 32_768, maxDepth: 3, maxItems: 64) } }
+    private static var limits: CBORLimits { get throws { try CBORLimits(maxBytes: 32_768, maxDepth: 3, maxItems: 256) } }
 }
 
 /// Transport's report of one HTTP exchange. Status 0 means that no HTTP reply arrived.
@@ -73,7 +73,7 @@ public struct PushRelayWorkResult: Sendable, Equatable {
         return try PushRelayWorkResult(workID: workID, status: Int(status), retryAfter: retryAfter, body: body)
     }
 
-    private static var limits: CBORLimits { get throws { try CBORLimits(maxBytes: 8192, maxDepth: 1, maxItems: 8) } }
+    private static var limits: CBORLimits { get throws { try CBORLimits(maxBytes: 8192, maxDepth: 1, maxItems: 16) } }
 }
 
 private extension UUID {

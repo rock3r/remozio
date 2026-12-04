@@ -14,6 +14,14 @@ public enum PushRelayStatus: Equatable, Sendable {
     case unreachable
 }
 
+/// The relay key. In Root it is a Secure Enclave key that only Root can use.
+protocol PushRelaySigning: Sendable {
+    var publicKey: Data { get }
+    /// A raw 64-byte P-256 signature (r || s).
+    func sign(_ input: Data) throws -> Data
+}
+extension EnclaveAuthorityRequestSigner: PushRelaySigning {}
+
 /// Root's push relay sender. Root decides every request and signs it with the relay key.
 /// Transport fetches signed requests, sends them, and returns the HTTP results. Transport cannot change a signed byte.
 ///
@@ -51,7 +59,7 @@ public final class PushRelayRoot: @unchecked Sendable {
 
     private let state = Mutex(State())
     private let journal: AuthorityJournal
-    private let signer: EnclaveAuthorityRequestSigner
+    private let signer: any PushRelaySigning
     private let registration: PushRelayRegistration
     private let clock: @Sendable () throws -> AuthorityMoment
     private let wall: @Sendable () throws -> UInt64
@@ -59,7 +67,7 @@ public final class PushRelayRoot: @unchecked Sendable {
     private let session = UUID()
     let publicKey: Data
 
-    init(journal: AuthorityJournal, signer: EnclaveAuthorityRequestSigner, registration: PushRelayRegistration,
+    init(journal: AuthorityJournal, signer: any PushRelaySigning, registration: PushRelayRegistration,
          clock: @escaping @Sendable () throws -> AuthorityMoment, wall: @escaping @Sendable () throws -> UInt64,
          routing: @escaping @Sendable (ApprovalRequestCoordinator, AuthorityMoment) throws -> PresenceRouting) {
         self.journal = journal; self.signer = signer; self.registration = registration

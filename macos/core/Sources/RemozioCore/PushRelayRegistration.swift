@@ -39,7 +39,7 @@ struct PushRelayRegistration: Sendable {
             let candidate = try GatewayTokenCandidate.decode(phone.candidate, limits: limits)
             guard proof.binding == candidate.binding else { throw GatewayAuthorityError.wrongScope }
             guard wall < candidate.expiresAtUnixMillis else { throw GatewayAuthorityError.expired }
-            try tx.updatePushRelay { try $0.advance(phoneID: phone.phoneID, candidate: phone.candidate, from: phone.state, to: .active) }
+            try tx.updatePushRelay { _ = try $0.advance(phoneID: phone.phoneID, candidate: phone.candidate, from: phone.state, to: .active) }
             return .outcome(correlationID: correlation, outcome: .proofCommitted)
         default: throw AuthorityXPCError.invalidMessage
         }

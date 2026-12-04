@@ -176,9 +176,11 @@ public struct PushRelayMacAllowance: Sendable, Equatable {
     public static let workerName = "remozio-push-relay"
     public let secretName: String
     public let secretValue: String
+    public let publicKey: Data
 
     public init(publicKey: Data) throws {
         guard publicKey.count == 65, publicKey.first == 4 else { throw PushRelayError.invalidField }
+        self.publicKey = publicKey
         let digest = SHA256.hash(data: publicKey).prefix(8).map { String(format: "%02x", $0) }.joined()
         secretName = "MAC_KEY_" + digest
         secretValue = PushRelayBase64URL.encode(publicKey)
