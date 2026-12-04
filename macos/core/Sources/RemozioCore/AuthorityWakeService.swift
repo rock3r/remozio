@@ -240,9 +240,15 @@ public actor AuthorityWakeService {
                     ownerRouting: ownerRouting, phonePush: phoneCapability.publication, phonePushSource: { phoneCapability.publication },
                     gatewayRevocations: gatewayRevocations)
             }
-            let relaySigner = try AuthorityKeyProvisioning.restoreOrCreateRelayKey(
-                directoryPath: (configuration.request.keyRecordPath as NSString).deletingLastPathComponent,
-                macID: configuration.request.service.macID, accountID: configuration.request.service.accountID)
+            let relaySigner: EnclaveAuthorityRequestSigner
+            do {
+                relaySigner = try AuthorityKeyProvisioning.restoreOrCreateRelayKey(
+                    directoryPath: (configuration.request.keyRecordPath as NSString).deletingLastPathComponent,
+                    macID: configuration.request.service.macID, accountID: configuration.request.service.accountID)
+            } catch {
+                PushRelaySettingsDiagnostic.authorityKeyUnavailable.record()
+                throw error
+            }
             let relayRouting: @Sendable (ApprovalRequestCoordinator, AuthorityMoment) throws -> PresenceRouting =
                 ownerRouting ?? { _, _ in try routing() }
             let relayRegistration = PushRelayRegistration(registration: configuration.registration)

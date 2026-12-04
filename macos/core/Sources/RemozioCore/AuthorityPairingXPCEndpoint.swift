@@ -547,7 +547,11 @@ final class AuthorityAppXPCEndpoint: NSObject, AuthorityAppXPCProtocol, @uncheck
         self.presence = presence; self.pairing = pairing; self.pushRelay = pushRelay
     }
     func pushRelayControl(_ payload: Data, reply: @escaping @Sendable (Data?) -> Void) {
-        guard let pushRelay else { reply(nil); return }
+        guard let pushRelay else {
+            PushRelaySettingsDiagnostic.authorityEndpointUnavailable.record()
+            reply(nil)
+            return
+        }
         pushRelay.pushRelayControl(payload, reply: reply)
     }
     func hello(reply: @escaping @Sendable (UInt64) -> Void) { presence.hello(reply: reply) }

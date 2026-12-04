@@ -107,6 +107,19 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
         try relay.result(reply(batch.items[0], 200, #"{"result":"ok","project_id":"p","package":"dev.example.app"}"#))
     }
 
+    func testSettingsDiagnosticsDistinguishConfigurationConnectionAndReplyFailures() {
+        XCTAssertEqual(PushRelaySettingsDiagnostic.configurationFailure(JournalLeaseError.system(ENOENT)), .configurationMissing)
+        XCTAssertEqual(PushRelaySettingsDiagnostic.configurationFailure(JournalLeaseError.system(EACCES)), .configurationAccessDenied)
+        XCTAssertEqual(PushRelaySettingsDiagnostic.configurationFailure(JournalLeaseError.identityChanged), .configurationUntrusted)
+        XCTAssertEqual(PushRelaySettingsDiagnostic.configurationFailure(JournalLeaseError.system(EIO)), .configurationReadFailed)
+        XCTAssertEqual(PushRelaySettingsDiagnostic.configurationFailure(AuthorityPresenceError.invalidConfiguration), .configurationInvalid)
+        XCTAssertEqual(PushRelaySettingsDiagnostic.transportFailure(CocoaError(.xpcConnectionInterrupted)), .connectionInterrupted)
+        XCTAssertEqual(PushRelaySettingsDiagnostic.transportFailure(CocoaError(.xpcConnectionInvalid)), .connectionInvalidated)
+        XCTAssertEqual(PushRelaySettingsDiagnostic.transportFailure(CocoaError(.xpcConnectionReplyInvalid)), .replyInvalid)
+        let unrelated = NSError(domain: "untrusted diagnostic", code: CocoaError.xpcConnectionInvalid.rawValue)
+        XCTAssertEqual(PushRelaySettingsDiagnostic.transportFailure(unrelated), .connectionFailed)
+    }
+
     func testRelayIsCheckedBeforeAnyPhoneRegisters() throws {
         let journal = try journal(), relay = relay(journal)
         try relay.start(); defer { relay.close() }
