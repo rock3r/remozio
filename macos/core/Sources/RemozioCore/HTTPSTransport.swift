@@ -1,13 +1,13 @@
 import Foundation
 
-struct FCMHTTPReply: Sendable {
+struct HTTPSReply: Sendable {
     let status: Int
     let retryAfter: String?
     let body: Data
 }
 
 /// Each attempt owns its session, so cancellation and an oversized response cancel only that attempt.
-struct FCMHTTPTransport: Sendable {
+struct HTTPSTransport: Sendable {
     static let maximumResponseBytes = 65536
     let timeoutSeconds: TimeInterval
     let protocolClasses: [AnyClass]?
@@ -17,7 +17,7 @@ struct FCMHTTPTransport: Sendable {
         self.timeoutSeconds = timeoutSeconds; self.protocolClasses = protocolClasses
     }
 
-    func send(_ request: URLRequest) async throws -> FCMHTTPReply {
+    func send(_ request: URLRequest) async throws -> HTTPSReply {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil; configuration.urlCredentialStorage = nil; configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
@@ -41,7 +41,7 @@ struct FCMHTTPTransport: Sendable {
                     body.append(byte)
                 }
                 try Task.checkCancellation()
-                return FCMHTTPReply(status: response.statusCode, retryAfter: response.value(forHTTPHeaderField: "Retry-After"), body: body)
+                return HTTPSReply(status: response.statusCode, retryAfter: response.value(forHTTPHeaderField: "Retry-After"), body: body)
             } onCancel: { session.invalidateAndCancel() }
         } catch {
             if Task.isCancelled || (error as? URLError)?.code == .cancelled { throw CancellationError() }

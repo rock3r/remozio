@@ -35,7 +35,7 @@ private struct TransportSettingsPublication: Sendable {
         }, verifyCurrent: scope.validate)
     }
     func initial(_ binding: GatewaySettingsConsumerBinding,
-                 report: @escaping @Sendable (TransportWakeRunner.Status) -> Void) throws -> GatewaySettingsConsumerOwner.InitialRuntime? {
+                 report: @escaping @Sendable (PushRelayForwardingStatus) -> Void) throws -> GatewaySettingsConsumerOwner.InitialRuntime? {
         let services = host.runtime.services
         guard binding.role == .transport, binding.macID == services.macID, binding.accountID == services.accountID else {
             throw GatewayPreparationError.changedScope
@@ -63,14 +63,14 @@ public final class GatewaySettingsTransportHost: Sendable {
     public static func openForStartup(path: String,
         reportDirect: @escaping @Sendable (DirectHostState) -> Void = { _ in },
         reportRelay: @escaping @Sendable (ApprovalRelayCoordinator.Status) -> Void = { _ in },
-        reportWake: @escaping @Sendable (TransportWakeRunner.Status) -> Void = { _ in }) async throws -> GatewaySettingsTransportHost? {
+        reportForwarding: @escaping @Sendable (PushRelayForwardingStatus) -> Void = { _ in }) async throws -> GatewaySettingsTransportHost? {
         let processStarted = ContinuousClock.now
         let (scope, release, bootstrap, mode) = try GatewaySettingsConsumerNativeScope.openTransport(path: path, allowRetainedSetup: true)
         do {
             switch mode {
             case .ordinary:
                 return try ordinary(scope: scope, release: release, bootstrap: bootstrap,
-                    reportDirect: reportDirect, reportRelay: reportRelay, reportWake: reportWake)
+                    reportDirect: reportDirect, reportRelay: reportRelay, reportForwarding: reportForwarding)
             case .updateHealth:
                 return .init(host: try MachineUpdateConsumerHealthHost.open(path: path, scope: scope, release: release))
             case .retainedSetup:
@@ -79,7 +79,7 @@ public final class GatewaySettingsTransportHost: Sendable {
                     try await waitForPromotion(path: path, original: bootstrap.host)
                 }, ordinary: {
                     try ordinary(scope: scope, release: release, bootstrap: bootstrap,
-                        reportDirect: reportDirect, reportRelay: reportRelay, reportWake: reportWake)
+                        reportDirect: reportDirect, reportRelay: reportRelay, reportForwarding: reportForwarding)
                 }, health: { pin in
                     let lifetime = RetainedSetupHealthLifetime(processStarted: processStarted)
                     let listener = try MachineUpdateConsumerHealthXPCListener(retainedTransport: pin,
@@ -133,20 +133,20 @@ public final class GatewaySettingsTransportHost: Sendable {
 
     public static func open(path: String, reportDirect: @escaping @Sendable (DirectHostState) -> Void = { _ in },
                             reportRelay: @escaping @Sendable (ApprovalRelayCoordinator.Status) -> Void = { _ in },
-                            reportWake: @escaping @Sendable (TransportWakeRunner.Status) -> Void = { _ in }) throws -> GatewaySettingsTransportHost {
+                            reportForwarding: @escaping @Sendable (PushRelayForwardingStatus) -> Void = { _ in }) throws -> GatewaySettingsTransportHost {
         let (scope, release, bootstrap, mode) = try GatewaySettingsConsumerNativeScope.openTransport(path: path)
         if mode == .updateHealth {
             return .init(host: try MachineUpdateConsumerHealthHost.open(path: path, scope: scope, release: release))
         }
         return try ordinary(scope: scope, release: release, bootstrap: bootstrap,
-            reportDirect: reportDirect, reportRelay: reportRelay, reportWake: reportWake)
+            reportDirect: reportDirect, reportRelay: reportRelay, reportForwarding: reportForwarding)
     }
 
     private static func ordinary(scope: GatewaySettingsConsumerNativeScope,
         release: SignedReleaseEvidence, bootstrap: TransportSettingsConsumerBootstrap,
         reportDirect: @escaping @Sendable (DirectHostState) -> Void,
         reportRelay: @escaping @Sendable (ApprovalRelayCoordinator.Status) -> Void,
-        reportWake: @escaping @Sendable (TransportWakeRunner.Status) -> Void) throws -> GatewaySettingsTransportHost {
+        reportForwarding: @escaping @Sendable (PushRelayForwardingStatus) -> Void) throws -> GatewaySettingsTransportHost {
         var controlActivity: (any OwnedReleaseActivity)?
         do {
             let configuration = bootstrap.host, services = configuration.runtime.services
@@ -155,8 +155,8 @@ public final class GatewaySettingsTransportHost: Sendable {
                 operations: .init(verifyScope: scope.validate, readFence: {
                     guard let fence = try publication.fence() else { throw GatewayPreparationError.incomplete }; return fence
                 }, loadSelected: publication.selected,
-                makeRuntime: { try GatewaySettingsTransportRuntime(selection: $0, permit: $1, report: reportWake) },
-                verifyAccepted: publication.verifyAccepted, makeInitialRuntime: { try publication.initial($0, report: reportWake) }))
+                makeRuntime: { try GatewaySettingsTransportRuntime(selection: $0, permit: $1, report: reportForwarding) },
+                verifyAccepted: publication.verifyAccepted, makeInitialRuntime: { try publication.initial($0, report: reportForwarding) }))
             let access = try GatewaySettingsConsumerAccess(owner: owner, services: services, verifyCurrent: scope.validate)
             let listener = try GatewaySettingsConsumerXPCListener(consumerCode: configuration.consumerCode, setupCode: configuration.setupCode,
                 release: release, access: access, acquireActivity: scope.acquireActivity)

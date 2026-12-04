@@ -87,7 +87,6 @@ def inspect_built_app(configuration):
     transport_original = BUILD / f'DerivedData/Build/Products/{configuration}/RemozioTransport'
     require(transport.read_bytes() == transport_original.read_bytes(), 'Embedding changed the signed transport')
     for arguments, status in (([], 64), (['--configuration', '/nonexistent/remozio-transport.cbor'], 78),
-                              (['--wake-configuration', '/nonexistent/remozio-wake.cbor'], 78),
                               (['--remote-configuration', '/nonexistent/remozio-remote.cbor'], 78),
                               (['--pairing-configuration', '/nonexistent/remozio-pairing.cbor'], 78)):
         read_descriptor, write_descriptor = os.pipe()

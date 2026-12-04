@@ -21,7 +21,7 @@ public struct AuthorityWakeStartupConfiguration: Sendable, CustomStringConvertib
         guard request.service.macID == registration.macID, request.service.accountID == registration.accountID,
               request.authorityPublicKey == registration.rootPublicKey, gatewayUID > 0, gatewayUID < UInt32.max,
               gatewayUID != request.service.transportPolicy.expectedUserID,
-              GatewayWakeEndpointConfiguration.validServiceName(gatewayServiceName),
+              MacServiceNamespace.validServiceName(gatewayServiceName),
               (200...60_000).contains(leaseMilliseconds), (100...leaseMilliseconds / 2).contains(pollMilliseconds),
               (1...leaseMilliseconds / 2).contains(timeoutMilliseconds) else { throw AuthorityServiceConfigurationError.invalidConfiguration }
         gatewayPolicy = try XPCPeerPolicy(teamID: teamID, componentIdentifier: gatewayIdentifier,

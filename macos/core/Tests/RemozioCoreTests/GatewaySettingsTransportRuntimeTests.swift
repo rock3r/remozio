@@ -6,7 +6,7 @@ import XCTest
 final class GatewaySettingsTransportRuntimeTests: XCTestCase, @unchecked Sendable {
     private final class Counter: Sendable { let value = Mutex(0) }
     private final class Flag: Sendable { let value: Mutex<Bool>; init(_ initial: Bool) { value = Mutex(initial) } }
-    private final class FactoryGate: Sendable { let value = Mutex<CheckedContinuation<TransportWakeAttempt, Never>?>(nil) }
+    private final class FactoryGate: Sendable { let value = Mutex<CheckedContinuation<PushRelayForwardingAttempt, Never>?>(nil) }
     private struct Failed: Error {}
     private final class Gates: Sendable {
         struct State {
@@ -18,7 +18,7 @@ final class GatewaySettingsTransportRuntimeTests: XCTestCase, @unchecked Sendabl
         init(holdStart: Bool = false, holdPoll: Bool = false, holdClose: Bool = false, failPoll: Bool = false) {
             self.holdStart = holdStart; self.holdPoll = holdPoll; self.holdClose = holdClose; self.failPoll = failPoll
         }
-        func attempt(verify: @escaping @Sendable () throws -> Void = {}) -> TransportWakeAttempt {
+        func attempt(verify: @escaping @Sendable () throws -> Void = {}) -> PushRelayForwardingAttempt {
             .init(start: { [self] in
                 value.withLock { $0.starts += 1 }
                 if holdStart { await withCheckedContinuation { c in value.withLock { $0.start = c } } }
@@ -27,7 +27,7 @@ final class GatewaySettingsTransportRuntimeTests: XCTestCase, @unchecked Sendabl
                 value.withLock { $0.polls += 1 }
                 if holdPoll { await withCheckedContinuation { c in value.withLock { $0.poll = c } } }
                 try verify()
-                if failPoll { throw GatewayWakeChannelError.closed }
+                if failPoll { throw PushRelayForwarderError.closed }
             }, close: { [self] in
                 value.withLock { $0.closes += 1 }
                 if holdClose { await withCheckedContinuation { c in value.withLock { $0.close = c } } }
@@ -127,7 +127,7 @@ final class GatewaySettingsTransportRuntimeTests: XCTestCase, @unchecked Sendabl
         do { try await runtime.start(); XCTFail() } catch { XCTAssertTrue(error is Failed) }
         try await runtime.closeAndWait()
     }
-    func testAcceptedNativeAdapterRejectsOrdinaryCallerBeforePrivateWakeKeyRestoration() async throws {
+    func testAcceptedNativeAdapterRejectsOrdinaryCallerBeforeOpeningTheRootConnection() async throws {
         let f = try GatewaySettingsConsumerControlFixture(), fence = f.fence, plan = f.plan
         let owner = try GatewaySettingsConsumerOwner(role: .transport, macID: fence.macID, accountID: fence.accountID,
             operations: .init(verifyScope: {}, readFence: { fence }, loadSelected: { binding, fence in

@@ -35,8 +35,8 @@ public struct InstalledAuthorityCommandConfiguration: Sendable, CustomStringConv
               parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.utf8.contains(0) && $0.utf8.count <= 255 }),
               installationID.count == 16, releaseDigest.count == 32, command.execution != nil,
               command.presence.wake.request.service.continuityDirectory != nil,
-              GatewayWakeEndpointConfiguration.validServiceName(label),
-              GatewayWakeEndpointConfiguration.validServiceName(plistName), plistName.hasSuffix(".plist") else {
+              MacServiceNamespace.validServiceName(label),
+              MacServiceNamespace.validServiceName(plistName), plistName.hasSuffix(".plist") else {
             throw InstalledAuthorityCommandError.invalidConfiguration
         }
         guard (!gatewaySettingsControlEnabled || jobPlacement == .systemAccount),

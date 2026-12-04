@@ -5,8 +5,8 @@ import RemozioCore
 @main
 struct TransportMain {
     static func main() async {
-        guard CommandLine.arguments.count == 3, ["--configuration", "--wake-configuration", "--remote-configuration", "--pairing-configuration", "--settings-host"].contains(CommandLine.arguments[1]) else {
-            fail("Usage: RemozioTransport --configuration PATH or --wake-configuration PATH or --remote-configuration PATH or --pairing-configuration PATH or --settings-host PATH", code: EX_USAGE)
+        guard CommandLine.arguments.count == 3, ["--configuration", "--remote-configuration", "--pairing-configuration", "--settings-host"].contains(CommandLine.arguments[1]) else {
+            fail("Usage: RemozioTransport --configuration PATH or --remote-configuration PATH or --pairing-configuration PATH or --settings-host PATH", code: EX_USAGE)
         }
         let termination: DaemonTermination
         do { termination = try DaemonTermination() }
@@ -25,9 +25,6 @@ struct TransportMain {
             } else if CommandLine.arguments[1] == "--remote-configuration" {
                 let value = try TransportRemoteStartupConfiguration.load(path: CommandLine.arguments[2])
                 configuration = value.transport; relayPort = value.relayPort; pairing = nil
-            } else if CommandLine.arguments[1] == "--wake-configuration" {
-                let value = try TransportWakeStartupConfiguration.load(path: CommandLine.arguments[2])
-                configuration = value.transport; relayPort = nil; pairing = nil
             } else {
                 configuration = try ApprovalTransportConfiguration.load(path: CommandLine.arguments[2]); relayPort = nil; pairing = nil
             }
@@ -54,7 +51,7 @@ struct TransportMain {
             try await termination.run {
                 let selected: GatewaySettingsTransportHost?
                 do {
-                    selected = try await .openForStartup(path: path, reportDirect: report, reportRelay: reportRelay, reportWake: reportWake)
+                    selected = try await .openForStartup(path: path, reportDirect: report, reportRelay: reportRelay, reportForwarding: reportForwarding)
                 } catch is CancellationError { throw CancellationError() }
                 catch { throw SettingsHostFailure.configuration }
                 guard let host = selected else { return }
@@ -152,12 +149,12 @@ struct TransportMain {
         default: break
         }
     }
-    private static func reportWake(_ status: TransportWakeRunner.Status) {
+    private static func reportForwarding(_ status: PushRelayForwardingStatus) {
         switch status {
         case .waiting(let milliseconds):
-            log("Wake delivery is unavailable. Retrying in \(milliseconds) milliseconds. Direct approvals remain available.")
+            log("Push relay delivery is unavailable. Retrying in \(milliseconds) milliseconds. Direct approvals remain available.")
         case .failed:
-            log("Wake delivery stopped. Direct approvals remain available.")
+            log("Push relay delivery stopped. Direct approvals remain available.")
         default: break
         }
     }

@@ -43,7 +43,7 @@ final class PushRelayForwarderTests: XCTestCase {
         let forwarder = PushRelayForwarder(driver: root, send: { request in
             sent.requests.withLock { $0.append(request) }
             if request.url?.path == "/v1/wake" { throw URLError(.notConnectedToInternet) }
-            return FCMHTTPReply(status: 503, retryAfter: "7", body: Data(#"{"error":"busy"}"#.utf8))
+            return HTTPSReply(status: 503, retryAfter: "7", body: Data(#"{"error":"busy"}"#.utf8))
         })
         try await forwarder.start()
         let count = try await forwarder.poll()

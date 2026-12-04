@@ -6,7 +6,7 @@ public struct AuthorityPresenceEndpointConfiguration: Sendable {
     public let serviceName: String
     public let appPolicy: XPCPeerPolicy
     public init(serviceName: String, appPolicy: XPCPeerPolicy) throws {
-        guard GatewayWakeEndpointConfiguration.validServiceName(serviceName),
+        guard MacServiceNamespace.validServiceName(serviceName),
               appPolicy.expectedUserID > 0, appPolicy.expectedUserID < UInt32.max else { throw AuthorityPresenceError.invalidConfiguration }
         self.serviceName = serviceName; self.appPolicy = appPolicy
     }

@@ -335,10 +335,7 @@ final class AuthorityPresenceXPCTests: XCTestCase, @unchecked Sendable {
             verify: {}, verifyHandshakePolicy: check, invalidate: {}, onHandshake: check,
             snapshot: { check(); return trust }, validate: { _ in check(); return true },
             requestFrame: { _, _ in check(); return nil }, pendingRequestIDs: { _ in check(); return [] },
-            exchangeRequest: { _, _ in check(); return nil }, pairingReceipt: { _, _ in check(); return nil }, wakeHints: {
-                check(); return try .init(binding: .init(ownerID: Data(repeating: 4, count: 16), macID: mac, accountID: account,
-                    gatewayID: Data(repeating: 5, count: 16), lifecycleEpoch: Data(repeating: 6, count: 16)), deliveryIDs: [])
-            })
+            exchangeRequest: { _, _ in check(); return nil }, pairingReceipt: { _, _ in check(); return nil })
         // The endpoint must resolve current journal activity, including attachment after its construction.
         try f.journal.attachReleaseActivityBarrier(activity.open())
         let peer = try AuthorityPeerBinding(scope: .init(macID: mac, accountID: account, phoneID: Data(repeating: 7, count: 16),
@@ -352,17 +349,15 @@ final class AuthorityPresenceXPCTests: XCTestCase, @unchecked Sendable {
         endpoint.requestExchangeVersion { XCTAssertEqual($0, AuthorityRequestExchange.version); check() }
         try installer.acquireExclusive().close()
         endpoint.pairingReceiptVersion(reply: version); try installer.acquireExclusive().close()
-        endpoint.requestWakeVersion(reply: version); try installer.acquireExclusive().close()
         endpoint.pendingRequestIDs(binding, reply: bytes); try installer.acquireExclusive().close()
         endpoint.requestFrame(binding, requestID: requestID, reply: bytes); try installer.acquireExclusive().close()
         endpoint.exchangeRequest(binding, query: try AuthorityRequestExchange.encode(requestID: requestID), reply: bytes)
         try installer.acquireExclusive().close()
         endpoint.pairingReceipt(binding, setupID: requestID, reply: bytes); try installer.acquireExclusive().close()
-        endpoint.wakeDeliveryHints(reply: bytes); try installer.acquireExclusive().close()
         endpoint.trustSnapshot(reply: bytes); try installer.acquireExclusive().close()
         endpoint.validatePeer(binding) { XCTAssertTrue($0); check() }
         try installer.acquireExclusive().close()
-        XCTAssertEqual(checks.value, 24)
+        XCTAssertEqual(checks.value, 19)
     }
     func testTransportReleaseActivityRejectsExclusiveAdmissionAndReleasesBudgetAfterHandlerFailure() throws {
         let activity = try ReleaseActivityFixture(), installer = try activity.open(), f = try Fixture(), budget = try AuthorityXPCWorkBudget(maximum: 1)

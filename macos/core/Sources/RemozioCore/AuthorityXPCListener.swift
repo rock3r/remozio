@@ -120,7 +120,6 @@ public final class AuthorityXPCListener: NSObject, NSXPCListenerDelegate, @unche
     private let auditExchange: (@Sendable (AuthorityPeerBinding, PhoneAuditFrame) throws -> PhoneAuditFrame)?
     private let pushRecovery: (@Sendable (AuthorityPeerBinding, PhonePushRecoveryFrame) throws -> PhonePushRecoveryFrame)?
     private let pushRegistration: (@Sendable (AuthorityPeerBinding, PhonePushRegistrationFrame) throws -> PhonePushRegistrationFrame)?
-    private let wakeHints: (@Sendable () throws -> AuthorityWakeHints)?
     private let pushRelay: PushRelayRoot?
     private var running = false
     private var closed = false
@@ -145,7 +144,7 @@ public final class AuthorityXPCListener: NSObject, NSXPCListenerDelegate, @unche
                 phoneAudit: (@Sendable (AuthorityPeerBinding, PhoneAuditFrame) throws -> PhoneAuditFrame)? = nil,
                 phoneRouting: (@Sendable (AuthorityPeerBinding, PhoneRoutingFrame) throws -> PhoneRoutingFrame)? = nil,
                 phoneUpdateScheduling: (@Sendable (AuthorityPeerBinding, PhoneUpdateSchedulingFrame) throws -> PhoneUpdateSchedulingFrame)? = nil,
-                wakeHints: (@Sendable () throws -> AuthorityWakeHints)? = nil, pushRelay: PushRelayRoot? = nil) throws {
+                pushRelay: PushRelayRoot? = nil) throws {
         guard MacServiceNamespace.accepts(serviceName), (1...255).contains(serviceName.utf8.count),
               serviceName.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 46 || $0 == 45 }),
               peerPolicy.expectedUserID != 0, macID.count == 16, accountID.count == 16 else { throw AuthorityXPCEndpointError.invalidConfiguration }
@@ -161,7 +160,7 @@ public final class AuthorityXPCListener: NSObject, NSXPCListenerDelegate, @unche
         self.verifyHandshakePolicy = verifyHandshakePolicy; self.snapshot = snapshot; self.validate = validate; self.frame = requestFrame; self.pendingRequests = pendingRequestIDs; self.exchange = exchangeRequest
         self.phoneRepairNotice = recordPhoneRepairNotice
         self.pairingLookupHandler = pairingLookupBudget == nil ? nil : pairingLookup
-        self.wakeHints = wakeHints; self.pushRelay = pushRelay; self.receipt = pairingReceipt; self.pushRegistration = phonePushRegistration; self.pushRecovery = phonePushRecovery; self.auditExchange = phoneAudit; self.routingExchange = phoneRouting; self.updateSchedulingExchange = phoneUpdateScheduling
+        self.pushRelay = pushRelay; self.receipt = pairingReceipt; self.pushRegistration = phonePushRegistration; self.pushRecovery = phonePushRecovery; self.auditExchange = phoneAudit; self.routingExchange = phoneRouting; self.updateSchedulingExchange = phoneUpdateScheduling
         super.init()
         policy.configure(listener)
         listener.delegate = self
@@ -183,7 +182,6 @@ public final class AuthorityXPCListener: NSObject, NSXPCListenerDelegate, @unche
                                                     @Sendable (JournalTransaction) throws -> Void) throws -> PhoneAuditFrame)? = nil,
                             phoneRouting: (@Sendable (ApprovalRequestCoordinator, AuthorityPeerBinding, PhoneRoutingFrame) throws -> PhoneRoutingFrame)? = nil,
                             phoneUpdateScheduling: AuthorityPhoneUpdateSchedulingProvider? = nil,
-                            wakeHints: (@Sendable () throws -> AuthorityWakeHints)? = nil,
                             pushRelay: PushRelayRoot? = nil,
                             onCommandAuthorized: @escaping @Sendable (AuthorityCommandAuthorizationNotice) -> Void = { _ in }) throws {
         let effectiveAuditVersions: Set<UInt64> = phoneAudit != nil && auditVersions.contains(1) ? [1] : []
@@ -240,7 +238,7 @@ public final class AuthorityXPCListener: NSObject, NSXPCListenerDelegate, @unche
             snapshot: { try access.snapshot(supportsPhoneRepairNotices: exchangeRequest != nil) }, validate: { try access.validate($0) },
             requestFrame: frameHandler, pendingRequestIDs: pendingHandler, exchangeRequest: exchangeHandler,
             recordPhoneRepairNotice: { try access.recordPhoneRepairNotice(binding: $0, notice: $1) },
-            pairingReceipt: receiptHandler, pairingLookup: pairingLookupHandler, phonePushRegistration: registrationHandler, phonePushRecovery: recoveryHandler, phoneAudit: auditHandler, phoneRouting: routingHandler, phoneUpdateScheduling: updateSchedulingHandler, wakeHints: wakeHints, pushRelay: pushRelay)
+            pairingReceipt: receiptHandler, pairingLookup: pairingLookupHandler, phonePushRegistration: registrationHandler, phonePushRecovery: recoveryHandler, phoneAudit: auditHandler, phoneRouting: routingHandler, phoneUpdateScheduling: updateSchedulingHandler, pushRelay: pushRelay)
         self.transportAccess = access
     }
     deinit { listener.invalidate(); registry.close(); pairingProofs?.close() }
@@ -276,7 +274,7 @@ public final class AuthorityXPCListener: NSObject, NSXPCListenerDelegate, @unche
                 let endpoint = try AuthorityXPCEndpoint(connection: connection, peerPolicy: policy, macID: macID, accountID: accountID,
                     budget: budget, activityJournal: activityJournal, verifyHandshakePolicy: verifyHandshakePolicy, onHandshake: { [weak registry] in registry?.handshake(id) },
                     onClose: { [weak registry] in registry?.remove(id) }, snapshot: snapshot, validate: validate, requestFrame: frame,
-                    pendingRequestIDs: pendingRequests, exchangeRequest: exchange, recordPhoneRepairNotice: phoneRepairNotice, pairingReceipt: receipt, pairingLookup: pairingLookupHandler, pairingLookupBudget: pairingLookupBudget, phonePushRegistration: pushRegistration, phonePushRecovery: pushRecovery, phoneAudit: auditExchange, phoneRouting: routingExchange, phoneUpdateScheduling: updateSchedulingExchange, wakeHints: wakeHints, pushRelay: pushRelay)
+                    pendingRequestIDs: pendingRequests, exchangeRequest: exchange, recordPhoneRepairNotice: phoneRepairNotice, pairingReceipt: receipt, pairingLookup: pairingLookupHandler, pairingLookupBudget: pairingLookupBudget, phonePushRegistration: pushRegistration, phonePushRecovery: pushRecovery, phoneAudit: auditExchange, phoneRouting: routingExchange, phoneUpdateScheduling: updateSchedulingExchange, pushRelay: pushRelay)
                 endpoint.preparePairingProofs(pairingProofs)
                 let owner = NativeAuthorityConnection(connection: connection, endpoint: endpoint)
                 guard registry.install(owner, id: id) else { return false }

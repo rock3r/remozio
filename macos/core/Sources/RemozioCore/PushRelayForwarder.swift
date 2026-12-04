@@ -32,15 +32,9 @@ private final class NativePushRelayForwarderDriver: PushRelayForwarderDriver, @u
         }
         switch call {
         case .hello: proxy.hello { [self] in checked(.version($0), reply) }
-        case .version:
-            guard let call = proxy.pushRelayVersion else { reply(.version(0)); return }
-            call { [self] in checked(.version($0), reply) }
-        case .work:
-            guard let call = proxy.pushRelayWork else { reply(.failed); return }
-            call { [self] in checked(.work($0), reply) }
-        case .result(let data):
-            guard let call = proxy.pushRelayResult else { reply(.failed); return }
-            call(data) { [self] in checked(.accepted($0), reply) }
+        case .version: proxy.pushRelayVersion { [self] in checked(.version($0), reply) }
+        case .work: proxy.pushRelayWork { [self] in checked(.work($0), reply) }
+        case .result(let data): proxy.pushRelayResult(data) { [self] in checked(.accepted($0), reply) }
         }
     }
     private func checked(_ response: PushRelayForwarderResponse, _ reply: @Sendable (PushRelayForwarderResponse) -> Void) {
@@ -56,7 +50,7 @@ private final class NativePushRelayForwarderDriver: PushRelayForwarderDriver, @u
 public actor PushRelayForwarder {
     static let requestTimeoutSeconds: TimeInterval = 20
     private let driver: any PushRelayForwarderDriver
-    private let send: @Sendable (URLRequest) async throws -> FCMHTTPReply
+    private let send: @Sendable (URLRequest) async throws -> HTTPSReply
     private let timeout: UInt64
     private let verifyAccount: @Sendable () throws -> Void
     private var started = false
@@ -66,18 +60,18 @@ public actor PushRelayForwarder {
 
     public init(serviceName: String, transportUID: uid_t, authorityPolicy: XPCPeerPolicy, timeoutMilliseconds: UInt64 = 5000) throws {
         guard transportUID > 0, transportUID < UInt32.max, authorityPolicy.expectedUserID == 0,
-              GatewayWakeEndpointConfiguration.validServiceName(serviceName), (1...60_000).contains(timeoutMilliseconds) else {
+              MacServiceNamespace.validServiceName(serviceName), (1...60_000).contains(timeoutMilliseconds) else {
             throw PushRelayForwarderError.invalidConfiguration
         }
-        let http = try FCMHTTPTransport(timeoutSeconds: Self.requestTimeoutSeconds)
+        let http = try HTTPSTransport(timeoutSeconds: Self.requestTimeoutSeconds)
         self.init(driver: NativePushRelayForwarderDriver(serviceName: serviceName, policy: authorityPolicy),
             timeoutMilliseconds: timeoutMilliseconds, send: { try await http.send($0) }, verifyAccount: {
-                guard getuid() == transportUID, geteuid() == transportUID else { throw GatewayServiceError.wrongAccount }
+                guard getuid() == transportUID, geteuid() == transportUID else { throw ApprovalTransportStartupError.wrongAccount }
             })
     }
 
     init(driver: any PushRelayForwarderDriver, timeoutMilliseconds: UInt64 = 5000,
-         send: @escaping @Sendable (URLRequest) async throws -> FCMHTTPReply, verifyAccount: @escaping @Sendable () throws -> Void = {}) {
+         send: @escaping @Sendable (URLRequest) async throws -> HTTPSReply, verifyAccount: @escaping @Sendable () throws -> Void = {}) {
         self.driver = driver; timeout = timeoutMilliseconds; self.send = send; self.verifyAccount = verifyAccount
     }
     deinit { timer?.cancel(); driver.close() }
