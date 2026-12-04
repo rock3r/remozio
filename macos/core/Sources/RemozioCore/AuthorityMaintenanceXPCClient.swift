@@ -71,8 +71,8 @@ private final class NativeMaintenanceClient: AuthorityMaintenanceClientDriver, @
 private final class MaintenanceOwnedDrainBoundary: @unchecked Sendable {
     private let lock = NSLock(), processID = getpid(), ownerUID = getuid()
     private let drain: UpdateDrainToken, directory: ReleaseDestinationLease
-    private let accountID: Data, identity: PreparationFileIdentity
-    init(drain: UpdateDrainToken, directory: ReleaseDestinationLease, accountID: Data, identity: PreparationFileIdentity) throws {
+    private let accountID: Data, identity: UpdateAdmissionLockIdentity
+    init(drain: UpdateDrainToken, directory: ReleaseDestinationLease, accountID: Data, identity: UpdateAdmissionLockIdentity) throws {
         try RuntimeMaintenanceOwnedControl.require()
         self.drain = drain; self.directory = directory; self.accountID = accountID; self.identity = identity
     }
@@ -236,7 +236,7 @@ actor AuthorityMaintenanceXPCClient {
     }
     /// Reports the authenticated hold and admission separately. It never grants a completion capability.
     func probeUnboundGate(joined: SetupRetainedOrphanClaim.Joined, row: RuntimeMaintenanceWindowRecord,
-        gate: PreparationFileIdentity, until deadline: ContinuousClock.Instant) async throws -> AuthorityMaintenanceUnboundGateResponse {
+        gate: UpdateAdmissionLockIdentity, until deadline: ContinuousClock.Instant) async throws -> AuthorityMaintenanceUnboundGateResponse {
         if getuid() == 0 {
             guard geteuid() == 0, driver is NativeMaintenanceClient else { throw JournalLeaseError.rootRequired }
         } else { try RuntimeMaintenanceOwnedControl.require() }
@@ -261,7 +261,7 @@ actor AuthorityMaintenanceXPCClient {
     }
     /// A release acknowledgement is not a gate observation. Busy and stop refusal remain distinct outcomes.
     func releaseUnbound(joined: SetupRetainedOrphanClaim.Joined, row: RuntimeMaintenanceWindowRecord,
-        gate: PreparationFileIdentity, until deadline: ContinuousClock.Instant) async throws -> AuthorityMaintenanceUnboundReleaseResponse {
+        gate: UpdateAdmissionLockIdentity, until deadline: ContinuousClock.Instant) async throws -> AuthorityMaintenanceUnboundReleaseResponse {
         if getuid() == 0 {
             guard geteuid() == 0, driver is NativeMaintenanceClient else { throw JournalLeaseError.rootRequired }
         } else { try RuntimeMaintenanceOwnedControl.require() }
@@ -292,7 +292,7 @@ actor AuthorityMaintenanceXPCClient {
     }
     /// The native driver authenticates both replies. Owned drivers remain unavailable to root.
     func observeUnboundGate(joined: SetupRetainedOrphanClaim.Joined, row: RuntimeMaintenanceWindowRecord,
-        gate: PreparationFileIdentity, until deadline: ContinuousClock.Instant) async throws -> VerifiedUnboundGateObservation {
+        gate: UpdateAdmissionLockIdentity, until deadline: ContinuousClock.Instant) async throws -> VerifiedUnboundGateObservation {
         if getuid() == 0 {
             guard geteuid() == 0, driver is NativeMaintenanceClient else { throw JournalLeaseError.rootRequired }
         } else { try RuntimeMaintenanceOwnedControl.require() }
@@ -1273,7 +1273,7 @@ struct VerifiedUnboundGateObservation: Sendable {
     }
     var request: AuthorityMaintenanceUnboundRequest { response.request }
     func requireCurrent(joined: SetupRetainedOrphanClaim.Joined, row: RuntimeMaintenanceWindowRecord,
-        gate: PreparationFileIdentity) throws {
+        gate: UpdateAdmissionLockIdentity) throws {
         try challenge.requireCurrent(joined: joined, row: row, gate: gate)
         guard response.request == challenge.request else { throw RuntimePreparationError.changedScope }
         _ = try response.completedGateReadback()

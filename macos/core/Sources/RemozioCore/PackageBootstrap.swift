@@ -204,6 +204,18 @@ public enum PackageBootstrap {
         }
     }
 
+    static func requireRegisteredUninstallFormats(_ profile: PackageBootstrapProfile) throws {
+        try verifyCaller(profile)
+        try withInstalled(profile, onTreeFailure: nil, onTreeRetry: nil, onFailure: { _ in }) { _, release, _ in
+            guard let setup = release.manifest.components.first(where: { $0.role == .setupController }),
+                  let format = setup.formats.first(where: { $0.name == UninstallDrainRecord.formatName }),
+                  format.readers.contains(UninstallDrainRecord.persistentVersion),
+                  format.writers.contains(UninstallDrainRecord.persistentVersion) else {
+                throw PreparationStoreError.incompatibleStore
+            }
+        }
+    }
+
     private static func withInstalled<T>(_ profile: PackageBootstrapProfile,
         onTreeFailure: ((FailureStage, InstalledTreeFailure) -> Void)?,
         onTreeRetry: ((FailureStage, InstalledTreeFailure, Int) -> Void)?, onFailure: (FailureStage) -> Void,

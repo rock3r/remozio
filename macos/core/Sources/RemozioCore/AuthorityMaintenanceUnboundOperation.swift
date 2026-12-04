@@ -7,7 +7,7 @@ final class AuthorityMaintenanceUnboundOperation: Sendable {
     private let commands: AuthorityMaintenanceCommandExclusion
     private let hold: AuthorityMaintenanceAdmissionHold, boundary: UpdateAdmissionBoundary
     private let accountID: Data
-    private let gateIdentity: PreparationFileIdentity
+    private let gateIdentity: UpdateAdmissionLockIdentity
     private let read: @Sendable (AuthorityMaintenanceUnboundRequest, Data) throws -> RuntimeMaintenanceWindowRecord
     private let requireLive: @Sendable () throws -> Void
     private let processID = getpid(), ownerUID = getuid()
@@ -44,7 +44,7 @@ final class AuthorityMaintenanceUnboundOperation: Sendable {
     }
 
     private init(admission: AuthorityMaintenancePairingAdmission, commands: AuthorityMaintenanceCommandExclusion,
-        hold: AuthorityMaintenanceAdmissionHold, boundary: UpdateAdmissionBoundary, accountID: Data, gateIdentity: PreparationFileIdentity,
+        hold: AuthorityMaintenanceAdmissionHold, boundary: UpdateAdmissionBoundary, accountID: Data, gateIdentity: UpdateAdmissionLockIdentity,
         read: @escaping @Sendable (AuthorityMaintenanceUnboundRequest, Data) throws -> RuntimeMaintenanceWindowRecord,
         requireLive: @escaping @Sendable () throws -> Void) throws {
         try admission.requireAccount(accountID)
@@ -53,7 +53,7 @@ final class AuthorityMaintenanceUnboundOperation: Sendable {
         self.accountID = accountID; self.gateIdentity = gateIdentity; self.read = read; self.requireLive = requireLive
     }
     static func openOwned(admission: AuthorityMaintenancePairingAdmission, commands: AuthorityMaintenanceCommandExclusion,
-        hold: AuthorityMaintenanceAdmissionHold, boundary: UpdateAdmissionBoundary, accountID: Data, gateIdentity: PreparationFileIdentity,
+        hold: AuthorityMaintenanceAdmissionHold, boundary: UpdateAdmissionBoundary, accountID: Data, gateIdentity: UpdateAdmissionLockIdentity,
         read: @escaping @Sendable (AuthorityMaintenanceUnboundRequest, Data) throws -> RuntimeMaintenanceWindowRecord) throws -> Self {
         try RuntimeMaintenanceOwnedControl.require()
         return try .init(admission: admission, commands: commands, hold: hold, boundary: boundary,

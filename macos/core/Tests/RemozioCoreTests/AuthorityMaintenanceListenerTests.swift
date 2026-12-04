@@ -81,7 +81,7 @@ final class AuthorityMaintenanceListenerTests: XCTestCase, @unchecked Sendable {
     }
     private func request(_ action: Request.Action, binding: AuthorityMaintenanceBinding? = nil) throws -> Request {
         try .init(action: action, accountID: Data(repeating: 1, count: 16), attemptID: Data(repeating: 2, count: 16),
-            revision: Data(repeating: 3, count: 16), installationID: Data(repeating: 7, count: 16), gate: .init(device: 8, inode: 9),
+            revision: Data(repeating: 3, count: 16), installationID: Data(repeating: 7, count: 16), gate: .init(testVolume: 8, fileID: 9),
             binding: binding, challenge: Data(repeating: 6, count: 32))
     }
     private func waitUntil(_ body: () -> Bool) async throws {

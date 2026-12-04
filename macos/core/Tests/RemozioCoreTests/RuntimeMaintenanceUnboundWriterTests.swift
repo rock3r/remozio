@@ -92,7 +92,7 @@ final class RuntimeMaintenanceUnboundWriterTests: XCTestCase {
             let observation = try await Self.observation(f, joined: joined, row: receipt.record)
             let completed = try await phases.run { try Self.complete(f, joined: joined, observation: observation) }
             XCTAssertEqual(completed.record.phase, .restored)
-            XCTAssertEqual(completed.record.formatVersion, 1)
+            XCTAssertEqual(completed.record.formatVersion, 4)
             XCTAssertEqual(completed.record.gate?.hold, .released)
             XCTAssertNil(completed.record.unboundRelease)
             f.retained.assertHeld()
@@ -347,7 +347,7 @@ final class RuntimeMaintenanceUnboundWriterTests: XCTestCase {
                 return try outcome.get()
             }
             let completed = try await joined.finishRestorationOwned(work: work, processLease: f.processLease)
-            XCTAssertEqual(completed.phase, .restored); XCTAssertEqual(completed.formatVersion, 1)
+            XCTAssertEqual(completed.phase, .restored); XCTAssertEqual(completed.formatVersion, 4)
             try f.retained.assertReleased()
             XCTAssertEqual(f.h.registrations, 0); XCTAssertEqual(f.h.observations, 0)
         }

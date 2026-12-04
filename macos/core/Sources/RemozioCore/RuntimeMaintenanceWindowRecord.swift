@@ -77,27 +77,34 @@ struct RuntimeMaintenanceWindowRecord: Equatable, Sendable, CustomStringConverti
         enum Hold: UInt64, CaseIterable, Sendable { case held = 1, released = 2, unknown = 3 }
         enum Admission: UInt64, CaseIterable, Sendable { case available = 1, busy = 2, unavailable = 3 }
         let attemptID: Data, requestRevision: Data, authorityIncarnation: Data, challenge: Data, responseDigest: Data
-        let identity: PreparationFileIdentity
+        let identity: UpdateAdmissionLockIdentity
         let hold: Hold
         let admission: Admission
-        init(attemptID: Data, requestRevision: Data, identity: PreparationFileIdentity, authorityIncarnation: Data,
+        init(attemptID: Data, requestRevision: Data, identity: UpdateAdmissionLockIdentity, authorityIncarnation: Data,
             challenge: Data, responseDigest: Data, hold: Hold, admission: Admission) throws {
             guard [attemptID, requestRevision, authorityIncarnation, challenge].allSatisfy({ $0.count == 16 }),
-                  responseDigest.count == 32, identity.inode > 0 else { throw RuntimePreparationError.invalidRecord }
+                  responseDigest.count == 32, identity.isValid || identity.isHistorical else { throw RuntimePreparationError.invalidRecord }
             self.attemptID = attemptID; self.requestRevision = requestRevision; self.identity = identity
             self.authorityIncarnation = authorityIncarnation; self.challenge = challenge; self.responseDigest = responseDigest
             self.hold = hold; self.admission = admission
         }
         fileprivate var value: CBORValue {
-            .array([.bytes(attemptID), .bytes(requestRevision), .unsigned(UInt64(identity.device)), .unsigned(identity.inode),
+            .array([.bytes(attemptID), .bytes(requestRevision), identity.historicalDevice.map { .unsigned(UInt64($0)) } ?? .bytes(identity.volumeBytes), .unsigned(identity.fileID),
                 .bytes(authorityIncarnation), .bytes(challenge), .bytes(responseDigest), .unsigned(hold.rawValue), .unsigned(admission.rawValue)])
         }
         fileprivate static func decode(_ value: CBORValue) throws -> Self {
-            let a = try maintenanceArray(value, count: 9), device = try maintenanceUInt(a[2])
-            guard device <= UInt64(UInt32.max), let hold = Hold(rawValue: try maintenanceUInt(a[7])),
+            let a = try maintenanceArray(value, count: 9)
+            guard let hold = Hold(rawValue: try maintenanceUInt(a[7])),
                   let admission = Admission(rawValue: try maintenanceUInt(a[8])) else { throw RuntimePreparationError.invalidRecord }
+            let fileID = try maintenanceUInt(a[3])
+            let identity: UpdateAdmissionLockIdentity
+            if case .unsigned(let rawDevice) = a[2], let device = UInt32(exactly: rawDevice) {
+                identity = .init(historicalDevice: device, fileID: fileID)
+            } else {
+                identity = try .init(volumeBytes: maintenanceData(a[2], count: 16), fileID: fileID)
+            }
             return try .init(attemptID: maintenanceData(a[0], count: 16), requestRevision: maintenanceData(a[1], count: 16),
-                identity: .init(device: UInt32(device), inode: maintenanceUInt(a[3])), authorityIncarnation: maintenanceData(a[4], count: 16),
+                identity: identity, authorityIncarnation: maintenanceData(a[4], count: 16),
                 challenge: maintenanceData(a[5], count: 16), responseDigest: maintenanceData(a[6], count: 32), hold: hold, admission: admission)
         }
     }
@@ -111,7 +118,11 @@ struct RuntimeMaintenanceWindowRecord: Equatable, Sendable, CustomStringConverti
     let gate: GateReadback?
     let shutdownBinding: AuthorityMaintenanceBinding?
     let unboundRelease: RuntimeMaintenanceUnboundRelease?
-    var formatVersion: UInt64 { unboundRelease != nil ? 3 : shutdownBinding == nil ? 1 : 2 }
+    var formatVersion: UInt64 {
+        if unboundRelease != nil { return 3 }
+        if gate?.identity.isValid == true { return shutdownBinding == nil ? 4 : 5 }
+        return shutdownBinding == nil ? 1 : 2
+    }
     var description: String { "RuntimeMaintenanceWindowRecord(redacted)" }
     var debugDescription: String { description }
     init(id: Data, revision: Data, purpose: Purpose, scope: Scope, phase: Phase = .authorized,
@@ -231,7 +242,8 @@ struct RuntimeMaintenanceWindowRecord: Equatable, Sendable, CustomStringConverti
     } }
     static func decode(_ bytes: Data) throws -> Self {
         guard case .map(let f) = try DeterministicCBOR.decode(bytes, limits: limits), case .unsigned(let version) = f[0],
-              [UInt64(1), 2, 3].contains(version), Set(f.keys) == Set(UInt64(0)...(version == 1 ? 10 : version == 2 ? 11 : 12)),
+              [UInt64(1), 2, 3, 4, 5].contains(version),
+              Set(f.keys) == Set(UInt64(0)...(version == 3 ? 12 : version == 2 || version == 5 ? 11 : 10)),
               f[1] == .text(Self.formatName),
               let purpose = Purpose(rawValue: try maintenanceUInt(f[4]!)), let phase = Phase(rawValue: try maintenanceUInt(f[6]!)),
               let operation = OperationOutcome(rawValue: try maintenanceUInt(f[7]!)),
@@ -240,7 +252,7 @@ struct RuntimeMaintenanceWindowRecord: Equatable, Sendable, CustomStringConverti
         if f[9] == .null { failure = nil }
         else { guard let value = Failure(rawValue: try maintenanceUInt(f[9]!)) else { throw RuntimePreparationError.invalidRecord }; failure = value }
         let binding: AuthorityMaintenanceBinding?
-        if version == 2 {
+        if version == 2 || version == 5 {
             guard case .bytes(let value) = f[11] else { throw RuntimePreparationError.invalidRecord }
             binding = try .decode(value)
         } else { binding = nil }

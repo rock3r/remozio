@@ -380,7 +380,7 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
             return result
         } catch { try? current.close(); throw error }
     }
-    func makeCloseMarker(binding: AuthorityMaintenanceBinding, gate: PreparationFileIdentity,
+    func makeCloseMarker(binding: AuthorityMaintenanceBinding, gate: UpdateAdmissionLockIdentity,
         account: RuntimeMaintenanceWindowRecord.Account) throws -> AuthorityMaintenanceCloseMarker {
         try validateRuntime()
         guard binding.accountID == account.accountID,

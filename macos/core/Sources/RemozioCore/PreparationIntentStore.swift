@@ -2490,6 +2490,7 @@ public final class PreparationIntentStore {
         replacing expected: UpdateAdmissionRegistrationRecord?, runtime: RuntimeReleaseCompatibilitySnapshot.Inputs,
         verifyFiles: () throws -> Void) throws -> UpdateAdmissionRegistrationRecord {
         try identity(macID)
+        try value.requirePersistentLocks()
         guard try scalar("PRAGMA user_version") >= 16 else { throw PreparationStoreError.incompatibleStore }
         guard try loadRetainedRuntimeCompatibilityInputs() == runtime,
               let inventory = try loadInventoryRecord(), value.macID == macID, value.installationID == inventory.installationID else {
@@ -3169,7 +3170,7 @@ public final class PreparationIntentStore {
     }
 
     private static func requireRestartSnapshotLoan(_ readiness: MachineUpdateRestartReadinessLoan,
-        source: MachineUpdateRestartSource, directory: ReleaseDestinationLease, machine: PreparationFileIdentity) throws {
+        source: MachineUpdateRestartSource, directory: ReleaseDestinationLease, machine: UpdateAdmissionLockIdentity) throws {
         let activation = source.replacement.activation
         try readiness.requireScope(macID: activation.macID, installationID: activation.installationID,
             activationAttempt: activation.attemptID)
@@ -3177,7 +3178,7 @@ public final class PreparationIntentStore {
     }
 
     private func withRestartSnapshotScope<Value>(_ expected: MachineUpdateRestartSnapshot,
-        directory: ReleaseDestinationLease, validateBoundary: @escaping (PreparationFileIdentity) throws -> Void,
+        directory: ReleaseDestinationLease, validateBoundary: @escaping (UpdateAdmissionLockIdentity) throws -> Void,
         _ body: (HealthSnapshotScope) throws -> Value) throws -> Value {
         try transaction(write: false) {
             let initial = try loadMachineUpdateRestartSnapshot(expected: expected.source, directory: directory,
@@ -3198,7 +3199,7 @@ public final class PreparationIntentStore {
     }
 
     private func loadMachineUpdateRestartSnapshot(expected: MachineUpdateRestartSource,
-        directory: ReleaseDestinationLease, validateBoundary: (PreparationFileIdentity) throws -> Void) throws -> MachineUpdateRestartSnapshot {
+        directory: ReleaseDestinationLease, validateBoundary: (UpdateAdmissionLockIdentity) throws -> Void) throws -> MachineUpdateRestartSnapshot {
         try identity(macID)
         guard expected.replacement.activation.phase == .restartChecking, try scalar("PRAGMA user_version") == 20,
               let configuration = try loadMachineUpdateConfigurationEpoch(),

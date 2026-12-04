@@ -13,12 +13,16 @@ final class AuthorityMaintenanceCloseMarkerTests: XCTestCase {
         guard case .map(let fields) = try DeterministicCBOR.decode(bytes, limits: wide) else { return XCTFail() }
         var unknown = fields; unknown[11] = .null
         var missing = fields; missing[10] = nil
-        var version = fields; version[0] = .unsigned(2)
+        // Version 1 needs a device number in field 9. Version 2 needs a 16-byte nonzero volume UUID.
+        var historicalVersion = fields; historicalVersion[0] = .unsigned(1)
+        var futureVersion = fields; futureVersion[0] = .unsigned(3)
+        var zeroVolume = fields; zeroVolume[9] = .bytes(Data(count: 16))
+        var shortVolume = fields; shortVolume[9] = .bytes(Data(repeating: 1, count: 15))
         var badUID = fields; badUID[8] = .unsigned(UInt64(UInt32.max))
         var zeroUID = fields; zeroUID[8] = .unsigned(0)
         var badDevice = fields; badDevice[9] = .unsigned(UInt64(UInt32.max) + 1)
         var badGate = fields; badGate[10] = .unsigned(0)
-        for value in [unknown, missing, version, badUID, zeroUID, badDevice, badGate] {
+        for value in [unknown, missing, historicalVersion, futureVersion, zeroVolume, shortVolume, badUID, zeroUID, badDevice, badGate] {
             XCTAssertThrowsError(try AuthorityMaintenanceCloseMarker.decode(DeterministicCBOR.encode(.map(value), limits: wide)))
         }
         for key in UInt64(2)...7 {

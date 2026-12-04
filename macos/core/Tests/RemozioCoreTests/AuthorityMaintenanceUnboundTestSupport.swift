@@ -10,7 +10,7 @@ struct UnboundAuthorityRecords {
     typealias Row = RuntimeMaintenanceWindowRecord
     let authorized: Row, pending: Row
     let registration: UpdateAdmissionRegistrationRecord
-    let gate: PreparationFileIdentity
+    let gate: UpdateAdmissionLockIdentity
     init(scope: Row.Scope? = nil, registration: UpdateAdmissionRegistrationRecord? = nil,
         windowID: Data = unboundAuthorityBytes(16)) throws {
         let scope = try scope ?? Row.Scope(macID: unboundAuthorityBytes(1), installationID: unboundAuthorityBytes(2),
@@ -27,8 +27,8 @@ struct UnboundAuthorityRecords {
         pending = try Row(id: authorized.id, revision: descriptor.pendingRevision, purpose: .retainedRuntime,
             scope: scope, phase: .reopenPending, unboundRelease: descriptor)
         self.registration = try registration ?? .init(macID: scope.macID, installationID: scope.installationID,
-            machine: .init(device: 1, inode: 1), accounts: [.init(accountID: scope.authority.accountID,
-                identity: .init(device: 1, inode: 2))], designatedOwner: nil)
+            machine: .init(testVolume: 1, fileID: 1), accounts: [.init(accountID: scope.authority.accountID,
+                identity: .init(testVolume: 1, fileID: 2))], designatedOwner: nil)
         gate = try XCTUnwrap(self.registration.accounts.first { $0.accountID == scope.authority.accountID }).identity
     }
     func projection(_ row: Row?) throws -> RuntimeMaintenanceAdmissionProjection {
@@ -36,7 +36,7 @@ struct UnboundAuthorityRecords {
             account: authorized.scope.authority, registration: registration)
     }
     func request(_ kind: AuthorityMaintenanceUnboundRequest.Kind, row: Row? = nil,
-        incarnation: Data = unboundAuthorityBytes(41), gate: PreparationFileIdentity? = nil) throws -> AuthorityMaintenanceUnboundRequest {
+        incarnation: Data = unboundAuthorityBytes(41), gate: UpdateAdmissionLockIdentity? = nil) throws -> AuthorityMaintenanceUnboundRequest {
         let row = row ?? pending, descriptor = try XCTUnwrap(row.unboundRelease)
         return try .init(kind: kind, installationID: row.scope.installationID, accountID: row.scope.authority.accountID,
             attemptID: row.id, revision: row.revision, rowDigest: RuntimeMaintenanceUnboundRelease.digest(row),

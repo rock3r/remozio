@@ -44,7 +44,7 @@ final class SetupOrphanInProcessRestoreEffectTests: XCTestCase, @unchecked Senda
             let context = try InProcessUnboundEffectFixture(f), effect = try context.effect()
             let (joined, target) = try await context.joined()
             let row = try await effect.restore(joined: joined, target: target, until: .now.advanced(by: .seconds(90)))
-            XCTAssertEqual(row.phase, .restored); XCTAssertEqual(row.formatVersion, 1)
+            XCTAssertEqual(row.phase, .restored); XCTAssertEqual(row.formatVersion, 4)
             XCTAssertEqual(row.gate?.hold, .released); XCTAssertNil(row.unboundRelease)
             XCTAssertEqual(context.releases.withLock { $0 }, 0)
             XCTAssertEqual(context.writes.withLock { $0 }, [.reopenPending, .restored])

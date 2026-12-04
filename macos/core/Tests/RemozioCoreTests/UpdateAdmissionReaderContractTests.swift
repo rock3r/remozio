@@ -13,7 +13,7 @@ final class UpdateAdmissionReaderContractTests: XCTestCase {
             switch self {
             case .unsupportedVersion:
                 let original = String(decoding: try record.encoded, as: UTF8.self)
-                let changed = original.replacingOccurrences(of: "\"formatVersion\":1", with: "\"formatVersion\":65535")
+                let changed = original.replacingOccurrences(of: "\"formatVersion\":2", with: "\"formatVersion\":65535")
                 XCTAssertNotEqual(changed, original)
                 bytes = Data(changed.utf8)
             case .malformedRecord:

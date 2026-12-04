@@ -11,12 +11,12 @@ struct AuthorityMaintenanceUnboundReleaseResponse: Equatable, Sendable {
         self.request = request; self.outcome = outcome
     }
     var encoded: Data { get throws {
-        try DeterministicCBOR.encode(.map([0: .unsigned(1), 1: .text("authority.maintenance-unbound-release.reply"),
+        try DeterministicCBOR.encode(.map([0: .unsigned(2), 1: .text("authority.maintenance-unbound-release.reply"),
             2: .bytes(try request.encoded), 3: .unsigned(outcome.rawValue)]), limits: Self.limits)
     } }
     static func decode(_ bytes: Data) throws -> Self {
         guard case .map(let fields) = try DeterministicCBOR.decode(bytes, limits: limits),
-              Set(fields.keys) == Set(UInt64(0)...3), fields[0] == .unsigned(1),
+              Set(fields.keys) == Set(UInt64(0)...3), fields[0] == .unsigned(2),
               fields[1] == .text("authority.maintenance-unbound-release.reply"),
               case .bytes(let request) = fields[2], case .unsigned(let value) = fields[3],
               let outcome = Outcome(rawValue: value) else { throw RuntimePreparationError.invalidRecord }

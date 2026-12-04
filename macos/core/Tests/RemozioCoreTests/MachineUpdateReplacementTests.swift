@@ -109,20 +109,21 @@ private final class MachineReplacementFixture {
             if maintenanceReaderFormats {
                 requiredFormats += try RuntimeMaintenanceWindowStorage.readerRequirements
                 requiredFormats += try [AuthorityCodeRole.authority, .setupController].map {
-                    try RetainedReleaseFormat(role: $0, name: RuntimeMaintenanceWindowRecord.formatName, readVersions: [2])
+                    // Version 5 is a bound record whose gate readback holds a persistent lock identity.
+                    try RetainedReleaseFormat(role: $0, name: RuntimeMaintenanceWindowRecord.formatName, readVersions: [2, 5])
                 }
             }
             if maintenanceWriterFormats {
                 for role in [AuthorityCodeRole.authority, .setupController] {
                     requiredFormats.append(try .init(role: role, name: "authority.installation-inventory", readVersions: [1, 2],
                         writeVersions: role == .setupController ? [1, 2] : []))
-                    requiredFormats.append(try .init(role: role, name: RuntimeMaintenanceWindowRecord.formatName, readVersions: [3]))
+                    requiredFormats.append(try .init(role: role, name: RuntimeMaintenanceWindowRecord.formatName, readVersions: [3, 4, 5]))
                     for kind in [AuthorityMaintenanceUnboundRequest.Kind.release, .gate] {
-                        requiredFormats.append(try .init(role: role, name: kind.rawValue, readVersions: [1], writeVersions: [1]))
+                        requiredFormats.append(try .init(role: role, name: kind.rawValue, readVersions: [2], writeVersions: [2]))
                     }
                 }
                 requiredFormats.append(try .init(role: .setupController, name: RuntimeMaintenanceWindowRecord.formatName,
-                    readVersions: [3], writeVersions: [3]))
+                    readVersions: [3, 4], writeVersions: [3, 4]))
                 requiredFormats += try [RetainedReleaseFormat(role: .setupController, name: "authority.installation-preparation",
                     readVersions: [28, 29], writeVersions: [29]), RetainedReleaseFormat(role: .setupController,
                     name: RuntimeMaintenanceWindowRecord.formatName, readVersions: [1, 2], writeVersions: [1, 2])]

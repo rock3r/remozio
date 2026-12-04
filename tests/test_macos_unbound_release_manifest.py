@@ -14,15 +14,15 @@ class UnboundReleaseManifestTests(unittest.TestCase):
             declarations = {value[0]: value for value in MANIFEST.declarations(role)}
             for name in ('authority.maintenance-unbound-release', 'authority.maintenance-unbound-gate'):
                 if role in (2, 8):
-                    self.assertEqual(declarations[name], {0: name, 1: [1], 2: [1], 3: {}})
+                    self.assertEqual(declarations[name], {0: name, 1: [2], 2: [2], 3: {}})
                 else:
                     self.assertNotIn(name, declarations)
 
     def test_record_three_keeps_writer_two_disabled_and_declares_only_setup_writer_three(self):
         for role in (2, 8):
             row = next(value for value in MANIFEST.declarations(role) if value[0] == 'runtime.maintenance-window-record')
-            self.assertEqual(row[1], [1, 2, 3])
-            self.assertEqual(row[2], [1, 3] if role == 8 else [])
+            self.assertEqual(row[1], [1, 2, 3, 4, 5])
+            self.assertEqual(row[2], [1, 3, 4] if role == 8 else [])
             self.assertNotIn(2, row[2])
 
     def test_swift_unbound_names_match_the_manifest(self):

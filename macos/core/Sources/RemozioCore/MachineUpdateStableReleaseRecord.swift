@@ -80,7 +80,7 @@ struct MachineUpdateStableReleaseRecord: Sendable, CustomStringConvertible, Cust
         try [AuthorityCodeRole.authority, .setupController].flatMap { role in
             try [RetainedReleaseFormat(role: role, name: "authority.installation-preparation", readVersions: [22, 23, 24], writeVersions: [23, 24]),
                  RetainedReleaseFormat(role: role, name: MachineUpdateInstalledReleaseRecord.formatName, readVersions: [1], writeVersions: [1]),
-                 RetainedReleaseFormat(role: role, name: MachineUpdateActivationRecord.formatName, readVersions: [1, 2, 3, 4], writeVersions: [3, 4]),
+                 RetainedReleaseFormat(role: role, name: MachineUpdateActivationRecord.formatName, readVersions: [1, 2, 3, 4, 5, 6, 7, 8], writeVersions: [7, 8]),
                  RetainedReleaseFormat(role: role, name: formatName, readVersions: [1], writeVersions: [1])]
         }
     } }

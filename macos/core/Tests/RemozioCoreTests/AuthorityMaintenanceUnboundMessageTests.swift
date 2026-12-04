@@ -7,7 +7,7 @@ final class AuthorityMaintenanceUnboundMessageTests: XCTestCase {
     private func bytes(_ value: UInt8, _ count: Int = 16) -> Data { Data(repeating: value, count: count) }
     private func request(kind: AuthorityMaintenanceUnboundRequest.Kind = .gate) throws -> AuthorityMaintenanceUnboundRequest {
         try .init(kind: kind, installationID: bytes(1), accountID: bytes(2), attemptID: bytes(3), revision: bytes(4),
-            rowDigest: bytes(5, 32), pendingRevision: bytes(6), intentID: bytes(7), gate: .init(device: 1, inode: 2),
+            rowDigest: bytes(5, 32), pendingRevision: bytes(6), intentID: bytes(7), gate: .init(testVolume: 1, fileID: 2),
             authorityIncarnation: bytes(8), challenge: bytes(9))
     }
     func testRequestsRoundTripWithExactKeysAndRefuseUnknownFields() throws {
@@ -39,7 +39,7 @@ final class AuthorityMaintenanceUnboundMessageTests: XCTestCase {
             hold: .neverHeld, admission: .available))
         XCTAssertThrowsError(try AuthorityMaintenanceUnboundRequest(kind: .gate, installationID: bytes(1), accountID: bytes(2),
             attemptID: bytes(3), revision: bytes(4), rowDigest: bytes(5, 31), pendingRevision: bytes(6), intentID: bytes(7),
-            gate: .init(device: 1, inode: 2), authorityIncarnation: bytes(8), challenge: bytes(9)))
+            gate: .init(testVolume: 1, fileID: 2), authorityIncarnation: bytes(8), challenge: bytes(9)))
     }
     func testOversizedUntrustedMessagesRefuseBeforeUse() throws {
         let limits = try CBORLimits(maxBytes: 2048, maxDepth: 2, maxItems: 8)
@@ -64,7 +64,7 @@ final class AuthorityMaintenanceUnboundMessageTests: XCTestCase {
         refuses()
         let marker = try AuthorityMaintenanceCloseMarker(binding: shutdown.binding, macID: bytes(10),
             installationID: bytes(1), releaseDigest: bytes(11, 32), codeHash: bytes(12, 32),
-            directoryID: bytes(13), ownerUID: 501, gate: .init(device: 1, inode: 2))
+            directoryID: bytes(13), ownerUID: 501, gate: .init(testVolume: 1, fileID: 2))
         try shutdown.retainCloseMarker(marker)
         XCTAssertEqual(try admission.claimCloseMarker(), marker)
         refuses(.stopping); admission.close(); refuses(.stopping)

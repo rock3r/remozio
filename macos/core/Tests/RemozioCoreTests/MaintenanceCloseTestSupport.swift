@@ -8,7 +8,7 @@ func maintenanceCloseMarker(binding: AuthorityMaintenanceBinding? = nil, install
         revision: maintenanceCloseBytes(3), incarnation: maintenanceCloseBytes(4), connectionID: maintenanceCloseBytes(5))
     return try .init(binding: binding, macID: maintenanceCloseBytes(6), installationID: maintenanceCloseBytes(installation),
         releaseDigest: maintenanceCloseBytes(8, 32), codeHash: maintenanceCloseBytes(9, 20), directoryID: maintenanceCloseBytes(10),
-        ownerUID: getuid(), gate: .init(device: 1, inode: 2))
+        ownerUID: getuid(), gate: .init(testVolume: 1, fileID: 2))
 }
 final class MaintenanceCloseFileFixture: @unchecked Sendable {
     let root: URL

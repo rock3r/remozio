@@ -10,6 +10,9 @@ enum UninstallDrainError: Error, Equatable {
 
 /// A protected commitment to the reviewed scope. This record never stores the caller's authorization.
 struct UninstallDrainRecord: Equatable, Sendable {
+    static let formatName = "setup.registered-uninstall-drain"
+    static let persistentVersion: UInt64 = 3
+
     enum Phase: UInt64, Sendable {
         case admissionClosed = 0, activityQuiesced = 1
 
@@ -27,19 +30,28 @@ struct UninstallDrainRecord: Equatable, Sendable {
     }
 
     enum Boundary: Equatable, Sendable {
-        case registered(PreparationFileIdentity)
+        case registered(UpdateAdmissionLockIdentity)
         case legacyActivity(PreparationFileIdentity)
-
-        var identity: PreparationFileIdentity {
-            switch self {
-            case .registered(let identity), .legacyActivity(let identity): identity
-            }
-        }
 
         fileprivate var formatVersion: UInt64 {
             switch self {
-            case .registered: 1
+            case .registered(let identity): identity.isHistorical ? 1 : UninstallDrainRecord.persistentVersion
             case .legacyActivity: 2
+            }
+        }
+
+        fileprivate var canonicalIdentity: (volumeOrDevice: CBORValue, fileID: UInt64) {
+            switch self {
+            case .registered(let identity):
+                (identity.historicalDevice.map { .unsigned(UInt64($0)) } ?? .bytes(identity.volumeBytes), identity.fileID)
+            case .legacyActivity(let identity): (.unsigned(UInt64(identity.device)), identity.inode)
+            }
+        }
+
+        fileprivate var isValid: Bool {
+            switch self {
+            case .registered(let identity): identity.isValid || identity.isHistorical
+            case .legacyActivity(let identity): identity.inode > 0
             }
         }
     }
@@ -52,7 +64,7 @@ struct UninstallDrainRecord: Equatable, Sendable {
     let previewDigest: Data
     let boundary: Boundary
 
-    init(phase: Phase, preview: UninstallPreview, admission: PreparationFileIdentity, initiatingOwner: Owner) throws {
+    init(phase: Phase, preview: UninstallPreview, admission: UpdateAdmissionLockIdentity, initiatingOwner: Owner) throws {
         try self.init(phase: phase, preview: preview, boundary: .registered(admission), initiatingOwner: initiatingOwner)
     }
 
@@ -85,7 +97,7 @@ struct UninstallDrainRecord: Equatable, Sendable {
 
     private func validate() throws {
         guard macID.count == 16, installationID.count == 16, releaseDigest.count == 32,
-              previewDigest.count == 32, boundary.identity.inode > 0,
+              previewDigest.count == 32, boundary.isValid,
               initiatingOwner.uid > 0, initiatingOwner.uid < UInt32.max else { throw UninstallDrainError.invalidRecord }
     }
 
@@ -95,26 +107,32 @@ struct UninstallDrainRecord: Equatable, Sendable {
         try validate()
         return try DeterministicCBOR.encode(.map([0: .unsigned(boundary.formatVersion), 1: .unsigned(phase.rawValue),
             2: .bytes(macID), 3: .bytes(installationID), 4: .bytes(releaseDigest), 5: .bytes(previewDigest),
-            6: .unsigned(UInt64(boundary.identity.device)), 7: .unsigned(boundary.identity.inode),
+            6: boundary.canonicalIdentity.volumeOrDevice, 7: .unsigned(boundary.canonicalIdentity.fileID),
             8: .unsigned(UInt64(initiatingOwner.uid)),
             9: .bytes(ServiceAccountPlan.bytes(initiatingOwner.directoryID))]), limits: Self.limits)
     } }
 
     static func decode(_ bytes: Data) throws -> Self {
         guard case .map(let fields) = try DeterministicCBOR.decode(bytes, limits: limits),
-              Set(fields.keys) == Set(UInt64(0)...9), case .unsigned(let version) = fields[0], version == 1 || version == 2,
+              Set(fields.keys) == Set(UInt64(0)...9), case .unsigned(let version) = fields[0], [1, 2, 3].contains(version),
               case .unsigned(let raw) = fields[1], let phase = Phase(rawValue: raw),
               case .bytes(let mac) = fields[2], case .bytes(let installation) = fields[3],
               case .bytes(let release) = fields[4], case .bytes(let preview) = fields[5],
-              case .unsigned(let rawDevice) = fields[6], let device = UInt32(exactly: rawDevice),
-              case .unsigned(let inode) = fields[7], case .unsigned(let rawUID) = fields[8],
+              case .unsigned(let fileID) = fields[7], case .unsigned(let rawUID) = fields[8],
               let uid = UInt32(exactly: rawUID), case .bytes(let ownerID) = fields[9], ownerID.count == 16 else {
             throw UninstallDrainError.invalidRecord
         }
         let directoryID = ownerID.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
-        let identity = PreparationFileIdentity(device: device, inode: inode)
+        let boundary: Boundary
+        if version == persistentVersion, case .bytes(let volume) = fields[6],
+           let identity = try? UpdateAdmissionLockIdentity(volumeBytes: volume, fileID: fileID) {
+            boundary = .registered(identity)
+        } else if version != persistentVersion, case .unsigned(let rawDevice) = fields[6], let device = UInt32(exactly: rawDevice) {
+            boundary = version == 1 ? .registered(.init(historicalDevice: device, fileID: fileID)) :
+                .legacyActivity(.init(device: device, inode: fileID))
+        } else { throw UninstallDrainError.invalidRecord }
         let record = Self(phase: phase, initiatingOwner: .init(uid: uid, directoryID: directoryID), macID: mac, installationID: installation, releaseDigest: release,
-            previewDigest: preview, boundary: version == 1 ? .registered(identity) : .legacyActivity(identity))
+            previewDigest: preview, boundary: boundary)
         guard try record.bytes == bytes else { throw UninstallDrainError.invalidRecord }
         return record
     }

@@ -78,7 +78,7 @@ enum MachineUpdateRetainedSetupPolicyFrame {
             let candidate: SignedReleaseEvidence
             let directory: ReleaseDestinationLease
             let admission: UpdateOrdinaryAdmissionLease
-            let expectedBoundary: PreparationFileIdentity
+            let expectedBoundary: UpdateAdmissionLockIdentity
             let verifySnapshot: (Snapshot) throws -> Void
         }
         private let processID = getpid(), thread = pthread_self()

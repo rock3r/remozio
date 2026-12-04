@@ -26,7 +26,7 @@ final class AuthorityMaintenanceAccountCommandTests: XCTestCase, @unchecked Send
     private func request() throws -> AuthorityMaintenanceChannelRequest {
         try .init(action: .open, accountID: unboundAuthorityBytes(3), attemptID: unboundAuthorityBytes(16),
             revision: unboundAuthorityBytes(17), installationID: unboundAuthorityBytes(2),
-            gate: .init(device: 1, inode: 2), binding: nil, challenge: unboundAuthorityBytes(42, 32))
+            gate: .init(testVolume: 1, fileID: 2), binding: nil, challenge: unboundAuthorityBytes(42, 32))
     }
     private func exchange(_ endpoint: AuthorityMaintenanceXPCEndpoint,
         _ request: AuthorityMaintenanceChannelRequest) async throws -> AuthorityMaintenanceChannelResponse {

@@ -17,7 +17,7 @@ final class AuthorityMaintenanceClientTests: XCTestCase, @unchecked Sendable {
     private func context() throws -> Request {
         try .init(action: .open, accountID: Data(repeating: 1, count: 16), attemptID: Data(repeating: 2, count: 16),
             revision: Data(repeating: 3, count: 16), installationID: Data(repeating: 7, count: 16),
-            gate: .init(device: 8, inode: 9), binding: nil, challenge: Data(repeating: 6, count: 32))
+            gate: .init(testVolume: 8, fileID: 9), binding: nil, challenge: Data(repeating: 6, count: 32))
     }
     private final class Driver: AuthorityMaintenanceClientDriver, Sendable {
         enum Mode: Sendable { case normal, nilReply(Request.Action), malformed(Request.Action), wrongChallenge(Request.Action), foreignBinding(Request.Action), hold(Request.Action), refused(Request.Action) }
@@ -107,9 +107,10 @@ final class AuthorityMaintenanceClientTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(d.hellos, 1); XCTAssertTrue(d.calls.isEmpty); XCTAssertGreaterThan(d.closes, 0)
     }
     func testUnsupportedHelloVersionCannotSendOpen() async throws {
-        XCTAssertEqual(AuthorityMaintenanceChannelScope.protocolVersion, 3)
-        // Version 2 peers do not dispatch unbound requests. Neither older nor future versions can substitute for version 3.
-        for version: UInt64 in [0, 1, 2, 4] {
+        XCTAssertEqual(AuthorityMaintenanceChannelScope.protocolVersion, 4)
+        // A version 3 peer reads the device-number lock identity. Setup sends no request with the persistent identity
+        // to it. Neither older nor future versions can substitute for version 4.
+        for version: UInt64 in [0, 1, 2, 3, 5] {
             let d = Driver(); d.configure(helloVersion: version); let c = try client(d)
             await expect(.needsOwnerRecovery) { _ = try await c.start(until: self.deadline) }; XCTAssertTrue(d.calls.isEmpty)
         }

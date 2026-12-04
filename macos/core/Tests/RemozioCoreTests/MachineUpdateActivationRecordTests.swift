@@ -26,7 +26,7 @@ final class MachineUpdateActivationRecordTests: XCTestCase {
         let candidate = try UpdateSchedulingCandidateRecord(macID: mac, installationID: installation,
             inventoryRevision: inventory.revision, preparation: preparation, generation: 7)
         let admission = try UpdateAdmissionRegistrationRecord(macID: mac, installationID: installation,
-            machine: .init(device: 1, inode: 12), accounts: [.init(accountID: account, identity: .init(device: 1, inode: 13))],
+            machine: .init(testVolume: 1, fileID: 12), accounts: [.init(accountID: account, identity: .init(testVolume: 1, fileID: 13))],
             designatedOwner: account)
         let record = try MachineUpdateActivationRecord(candidate: candidate, inventory: inventory, admission: admission)
         return Scope(candidate: candidate, inventory: inventory, admission: admission, record: record)
@@ -145,7 +145,7 @@ final class MachineUpdateActivationRecordTests: XCTestCase {
     func testScopeRejectsAReplacedAdmissionFileWithTheSameRevision() throws {
         let s = try scope()
         let changed = try UpdateAdmissionRegistrationRecord(macID: s.admission.macID, installationID: s.admission.installationID,
-            machine: .init(device: s.admission.machine.device, inode: s.admission.machine.inode + 100),
+            machine: .init(volumeUUID: s.admission.machine.volumeUUID!, fileID: s.admission.machine.fileID + 100),
             accounts: s.admission.accounts, designatedOwner: s.admission.designatedOwner, revision: s.admission.revision)
         XCTAssertThrowsError(try s.record.requireScope(candidate: s.candidate, inventory: s.inventory, admission: changed)) {
             XCTAssertEqual($0 as? MachineUpdateActivationError, .changedScope)
@@ -301,7 +301,8 @@ final class MachineUpdateActivationRecordTests: XCTestCase {
 
     func testDecoderRejectsVersionPhaseAndPreflightMismatches() throws {
         let s = try scope()
-        for version in [0, 2, 3, 4, 5] {
+        // Wire version 5 is version 1 with a persistent lock identity. Versions 1 to 4 hold only a device number.
+        for version in [0, 1, 2, 3, 4, 6, 7, 8, 9] {
             XCTAssertThrowsError(try MachineUpdateActivationRecord.decode(replaceJSON(s.record, key: "formatVersion", value: version)))
         }
         for phase in [0, 5, 6, 7] {
@@ -318,12 +319,12 @@ final class MachineUpdateActivationRecordTests: XCTestCase {
         XCTAssertEqual(Set(completion.map(\.role)), [.authority, .setupController])
         for requirement in completion {
             XCTAssertEqual(requirement.name, MachineUpdateActivationRecord.formatName)
-            XCTAssertEqual(requirement.readVersions, [1, 2, 3, 4])
-            XCTAssertEqual(requirement.writeVersions, [4])
+            XCTAssertEqual(requirement.readVersions, [1, 2, 3, 4, 5, 6, 7, 8])
+            XCTAssertEqual(requirement.writeVersions, [8])
         }
         for requirement in try MachineUpdateActivationRecord.finalizationRequirements {
-            XCTAssertEqual(requirement.readVersions, [1, 2, 3])
-            XCTAssertEqual(requirement.writeVersions, [3])
+            XCTAssertEqual(requirement.readVersions, [1, 2, 3, 5, 6, 7])
+            XCTAssertEqual(requirement.writeVersions, [7])
         }
     }
     // MARK: Canonical bytes cache

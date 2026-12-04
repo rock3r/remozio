@@ -19,8 +19,8 @@ final class RuntimeMaintenanceAdmissionProjectionTests: XCTestCase {
             operationDigest: data(34, 32), restorationDigest: data(35, 32), mutationFootprintDigest: data(36, 32),
             authorityGrantDigest: data(37, 32), targetConsentDigest: data(38, 32), administratorIntentDigest: data(39, 32))
     }
-    private let gateIdentity = PreparationFileIdentity(device: 9, inode: 91)
-    private func record(_ phase: Record.Phase = .authorized, gate: PreparationFileIdentity? = nil,
+    private let gateIdentity = UpdateAdmissionLockIdentity(testVolume: 9, fileID: 91)
+    private func record(_ phase: Record.Phase = .authorized, gate: UpdateAdmissionLockIdentity? = nil,
                         mac: Data? = nil, installation: Data? = nil) throws -> Record {
         let early = [Record.Phase.authorized, .draining, .stopping, .stopped].contains(phase)
         let outcome: Record.OperationOutcome = phase == .executing ? .unknown : early ? .notStarted : .committed
@@ -31,13 +31,13 @@ final class RuntimeMaintenanceAdmissionProjectionTests: XCTestCase {
             phase: phase, operation: outcome, service: [Record.Phase.reopenPending, .restored].contains(phase) ? .healthy : .unknown,
             failure: phase == .needsOwnerRecovery ? .healthFailed : nil, gate: readback)
     }
-    private func registration(identity: PreparationFileIdentity? = nil, omitA: Bool = false,
+    private func registration(identity: UpdateAdmissionLockIdentity? = nil, omitA: Bool = false,
                               mac: Data? = nil, installation: Data? = nil) throws -> UpdateAdmissionRegistrationRecord {
         var accounts: [UpdateAdmissionRegistrationRecord.Account] = [
-            .init(accountID: data(31), identity: .init(device: 9, inode: 92))]
+            .init(accountID: data(31), identity: .init(testVolume: 9, fileID: 92))]
         if !omitA { accounts.append(.init(accountID: data(11), identity: identity ?? gateIdentity)) }
         return try .init(macID: mac ?? data(1), installationID: installation ?? data(2),
-            machine: .init(device: 9, inode: 90), accounts: accounts, designatedOwner: nil)
+            machine: .init(testVolume: 9, fileID: 90), accounts: accounts, designatedOwner: nil)
     }
     private func projection(_ record: Record?, other: Bool = false,
                             registration: UpdateAdmissionRegistrationRecord? = nil) throws -> Projection {
@@ -63,7 +63,7 @@ final class RuntimeMaintenanceAdmissionProjectionTests: XCTestCase {
         }
         for registration in [try registration(mac: data(99)), try registration(installation: data(99)),
                              try registration(omitA: true)] { XCTAssertThrowsError(try projection(record(), registration: registration)) }
-        let wrongGate = PreparationFileIdentity(device: 9, inode: 93)
+        let wrongGate = UpdateAdmissionLockIdentity(testVolume: 9, fileID: 93)
         for phase in Record.Phase.allCases {
             let value = try record(phase, gate: wrongGate)
             XCTAssertThrowsError(try projection(value)) { XCTAssertEqual($0 as? RuntimePreparationError, .changedScope) }
@@ -79,7 +79,7 @@ final class RuntimeMaintenanceAdmissionProjectionTests: XCTestCase {
     }
     func testStartupScopeFailureHoldsAAndExposesRecoveryWithoutThrowing() throws {
         for value in [try record(mac: data(99)), try record(installation: data(99)),
-                      try record(.restored, gate: .init(device: 99, inode: 99))] {
+                      try record(.restored, gate: .init(testVolume: 99, fileID: 99))] {
             let actual = try Projection.startup(record: value, macID: data(1), installationID: data(2),
                 account: account(), registration: registration())
             XCTAssertTrue(actual.requiresLocalHold); XCTAssertTrue(actual.needsOwnerRecovery)

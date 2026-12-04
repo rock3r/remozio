@@ -262,7 +262,7 @@ final class UninstallPreviewTests: XCTestCase {
             XCTAssertEqual(jobs.map(\.label), [authority.declaration.label, journal.label, transport.declaration.label])
             XCTAssertEqual(jobs.map(\.executionUID), [0, claims[1].number, claims[0].number])
             XCTAssertTrue(jobs.allSatisfy { $0.plistIdentity == .init(file) && $0.plistDigest?.count == 32 })
-            let drain = try UninstallDrainRecord(phase: .activityQuiesced, preview: preview, admission: file,
+            let drain = try UninstallDrainRecord(phase: .activityQuiesced, preview: preview, admission: .init(testVolume: 1, fileID: 2),
                 initiatingOwner: .init(uid: account.ownerUID, directoryID: account.directoryID))
             let plan = try UninstallRemovalPlan(drain: drain, preview: preview)
             let accounts = preview.dedicatedAccounts

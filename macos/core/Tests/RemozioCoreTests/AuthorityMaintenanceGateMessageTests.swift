@@ -13,7 +13,7 @@ final class AuthorityMaintenanceGateMessageTests: XCTestCase {
         let target = try AuthorityMaintenanceBinding(accountID: data(1), attemptID: data(2), revision: data(3),
             incarnation: data(4), connectionID: data(5))
         return try .init(accountID: data(1), attemptID: data(2), revision: revision ?? data(6), installationID: data(7),
-            gate: .init(device: 8, inode: inode), target: target, challenge: challenge ?? data(9))
+            gate: .init(testVolume: 8, fileID: inode), target: target, challenge: challenge ?? data(9))
     }
     private func fields(_ bytes: Data) throws -> [UInt64: CBORValue] {
         guard case .map(let f) = try DeterministicCBOR.decode(bytes, limits: wide) else { throw RuntimePreparationError.invalidRecord }
@@ -65,8 +65,12 @@ final class AuthorityMaintenanceGateMessageTests: XCTestCase {
         var mutations: [[UInt64: CBORValue]] = []
         for key in original.keys { var f = original; f.removeValue(forKey: key); mutations.append(f) }
         var extra = original; extra[10] = .null; mutations.append(extra)
-        for version: UInt64 in [0, 2, .max] { var f = original; f[0] = .unsigned(version); mutations.append(f) }
-        var overflow = original; overflow[6] = .unsigned(UInt64(UInt32.max) + 1); mutations.append(overflow)
+        for version: UInt64 in [0, 1, 3, .max] { var f = original; f[0] = .unsigned(version); mutations.append(f) }
+        // Field 6 is the 16-byte volume UUID. A device number or any other width is refused.
+        for volume: CBORValue in [.unsigned(16_777_232), .bytes(Data(count: 16)), .bytes(Data(repeating: 1, count: 15)),
+                                  .bytes(Data(repeating: 1, count: 17))] {
+            var f = original; f[6] = volume; mutations.append(f)
+        }
         var zero = original; zero[7] = .unsigned(0); mutations.append(zero)
         for f in mutations { XCTAssertThrowsError(try Request.decode(encode(f))) }
     }

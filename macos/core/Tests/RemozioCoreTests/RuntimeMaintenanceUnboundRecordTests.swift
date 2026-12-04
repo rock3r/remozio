@@ -25,10 +25,11 @@ final class RuntimeMaintenanceUnboundRecordTests: XCTestCase {
         try .init(id: previous.id, revision: bytes(20), purpose: previous.purpose, scope: previous.scope,
             phase: .needsOwnerRecovery, failure: .admissionUnconfirmed, unboundRelease: previous.unboundRelease)
     }
-    private func restored(_ previous: Row, requestRevision: Data? = nil) throws -> Row {
+    private func restored(_ previous: Row, requestRevision: Data? = nil,
+        identity: UpdateAdmissionLockIdentity = .init(testVolume: 1, fileID: 2)) throws -> Row {
         let gate = try Row.GateReadback(attemptID: previous.id,
             requestRevision: requestRevision ?? XCTUnwrap(previous.unboundRelease).pendingRevision,
-            identity: .init(device: 1, inode: 2), authorityIncarnation: bytes(21), challenge: bytes(22),
+            identity: identity, authorityIncarnation: bytes(21), challenge: bytes(22),
             responseDigest: bytes(23, 32), hold: .released, admission: .available)
         return try .init(id: previous.id, revision: bytes(24), purpose: previous.purpose, scope: previous.scope,
             phase: .restored, gate: gate)
@@ -79,7 +80,7 @@ final class RuntimeMaintenanceUnboundRecordTests: XCTestCase {
         for previous in [p, r] {
             let completed = try restored(previous)
             try completed.requireUnboundCompletionReplacing(previous)
-            XCTAssertEqual(completed.formatVersion, 1)
+            XCTAssertEqual(completed.formatVersion, 4)
             XCTAssertNil(completed.unboundRelease)
             XCTAssertEqual(try Row.decode(completed.encoded), completed)
         }
@@ -107,7 +108,8 @@ final class RuntimeMaintenanceUnboundRecordTests: XCTestCase {
         let pending = try pending(authorized()), recovery = try recovery(pending)
         let dropped = try Row(id: recovery.id, revision: bytes(30), purpose: recovery.purpose,
             scope: recovery.scope, phase: .needsOwnerRecovery, failure: .repairRequired)
-        for row in [dropped, try restored(pending), try restored(recovery)] {
+        let historical = UpdateAdmissionLockIdentity(historicalDevice: 1, fileID: 2)
+        for row in [dropped, try restored(pending, identity: historical), try restored(recovery, identity: historical)] {
             XCTAssertEqual(try FrozenMaintenanceWindowReader1.decode(row.encoded).encoded, try row.encoded)
         }
         for row in [pending, recovery] {
@@ -119,6 +121,14 @@ final class RuntimeMaintenanceUnboundRecordTests: XCTestCase {
                 throw RuntimePreparationError.changedScope
             }
             XCTAssertTrue(projection.requiresLocalHold); XCTAssertTrue(projection.needsOwnerRecovery)
+        }
+    }
+    func testFrozenReaderRejectsPersistentLockReadback() throws {
+        let current = try restored(pending(authorized()))
+        XCTAssertEqual(current.formatVersion, 4)
+        XCTAssertEqual(try Row.decode(current.encoded), current)
+        XCTAssertThrowsError(try FrozenMaintenanceWindowReader1.decode(current.encoded)) {
+            XCTAssertEqual($0 as? RuntimePreparationError, .invalidRecord)
         }
     }
     func testGenericEdgesCannotRestartPendingOrRemoveTheDescriptor() throws {

@@ -22,10 +22,10 @@ final class AuthorityMaintenanceListenerScopeTests: XCTestCase {
                          edit: (ReleaseComponent) throws -> ReleaseComponent = { $0 }) throws -> SignedReleaseEvidence {
         let components = try [AuthorityCodeRole.app, .authority, .setupController].map { role in
             var selected = try formats(role)
-            if role != .app { selected.append(try .init(name: AuthorityMaintenanceCloseMarker.formatName, readers: [1], writers: role == .authority ? [1] : [])) }
+            if role != .app { selected.append(try .init(name: AuthorityMaintenanceCloseMarker.formatName, readers: [1, 2], writers: role == .authority ? [2] : [])) }
             if role != .app {
                 for kind in [AuthorityMaintenanceUnboundRequest.Kind.release, .gate] {
-                    selected.append(try .init(name: kind.rawValue, readers: [1], writers: [1]))
+                    selected.append(try .init(name: kind.rawValue, readers: [2], writers: [2]))
                 }
             }
             return try edit(.init(role: role, identifier: identifier(role), generation: 4, relativePath: path(role),
@@ -45,21 +45,47 @@ final class AuthorityMaintenanceListenerScopeTests: XCTestCase {
     }
     func testBothParticipantsMustDeclareReadingAndWritingTheSelectedVersion() throws {
         let authority = try entry(.authority), setup = try entry(.setupController)
-        XCTAssertEqual(AuthorityMaintenanceChannelScope.protocolVersion, 3)
-        for versions: Set<UInt64> in [[3], [1, 3], [2, 3]] {
+        XCTAssertEqual(AuthorityMaintenanceChannelScope.protocolVersion, 4)
+        for versions: Set<UInt64> in [[4], [1, 4], [3, 4]] {
             let evidence = try release { $0 == .app ? [] : [try self.format(readers: versions, writers: versions)] }
             XCTAssertNoThrow(try AuthorityMaintenanceChannelScope.validate(evidence, authority: authority, setup: setup))
         }
         for role in [AuthorityCodeRole.authority, .setupController] {
             // The selected version must be present in both directions.
             for formats in [[], [try format(readers: [1], writers: [1])], [try format(readers: [2], writers: [2])], [try format(writers: [])],
-                            [try format(readers: [1, 3], writers: [1])], [try format(readers: [2, 3], writers: [2])]] {
+                            [try format(readers: [3], writers: [3])], [try format(readers: [3, 4], writers: [3])]] {
                 let evidence = try release { $0 == role ? formats : [try self.format()] }
                 XCTAssertThrowsError(try AuthorityMaintenanceChannelScope.validate(evidence, authority: authority, setup: setup))
             }
         }
     }
-    func testBothUnboundFormatsRemainRequiredForChannelThree() throws {
+    /// During an update one participant can still be the previous release. Its declarations must stop the channel
+    /// before Setup builds or sends any request that carries a persistent lock identity.
+    func testAPreviousReleaseOnEitherSideCannotSelectThePersistentIdentityChannel() throws {
+        let authority = try entry(.authority), setup = try entry(.setupController)
+        for previous in [AuthorityCodeRole.authority, .setupController] {
+            let evidence = try release(formats: { $0 == .app ? [] : [try self.format()] }, edit: { component in
+                guard component.role == previous else { return component }
+                // The exact declarations of the release before #1181.
+                var formats = component.formats.filter { $0.name != AuthorityMaintenanceChannelScope.formatName
+                    && $0.name != AuthorityMaintenanceCloseMarker.formatName
+                    && $0.name != AuthorityMaintenanceUnboundRequest.Kind.release.rawValue
+                    && $0.name != AuthorityMaintenanceUnboundRequest.Kind.gate.rawValue }
+                formats.append(try .init(name: AuthorityMaintenanceChannelScope.formatName, readers: [3], writers: [3]))
+                formats.append(try .init(name: AuthorityMaintenanceCloseMarker.formatName, readers: [1], writers: previous == .authority ? [1] : []))
+                for kind in [AuthorityMaintenanceUnboundRequest.Kind.release, .gate] {
+                    formats.append(try .init(name: kind.rawValue, readers: [1], writers: [1]))
+                }
+                return try .init(role: component.role, identifier: component.identifier, generation: component.generation,
+                    relativePath: component.relativePath, codeDirectoryHash: component.codeDirectoryHash,
+                    build: component.build, teamID: component.teamID, formats: formats)
+            })
+            XCTAssertThrowsError(try AuthorityMaintenanceChannelScope.validate(evidence, authority: authority, setup: setup)) {
+                XCTAssertEqual($0 as? RuntimePreparationError, .changedScope)
+            }
+        }
+    }
+    func testBothUnboundFormatsRemainRequiredForPersistentChannel() throws {
         let authority = try entry(.authority), setup = try entry(.setupController)
         for role in [AuthorityCodeRole.authority, .setupController] {
             for kind in [AuthorityMaintenanceUnboundRequest.Kind.release, .gate] {

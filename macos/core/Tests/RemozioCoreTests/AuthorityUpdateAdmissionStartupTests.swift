@@ -18,7 +18,7 @@ final class AuthorityUpdateAdmissionStartupTests: XCTestCase {
     }
     private func barrier(_ f: BoundAdmissionRegistrationFixture, _ record: UpdateAdmissionRegistrationRecord,
         _ scope: UpdateAdmissionScope) throws -> UpdateAdmissionBarrier {
-        let identity: PreparationFileIdentity
+        let identity: UpdateAdmissionLockIdentity
         switch scope {
         case .machine: identity = record.machine
         case .account(let id): identity = try XCTUnwrap(record.accounts.first { $0.accountID == id }).identity

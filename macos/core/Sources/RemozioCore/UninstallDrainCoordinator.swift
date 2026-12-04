@@ -96,7 +96,7 @@ final class UninstallDrainCoordinator {
     private let verifyInstalledScope: (UninstallDrainRecord) throws -> Void
 
     private enum Admission {
-        case registered(UpdateActivationAdmission, PreparationFileIdentity)
+        case registered(UpdateActivationAdmission, UpdateAdmissionLockIdentity)
         case legacy(UninstallLegacyActivity)
 
         var binding: UninstallDrainRecord.Boundary {
@@ -131,7 +131,7 @@ final class UninstallDrainCoordinator {
         let directory = try ProtectedSetupDirectory(anchor: "/", relativePath: String(path.dropFirst()),
             owner: 0, createIfMissing: false)
         let placement = try ReleaseDestinationLease.acquire(path: path)
-        func registration() throws -> PreparationFileIdentity? {
+        func registration() throws -> UpdateAdmissionLockIdentity? {
             try readRegistration(placement: placement, macID: configuration.macID,
                 installationID: configuration.installationID, releaseDigest: configuration.releaseDigest) {
                 try InstallationStorageLease.acquire(directoryPath: path, fileAccess: .readOnlySnapshot)
@@ -140,6 +140,7 @@ final class UninstallDrainCoordinator {
         let admission: Admission
         let verifyBoundary: () throws -> Void
         if let expected = try registration() {
+            try PackageBootstrap.requireRegisteredUninstallFormats(profile)
             admission = .registered(try UpdateActivationAdmission.open(machineDirectory: path, expected: expected), expected)
             verifyBoundary = {
                 guard try registration() == expected else { throw UninstallDrainError.wrongInstallation }
@@ -177,7 +178,7 @@ final class UninstallDrainCoordinator {
     }
 
     private static func readRegistration(placement: ReleaseDestinationLease, macID: Data, installationID: Data,
-                                         releaseDigest: Data, open: () throws -> InstallationStorageLease) throws -> PreparationFileIdentity? {
+                                         releaseDigest: Data, open: () throws -> InstallationStorageLease) throws -> UpdateAdmissionLockIdentity? {
         let lease = try open()
         defer { lease.close() }
         let store = try PreparationIntentStore(lease: lease, macID: macID, maximumRecords: 64,
@@ -282,7 +283,7 @@ final class UninstallDrainCoordinator {
     }
 
     // Ordinary-owner tests can drive consent checks but cannot mint a native caller or use the installed store.
-    static func openOwned(anchor: String, relativeDirectory: String, expected: PreparationFileIdentity,
+    static func openOwned(anchor: String, relativeDirectory: String, expected: UpdateAdmissionLockIdentity,
                           requireRemovalPermission: @escaping () throws -> Void = {},
                           capture: @escaping () throws -> UninstallPreview) throws -> Self {
         try RuntimeMaintenanceOwnedControl.require()
@@ -472,7 +473,7 @@ final class UninstallDrainCoordinator {
     }
 
     fileprivate enum Drain {
-        case registered(UpdateAdmissionDrain, PreparationFileIdentity)
+        case registered(UpdateAdmissionDrain, UpdateAdmissionLockIdentity)
         case legacy(UninstallLegacyActivity)
 
         func validate(in directory: ReleaseDestinationLease) throws {
@@ -495,7 +496,7 @@ final class UninstallDrainCoordinator {
     }
 
     fileprivate enum Hold {
-        case registered(UpdateQuiescenceLease, PreparationFileIdentity)
+        case registered(UpdateQuiescenceLease, UpdateAdmissionLockIdentity)
         case legacy(ReleaseActivityToken, UninstallLegacyActivity)
 
         func validate(in directory: ReleaseDestinationLease) throws {
