@@ -164,8 +164,9 @@ final class ProbeService: NSObject, ProbeProtocol {
         default: reply(nil)
         }
     }
-    func requestWakeVersion(reply: @escaping @Sendable (UInt64) -> Void) { reply(0) }
-    func wakeDeliveryHints(reply: @escaping @Sendable (Data?) -> Void) { reply(nil) }
+    func pushRelayVersion(reply: @escaping @Sendable (UInt64) -> Void) { reply(0) }
+    func pushRelayWork(reply: @escaping @Sendable (Data?) -> Void) { reply(nil) }
+    func pushRelayResult(_ result: Data, reply: @escaping @Sendable (Bool) -> Void) { reply(false) }
     func requestDeliveryVersion(reply: @escaping @Sendable (UInt64) -> Void) { reply(1) }
     func requestDiscoveryVersion(reply: @escaping @Sendable (UInt64) -> Void) { reply(1) }
     func pendingRequestIDs(_ binding: Data, reply: @escaping @Sendable (Data?) -> Void) {
