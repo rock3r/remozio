@@ -4,8 +4,9 @@ import SQLite3
 enum AuthorityJournalSchema {
     static let recoveryFormat: Int64 = 19
     static let permanentReplayFormat: Int64 = 20
+    static let pushRelayFormat: Int64 = 21
     static let tierTable = "authority_feature_tier_v1"
-    static let supportedFormats: ClosedRange<Int64> = 12...permanentReplayFormat
+    static let supportedFormats: ClosedRange<Int64> = 12...pushRelayFormat
 
     static func formatVersion(on db: OpaquePointer) throws -> Int64 {
         var statement: OpaquePointer?
@@ -40,11 +41,12 @@ enum AuthorityJournalSchema {
     }
 
     static func continuityFormat(on db: OpaquePointer) throws
-        -> (tier: Int64, hasPairingRecovery: Bool, hasPermanentReplay: Bool, authoritySchema: Int64) {
+        -> (tier: Int64, hasPairingRecovery: Bool, hasPermanentReplay: Bool, hasPushRelay: Bool, authoritySchema: Int64) {
         let format = try formatVersion(on: db)
         let tier = try featureTier(on: db, format: format)
         let hasPairingRecovery = format >= recoveryFormat
-        return (tier, hasPairingRecovery, format == permanentReplayFormat, hasPairingRecovery ? format : (tier >= 15 ? tier : min(tier, 13)))
+        return (tier, hasPairingRecovery, format >= permanentReplayFormat, format >= pushRelayFormat,
+                hasPairingRecovery ? format : (tier >= 15 ? tier : min(tier, 13)))
     }
 
     static func featureTierInTransaction(on db: OpaquePointer) throws -> Int64 {
@@ -61,7 +63,13 @@ enum AuthorityJournalSchema {
     static func permanentReplayInstalled(on db: OpaquePointer) throws -> Bool {
         let format = try formatVersion(on: db)
         guard supportedFormats.contains(format) else { throw JournalDatabaseError.incompatibleStore }
-        return format == permanentReplayFormat
+        return format >= permanentReplayFormat
+    }
+
+    static func pushRelayInstalled(on db: OpaquePointer) throws -> Bool {
+        let format = try formatVersion(on: db)
+        guard supportedFormats.contains(format) else { throw JournalDatabaseError.incompatibleStore }
+        return format >= pushRelayFormat
     }
 
     static func setFeatureTier(_ tier: Int64, on db: OpaquePointer) throws {
@@ -101,6 +109,15 @@ enum AuthorityJournalSchema {
         try installRecoveryFormat(on: db)
         try PermanentReplayJournal.seed(on: db)
         try execute("PRAGMA main.user_version=\(permanentReplayFormat)", on: db)
+    }
+
+    /// The first push relay write installs its tables in the same checkpointed transaction.
+    static func installPushRelayFormat(on db: OpaquePointer) throws {
+        guard sqlite3_txn_state(db, "main") == SQLITE_TXN_WRITE else { throw JournalDatabaseError.readOnly }
+        if try pushRelayInstalled(on: db) { return }
+        guard try formatVersion(on: db) == permanentReplayFormat else { throw JournalDatabaseError.incompatibleStore }
+        try PushRelayJournal.createStorage(on: db)
+        try execute("PRAGMA main.user_version=\(pushRelayFormat)", on: db)
     }
 
     private static func execute(_ sql: String, on db: OpaquePointer) throws {

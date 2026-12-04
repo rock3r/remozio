@@ -285,6 +285,16 @@ public final class JournalDatabase {
         return PairingRecoveryStageJournal(db: db)
     }
 
+    /// Nil until the first push relay write installs the relay format.
+    fileprivate func pushRelay(_ token: UUID, install: Bool) throws -> PushRelayJournal? {
+        _ = try access(token)
+        guard let db else { throw JournalDatabaseError.expiredTransaction }
+        // Startup installs permanent replay before any relay write, so the relay format follows format 20 directly.
+        if install { try AuthorityJournalSchema.installPushRelayFormat(on: db) }
+        guard try AuthorityJournalSchema.pushRelayInstalled(on: db) else { return nil }
+        return PushRelayJournal(db: db)
+    }
+
     fileprivate func firstUnconfirmedGrantAbandonment(_ token: UUID) throws -> UInt64? {
         guard try featureTier(token) >= 18 else { return nil }
         return try statement("""
@@ -539,7 +549,8 @@ public final class JournalDatabase {
         let version = try expectedVersion ?? AuthorityJournalSchema.featureTier(on: db)
         if format >= AuthorityJournalSchema.recoveryFormat {
             _ = try JournalContinuityDigest.requireCatalog(db, recoveryFormat: true, tier: version,
-                permanentReplay: format == AuthorityJournalSchema.permanentReplayFormat)
+                permanentReplay: format >= AuthorityJournalSchema.permanentReplayFormat,
+                pushRelay: format >= AuthorityJournalSchema.pushRelayFormat)
             try PairingRecoveryStageJournal.validateStorage(on: db)
         } else {
             try statement("""
@@ -736,6 +747,24 @@ public final class JournalTransaction {
             _ = try tables(write: write)
             guard let owner else { throw JournalDatabaseError.expiredTransaction }
             return try body(owner.pairingRecoveryStages(token, install: install))
+        } catch { failed = true; throw error }
+    }
+
+    /// Reads push relay state. A journal without the relay format has no relay and no relay phones.
+    func withPushRelay<Value>(_ body: (PushRelayJournal?) throws -> Value) throws -> Value {
+        do {
+            _ = try tables()
+            guard let owner else { throw JournalDatabaseError.expiredTransaction }
+            return try body(owner.pushRelay(token, install: false))
+        } catch { failed = true; throw error }
+    }
+
+    /// Changes push relay state. The first change installs the relay format in this transaction.
+    func updatePushRelay<Value>(_ body: (PushRelayJournal) throws -> Value) throws -> Value {
+        do {
+            _ = try tables(write: true)
+            guard let owner, let relay = try owner.pushRelay(token, install: true) else { throw JournalDatabaseError.expiredTransaction }
+            return try body(relay)
         } catch { failed = true; throw error }
     }
 
