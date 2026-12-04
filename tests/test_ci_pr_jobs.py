@@ -133,6 +133,8 @@ class JobSelectionTests(unittest.TestCase):
             'phone/core/build.gradle.kts': KOTLIN,
             'tools/dev-invitation/src/main/kotlin/A.kt': KOTLIN,
             'android/app/src/main/A.kt': {'android'},
+            'push-relay/src/index.ts': {'push_relay'},
+            'push-relay/README.md': {'push_relay'},
             'ios/Remozio/A.swift': {'ios'},
             '.maestro/flow.yaml': {'ios'},
             'protocol/swift/Sources/A.swift': SHARED_SWIFT,

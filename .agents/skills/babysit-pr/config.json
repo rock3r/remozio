@@ -18,7 +18,8 @@
     "Mac interoperability",
     "Kotlin protocol",
     "Android build",
-    "iOS build"
+    "iOS build",
+    "Push relay Worker"
   ],
   "retry_eligible_workflow_keywords": [],
   "codex": {

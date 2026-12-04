@@ -21,7 +21,7 @@ class LocalChecksTests(unittest.TestCase):
             (directory / "bin").mkdir()
             shutil.copy2(ROOT / "scripts/check-local.sh", repo / "scripts/check-local.sh")
             stub = '#!/bin/sh\nprintf "%s\\n" "$0 $*" >> "$CHECK_LOG"\n[ "${0##*/}" != "$FAIL_CHECK" ] || exit 23\n'
-            for name in ("scripts/check.sh", "scripts/check-linux-protocol.sh", "scripts/check-linux-host.sh",
+            for name in ("scripts/check.sh", "scripts/check-push-relay.sh", "scripts/check-linux-protocol.sh", "scripts/check-linux-host.sh",
                          "scripts/check-linux-pairing-peer.sh", "scripts/build-ios-app.sh", "scripts/test-ios-app.sh", "gradlew"):
                 path = repo / name
                 path.write_text(stub)
@@ -39,14 +39,14 @@ class LocalChecksTests(unittest.TestCase):
     def test_linux_runs_portable_checks_without_mac_peers_from_another_directory(self):
         result, calls = self.run_gate("Linux")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls, [["./scripts/check.sh"], ["./scripts/check-linux-protocol.sh"],
+        self.assertEqual(calls, [["./scripts/check.sh"], ["./scripts/check-push-relay.sh"], ["./scripts/check-linux-protocol.sh"],
                                  ["./scripts/check-linux-host.sh"], ["./scripts/check-linux-pairing-peer.sh"],
                                  ["./gradlew", *COMMON_TASKS, ":phone-core:linuxPairToolTest", *ANDROID_TASKS]])
 
     def test_mac_builds_peers_before_running_all_interoperability_checks(self):
         result, calls = self.run_gate("Darwin")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls, [["./scripts/check.sh"],
+        self.assertEqual(calls, [["./scripts/check.sh"], ["./scripts/check-push-relay.sh"],
                                  ["./gradlew", *COMMON_TASKS, ":phone-core:approvalFlowTest",
                                   ":protocol-kotlin:iosSimulatorArm64Test", ":phone-pairing:iosSimulatorArm64Test", ":phone-enrollment:iosSimulatorArm64Test",
                                   ":phone-ui:iosSimulatorArm64Test",
@@ -66,7 +66,7 @@ class LocalChecksTests(unittest.TestCase):
                 self.assertEqual(calls, [["./scripts/check.sh"]])
 
     def test_linux_swift_failure_prevents_gradle(self):
-        phases = ["check.sh", "check-linux-protocol.sh", "check-linux-host.sh", "check-linux-pairing-peer.sh"]
+        phases = ["check.sh", "check-push-relay.sh", "check-linux-protocol.sh", "check-linux-host.sh", "check-linux-pairing-peer.sh"]
         for failed_phase in phases[1:]:
             with self.subTest(phase=failed_phase):
                 result, calls = self.run_gate("Linux", failed_phase)

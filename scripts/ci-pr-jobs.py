@@ -55,10 +55,11 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-JOBS = ('linux', 'mac', 'mac_experiments', 'mac_core', 'mac_interop', 'ios', 'kotlin', 'android')
+JOBS = ('linux', 'mac', 'mac_experiments', 'mac_core', 'mac_interop', 'ios', 'kotlin', 'android', 'push_relay')
 # The workflow job that each selection output gates.
 WORKFLOW_JOBS = {'linux-protocol': 'linux', 'mac': 'mac', 'mac-experiments': 'mac_experiments', 'mac-core': 'mac_core',
-                 'mac-interop': 'mac_interop', 'ios': 'ios', 'kotlin': 'kotlin', 'android': 'android'}
+                 'mac-interop': 'mac_interop', 'ios': 'ios', 'kotlin': 'kotlin', 'android': 'android',
+                 'push-relay': 'push_relay'}
 EVERY_JOB = frozenset(JOBS)
 # Gradle builds :phone-core for the Linux pairing tool and interoperability tests, and :phone-ui for the iOS app.
 KOTLIN = frozenset({'linux', 'mac_interop', 'ios', 'kotlin', 'android'})
@@ -88,6 +89,8 @@ PREFIXES = (
     ('phone/', KOTLIN),
     ('tools/', KOTLIN),
     ('android/', frozenset({'android'})),
+    # The push relay Worker is TypeScript; no other job reads it.
+    ('push-relay/', frozenset({'push_relay'})),
     ('ios/', frozenset({'ios'})),
     ('.maestro/', frozenset({'ios'})),
     ('protocol/swift/', SHARED_SWIFT),

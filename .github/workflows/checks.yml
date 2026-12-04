@@ -36,6 +36,7 @@ jobs:
       ios: ${{ steps.select.outputs.ios }}
       kotlin: ${{ steps.select.outputs.kotlin }}
       android: ${{ steps.select.outputs.android }}
+      push_relay: ${{ steps.select.outputs.push_relay }}
       mac_core_mode: ${{ steps.select.outputs.mac_core_mode }}
       mac_core_parts: ${{ steps.select.outputs.mac_core_parts }}
       mac_core_tests: ${{ steps.select.outputs.mac_core_tests }}
@@ -715,12 +716,24 @@ jobs:
             ~/.gradle/wrapper/dists
             ~/.gradle/caches/modules-2
           key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
+  push-relay:
+    name: Push relay Worker
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.push_relay == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+      - run: ./scripts/check-push-relay.sh
   selected-checks:
     name: Selected checks
     # The PR watcher requires this check rather than each job: a pull request skips the jobs it does not need, and the
     # Mac core tests job runs on one or two runners. scripts/ci-pr-jobs.py --verify-needs fails this check when the
     # selection failed, when a selected job did not pass, or when a job that the selection needs was skipped.
-    needs: [changes, python, linux-protocol, mac, mac-experiments, mac-core, mac-interop, ios, kotlin, android]
+    needs: [changes, python, linux-protocol, mac, mac-experiments, mac-core, mac-interop, ios, kotlin, android, push-relay]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
