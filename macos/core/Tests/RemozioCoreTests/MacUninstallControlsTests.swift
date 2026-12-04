@@ -127,6 +127,24 @@ final class MacUninstallControlsTests: XCTestCase {
         XCTAssertEqual(events.all, ["status", "status", "advance"])
     }
 
+    @MainActor func testCompletedRemovalCanReportOnceAfterSheetCloses() async throws {
+        let pair = try UninstallFinalizerChannel.pair(), attempt = UUID()
+        let (controls, _) = harness(status: try [.removalCommitted, .removalCommitted].map(SetupUninstallWire.status),
+            advances: [.uninstallFinalizer(try SetupUninstallWire.finalizerProgress(.ready(attempt)), pair.driver.handle)])
+        defer { controls.close() }
+        await controls.refresh()
+        XCTAssertEqual(controls.removalResult, .completed)
+
+        var completions = 0
+        controls.reportCompletionAfterDismissal { completions += 1 }
+        XCTAssertEqual(completions, 0)
+
+        controls.close()
+        controls.reportCompletionAfterDismissal { completions += 1 }
+        controls.reportCompletionAfterDismissal { completions += 1 }
+        XCTAssertEqual(completions, 1)
+    }
+
     @MainActor func testUnexpectedDescriptorIsClosedBeforeReportingFailure() async throws {
         let pair = try UninstallFinalizerChannel.pair()
         let (controls, _) = harness(status: try [.activityQuiesced, .activityQuiesced].map(SetupUninstallWire.status),

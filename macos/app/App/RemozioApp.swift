@@ -45,12 +45,29 @@ struct RemozioApp: App {
 
 private struct UninstallSettingsSection: View {
     @State private var showingUninstall = false
+    @State private var uninstallControls = MacUninstallControls()
+    @State private var completionMessage = String(localized: "Remozio was removed")
 
     var body: some View {
         Section("Uninstall") {
-            Button("Uninstall Remozio…") { showingUninstall = true }
+            Button("Uninstall Remozio…") {
+                uninstallControls = MacUninstallControls()
+                showingUninstall = true
+            }
         }
-        .sheet(isPresented: $showingUninstall) { UninstallSheet() }
+        .sheet(isPresented: $showingUninstall, onDismiss: uninstallDismissed) {
+            UninstallSheet(controls: uninstallControls)
+        }
+    }
+
+    private func uninstallDismissed() {
+        uninstallControls.close()
+        uninstallControls.reportCompletionAfterDismissal {
+            let alert = NSAlert()
+            alert.messageText = completionMessage
+            alert.runModal()
+            NSApp.terminate(nil)
+        }
     }
 }
 

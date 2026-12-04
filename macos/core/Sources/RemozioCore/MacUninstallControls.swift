@@ -131,6 +131,12 @@ public final class MacUninstallControls {
         Task { await previous?.close() }
     }
 
+    public func reportCompletionAfterDismissal(_ report: () -> Void) {
+        guard closed, removalResult == .completed else { return }
+        removalResult = nil
+        report()
+    }
+
     private func connection() async throws -> MacSetupRecoveryChannel {
         if let current { return current }
         guard !closed, !Task.isCancelled else { throw AdministrativeSetupChannelError.closed }

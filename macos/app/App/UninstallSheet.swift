@@ -1,4 +1,3 @@
-import AppKit
 import RemozioCore
 import SwiftUI
 
@@ -6,8 +5,7 @@ struct UninstallSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
-    @State private var controls = MacUninstallControls()
-    @State private var completion = String(localized: "Remozio was removed")
+    let controls: MacUninstallControls
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -52,11 +50,7 @@ struct UninstallSheet: View {
             if phase == .active { Task { await controls.refresh() } }
         }
         .onChange(of: controls.removalResult) { _, result in
-            guard result == .completed else { return }
-            let alert = NSAlert()
-            alert.messageText = completion
-            alert.runModal()
-            NSApp.terminate(nil)
+            if result == .completed { dismiss() }
         }
         .onDisappear { controls.close() }
     }
