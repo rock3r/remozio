@@ -162,11 +162,12 @@ public enum PushRelayReply: Sendable, Equatable {
             default: return .unexpected(status: status)
             }
         case (409, .register): return result == "phone_limit" ? .phoneLimit : .unexpected(status: status)
-        case (429, _), (502, _), (503, _): return .retry(afterSeconds: wait)
         case (400, _): return .badRequest
         case (401, _): return error == "bad_time" ? .badTime : .badSignature
         case (403, _): return .macNotAllowed
-        case (500, _): return error == "relay_misconfigured" ? .relayMisconfigured : .retry(afterSeconds: wait)
+        case (500, _) where error == "relay_misconfigured": return .relayMisconfigured
+        // Any 5xx is a server or proxy failure (Cloudflare answers 520-524 itself), so it is retried like a 429.
+        case (429, _), (500...599, _): return .retry(afterSeconds: wait)
         default: return .unexpected(status: status)
         }
     }
