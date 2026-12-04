@@ -30,6 +30,10 @@ enum PushRelaySettingsDiagnostic: String {
         Self.logger.error("push_relay_settings_failed reason=\(rawValue, privacy: .public)")
     }
 
+    static func recordUnconfiguredEndpoint() {
+        logger.notice("push_relay_settings_startup reason=authority_endpoint_not_configured")
+    }
+
     static func configurationFailure(_ error: any Error) -> Self {
         switch error {
         case JournalLeaseError.system(ENOENT): .configurationMissing
@@ -166,10 +170,16 @@ extension PushRelayRoot {
 final class PushRelayControlEndpoint: @unchecked Sendable {
     private let relay: PushRelayRoot
     private let verify: () throws -> Void
+    private let reportFailure: @Sendable (PushRelaySettingsDiagnostic) -> Void
     private let lock = NSLock()
     private var busy = false
 
-    init(relay: PushRelayRoot, verify: @escaping () throws -> Void) { self.relay = relay; self.verify = verify }
+    init(relay: PushRelayRoot, verify: @escaping () throws -> Void,
+         reportFailure: @escaping @Sendable (PushRelaySettingsDiagnostic) -> Void = { $0.record() }) {
+        self.relay = relay
+        self.verify = verify
+        self.reportFailure = reportFailure
+    }
 
     func pushRelayControl(_ payload: Data, reply: @escaping @Sendable (Data?) -> Void) {
         var diagnostic = PushRelaySettingsDiagnostic.authorityCallerRejected
@@ -183,7 +193,7 @@ final class PushRelayControlEndpoint: @unchecked Sendable {
             diagnostic = .authorityControlFailed
             reply(try relay.control(request).encode())
         } catch {
-            diagnostic.record()
+            reportFailure(diagnostic)
             reply(nil)
         }
     }

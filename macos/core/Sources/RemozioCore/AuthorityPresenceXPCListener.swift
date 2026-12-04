@@ -96,7 +96,7 @@ public final class AuthorityPresenceXPCListener: NSObject, NSXPCListenerDelegate
         listener = owned?.listener ?? NSXPCListener(machServiceName: configuration.serviceName)
         super.init()
         if pushRelay != nil, pairingAccess == nil {
-            PushRelaySettingsDiagnostic.authorityEndpointUnavailable.record()
+            PushRelaySettingsDiagnostic.recordUnconfiguredEndpoint()
         }
         if let owned { owned.configure(policy.requirement) } else { policy.configure(listener) }; listener.delegate = self
     }
