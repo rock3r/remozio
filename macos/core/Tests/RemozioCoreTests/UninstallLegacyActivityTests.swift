@@ -237,7 +237,7 @@ final class UninstallLegacyActivityTests: XCTestCase {
             return XCTFail("Expected a versioned map")
         }
         XCTAssertEqual(fields[0], .unsigned(5))
-        for version in [UInt64(1), UInt64(2), UInt64(3)] {
+        for version in [UInt64(1), UInt64(2)] {
             fields[0] = .unsigned(version)
             XCTAssertThrowsError(try UninstallDrainRecord.decode(DeterministicCBOR.encode(.map(fields), limits: limits)))
         }
@@ -246,6 +246,8 @@ final class UninstallLegacyActivityTests: XCTestCase {
         fields[6] = .bytes(persistent.volumeBytes)
         XCTAssertEqual(try DeterministicCBOR.encode(.map(fields), limits: limits), try registered.bytes)
         XCTAssertEqual(try UninstallDrainRecord.decode(registered.bytes), registered)
+        fields[0] = .unsigned(3)
+        XCTAssertThrowsError(try UninstallDrainRecord.decode(DeterministicCBOR.encode(.map(fields), limits: limits)))
         let source = try ProtectedSetupDirectory(anchor: fixture.root.path, relativePath: "machine", owner: getuid(), createIfMissing: false)
         let sourceJournal = UninstallRemovalJournal(directory: source, owner: getuid())
         let stop = try XCTUnwrap(plan.effects.firstIndex(of: .unregisterSetup))
