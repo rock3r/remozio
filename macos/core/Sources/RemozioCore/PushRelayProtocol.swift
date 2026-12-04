@@ -82,7 +82,8 @@ public enum PushRelayFields: Sendable, Equatable {
     }
 }
 
-/// One unsigned request. Its body is fixed when it is made, so a retry sends the same bytes and the same `id`.
+/// One unsigned request. Root makes a new one for each attempt, with a fresh `ts`, but keeps the queued item's `id`,
+/// so the relay's dedupe answers a retry whose reply was lost with the first reply instead of acting twice.
 public struct PushRelayRequest: Sendable, Equatable {
     public static let signatureContext = "remozio-push-relay-v1"
     public static let maximumBodyBytes = 2048

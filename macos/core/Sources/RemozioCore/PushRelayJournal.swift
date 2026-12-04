@@ -85,8 +85,10 @@ struct PushRelayJournal {
         }
     }
 
-    /// A different relay knows none of the phones. Every phone registers again, and pending removals are dropped,
-    /// because only the old relay held those tokens. Setting the same endpoint again changes nothing.
+    /// A different relay knows none of the phones. Every phone registers again, and pending removals are dropped.
+    /// A token can stay on the old relay. That is accepted: the old relay is the owner's own, only a Mac that the
+    /// relay still allows can send through it, and the phone drops wakes for pairings that it does not know.
+    /// Setting the same endpoint again changes nothing.
     @discardableResult
     func setEndpoint(_ endpoint: PushRelayEndpoint?) throws -> Bool {
         guard try settings()?.endpoint != endpoint else { return false }

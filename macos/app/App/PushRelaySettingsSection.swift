@@ -31,7 +31,7 @@ struct PushRelaySettingsSection: View {
                 Text(Self.describe(reply)).foregroundStyle(reply.status == .ready ? Color.secondary : Color.orange)
                 if reply.status == .macNotAllowed || reply.status == .checking || reply.status == .notConfigured {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("To allow this Mac, run this command where the `cf` tool is signed in to the relay's Cloudflare account:")
+                        Text("To allow this Mac, run this command where the `cf` tool is signed in to the relay's Cloudflare account, then select Check:")
                             .foregroundStyle(.secondary)
                         Text(reply.allowance.command)
                             .font(.system(.caption, design: .monospaced))
@@ -69,6 +69,7 @@ struct PushRelaySettingsSection: View {
         case .clockRejected: "The relay refused this Mac's clock. Check the date and time settings."
         case .unreachable: "Remozio cannot reach the relay. Check the address and your network."
         case .invalidURL: "Enter an https address without a path, for example https://relay.example.com."
+        case .requestRefused: "The push relay refused a request. Check the relay address."
         }
     }
 }

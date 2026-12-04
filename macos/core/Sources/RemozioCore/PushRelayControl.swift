@@ -38,7 +38,7 @@ public enum PushRelayControlRequest: Sendable, Equatable {
 /// What Root reports to the app. `invalidURL` answers a `set` with a URL that Root refused; nothing changed.
 public struct PushRelayControlReply: Sendable, Equatable {
     public enum Status: UInt64, Sendable {
-        case notConfigured = 0, checking, ready, macNotAllowed, relayMisconfigured, clockRejected, unreachable, invalidURL
+        case notConfigured = 0, checking, ready, macNotAllowed, relayMisconfigured, clockRejected, unreachable, invalidURL, requestRefused
     }
     public let status: Status
     public let endpoint: String?
@@ -99,6 +99,7 @@ extension PushRelayRoot {
             case (_, .relayMisconfigured): .relayMisconfigured
             case (_, .clockRejected): .clockRejected
             case (_, .unreachable): .unreachable
+            case (_, .requestRefused): .requestRefused
             }
         }
         return PushRelayControlReply(status: status, endpoint: settings?.endpoint.origin, projectID: settings?.projectID,

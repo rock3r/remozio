@@ -96,6 +96,9 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
     private func reply(_ item: PushRelayWorkItem, _ status: Int, _ json: String, retryAfter: String? = nil) throws -> PushRelayWorkResult {
         try PushRelayWorkResult(workID: item.workID, status: status, retryAfter: retryAfter, body: Data(json.utf8))
     }
+    private func requestID(_ item: PushRelayWorkItem) throws -> String {
+        try XCTUnwrap((JSONSerialization.jsonObject(with: item.request.body) as? [String: Any])?["id"] as? String)
+    }
     private func ready(_ journal: AuthorityJournal, _ relay: PushRelayRoot) throws {
         try relay.setEndpoint(endpoint)
         try relay.reconcile()
@@ -189,22 +192,31 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
         try relay.setEndpoint(endpoint)
         try relay.reconcile()
         let info = try XCTUnwrap(relay.work().items.first)
-        try relay.result(reply(info, 403, #"{"error":"mac_not_allowed"}"#))
-        XCTAssertEqual(relay.status, .macNotAllowed)
-        XCTAssertEqual(try relay.control(.read).status, .macNotAllowed)
+        try relay.result(PushRelayWorkResult(workID: info.workID, status: 0, retryAfter: nil, body: Data()))
+        XCTAssertEqual(relay.status, .unreachable)
         try relay.reconcile()
         XCTAssertEqual(try relay.work().items, [], "A failed request waits before it is sent again")
         clock.advance(PushRelayRoot.failureBackoffMilliseconds)
         let again = try XCTUnwrap(relay.work().items.first)
-        try relay.result(PushRelayWorkResult(workID: again.workID, status: 0, retryAfter: nil, body: Data()))
-        XCTAssertEqual(relay.status, .unreachable)
-        clock.advance(PushRelayRoot.failureBackoffMilliseconds)
-        let third = try XCTUnwrap(relay.work().items.first)
-        try relay.result(reply(third, 503, "", retryAfter: "5"))
+        XCTAssertEqual(try requestID(again), try requestID(info), "Every attempt keeps the id, so the relay's dedupe catches a repeat")
+        XCTAssertNotEqual(again.request.body, info.request.body, "Every attempt has a fresh time")
+        try relay.result(reply(again, 503, "", retryAfter: "5"))
         clock.advance(4_000)
         XCTAssertEqual(try relay.work().items, [])
         clock.advance(1_000)
-        XCTAssertEqual(try relay.work().items.count, 1, "Retry-After sets the wait")
+        let third = try XCTUnwrap(relay.work().items.first, "Retry-After sets the wait")
+
+        try relay.result(reply(third, 403, #"{"error":"mac_not_allowed"}"#))
+        XCTAssertEqual(try relay.control(.read).status, .macNotAllowed)
+        clock.advance(3_600_000)
+        try relay.reconcile()
+        XCTAssertEqual(try relay.work().items, [], "A refusal waits for the owner")
+        XCTAssertEqual(try relay.control(.check).status, .checking)
+        let checked = try XCTUnwrap(relay.work().items.first, "Check sends it again")
+        try relay.result(reply(checked, 400, #"{"error":"bad_request"}"#))
+        XCTAssertEqual(try relay.control(.read).status, .requestRefused)
+        clock.advance(3_600_000)
+        XCTAssertEqual(try relay.work().items, [])
     }
 
     func testRemovalAndReplacementAskTheRelayToForgetTheOldHandle() throws {

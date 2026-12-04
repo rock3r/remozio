@@ -12,6 +12,8 @@ public enum PushRelayStatus: Equatable, Sendable {
     case relayMisconfigured
     case clockRejected
     case unreachable
+    /// The relay refused a request as invalid. Root stops sending until the owner changes the address or selects Check.
+    case requestRefused
 }
 
 /// The relay key. In Root it is a Secure Enclave key that only Root can use.
@@ -42,6 +44,8 @@ public final class PushRelayRoot: @unchecked Sendable {
     private struct Item: Sendable {
         let kind: Kind
         let fields: PushRelayFields
+        /// The relay request id. Every attempt of this item uses it, so the relay's dedupe catches a repeat.
+        let requestID = PushRelayRegistration.random(16)
         var notBefore: UInt64 = 0
         var leasedUntil: UInt64 = 0
         /// Monotonic deadline for a wake. Other kinds stay while the journal still needs them.
@@ -98,8 +102,14 @@ public final class PushRelayRoot: @unchecked Sendable {
         }
     }
 
-    /// The owner selected Check. The next work batch asks the relay for `info` again.
-    func check() { state.withLock { $0.infoRequested = true; if $0.status != .notConfigured { $0.status = .checking } } }
+    /// The owner selected Check. The next work batch asks the relay for `info` again, and refused requests are tried again.
+    func check() {
+        state.withLock { current in
+            current.infoRequested = true
+            if current.status != .notConfigured { current.status = .checking }
+            for id in current.order where current.items[id]?.notBefore == .max { current.items[id]?.notBefore = 0 }
+        }
+    }
 
     // MARK: Publisher turn
 
@@ -201,25 +211,27 @@ public final class PushRelayRoot: @unchecked Sendable {
     func work() throws -> PushRelayWorkBatch {
         let wallNow = try wall(), moment = try clock()
         guard let endpoint = try settings()?.endpoint else { return PushRelayWorkBatch(items: []) }
-        let due: [(UUID, PushRelayFields)] = state.withLock { current in
+        let due: [(UUID, Data, PushRelayFields)] = state.withLock { current in
             guard !current.closed else { return [] }
             for id in current.order {
                 if let expires = current.items[id]?.expiresAt, expires <= moment.milliseconds { current.items.removeValue(forKey: id) }
             }
             current.order.removeAll { current.items[$0] == nil }
-            var batch: [(UUID, PushRelayFields)] = []
-            // Revocations and registrations first, so a removed phone is never woken after a new offer.
+            var batch: [(UUID, Data, PushRelayFields)] = []
+            // Items go out in the order they were queued. A repair registration is queued at the front.
+            // Order does not protect a removed phone: removal deletes its relay state here at once, and its wake
+            // fails at the relay after the revoke, or at the phone, which drops wakes for pairings it does not know.
             for id in current.order where batch.count < Self.maximumBatch {
                 guard var item = current.items[id], item.notBefore <= wallNow, item.leasedUntil <= wallNow else { continue }
                 item.leasedUntil = wallNow + Self.leaseMilliseconds
                 current.items[id] = item
                 if case .info = item.kind { current.infoRequested = false }
-                batch.append((id, item.fields))
+                batch.append((id, item.requestID, item.fields))
             }
             return batch
         }
-        return PushRelayWorkBatch(items: try due.map { id, fields in
-            let request = try PushRelayRequest(fields, timestamp: Int64(wallNow / 1000), id: PushRelayRegistration.random(16))
+        return PushRelayWorkBatch(items: try due.map { id, requestID, fields in
+            let request = try PushRelayRequest(fields, timestamp: Int64(wallNow / 1000), id: requestID)
             let signature = try signer.sign(request.signedBytes(for: endpoint))
             return PushRelayWorkItem(workID: id, request: try PushRelaySignedRequest(endpoint: endpoint,
                 operation: request.operation, body: request.body, publicKey: publicKey, signature: signature))
@@ -281,15 +293,22 @@ public final class PushRelayRoot: @unchecked Sendable {
         case .macNotAllowed, .badSignature: .macNotAllowed
         case .relayMisconfigured: .relayMisconfigured
         case .badTime: .clockRejected
-        case .retry, .unexpected, .badRequest: result.status == 0 ? .unreachable : nil
+        case .retry: result.status == 0 ? .unreachable : nil
+        case .badRequest, .unexpected: .requestRefused
         default: nil
         }
+        // Only a network failure, a 5xx or a rate limit is worth sending again on its own. Any other refusal waits
+        // for the owner: a new address or Check sends it again.
+        let transient: Bool = switch reply { case .retry, .phoneLimit, .relayMisconfigured: true; default: false }
         state.withLock { current in
             if let failure { current.status = failure }
             if done { current.items.removeValue(forKey: result.workID); current.order.removeAll { $0 == result.workID }; return }
             guard var retained = current.items[result.workID] else { return }
+            guard transient || !retained.oneShot else {
+                current.items.removeValue(forKey: result.workID); current.order.removeAll { $0 == result.workID }; return
+            }
             let wait: UInt64 = if case .retry(let seconds?) = reply { UInt64(seconds) * 1000 } else { Self.failureBackoffMilliseconds }
-            retained.leasedUntil = 0; retained.notBefore = wallNow + wait
+            retained.leasedUntil = 0; retained.notBefore = transient ? wallNow + wait : .max
             current.items[result.workID] = retained
         }
     }
