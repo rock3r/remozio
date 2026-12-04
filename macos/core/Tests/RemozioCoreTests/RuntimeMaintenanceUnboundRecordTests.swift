@@ -123,6 +123,14 @@ final class RuntimeMaintenanceUnboundRecordTests: XCTestCase {
             XCTAssertTrue(projection.requiresLocalHold); XCTAssertTrue(projection.needsOwnerRecovery)
         }
     }
+    func testFrozenReaderRejectsPersistentLockReadback() throws {
+        let current = try restored(pending(authorized()))
+        XCTAssertEqual(current.formatVersion, 4)
+        XCTAssertEqual(try Row.decode(current.encoded), current)
+        XCTAssertThrowsError(try FrozenMaintenanceWindowReader1.decode(current.encoded)) {
+            XCTAssertEqual($0 as? RuntimePreparationError, .invalidRecord)
+        }
+    }
     func testGenericEdgesCannotRestartPendingOrRemoveTheDescriptor() throws {
         let p = try pending(authorized()), r = try recovery(p)
         let restoring = try Row(id: r.id, revision: bytes(31), purpose: r.purpose, scope: r.scope,

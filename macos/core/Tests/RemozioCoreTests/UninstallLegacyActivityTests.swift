@@ -237,7 +237,9 @@ final class UninstallLegacyActivityTests: XCTestCase {
         guard case .legacyActivity(let legacy) = plan.drain.boundary else { return XCTFail("Expected legacy activity") }
         let placement = try ReleaseDestinationLease(anchor: fixture.root.path, relativeDirectory: "machine", owner: getuid())
         XCTAssertEqual(try activity(fixture).uninstallActivityIdentity(in: placement), legacy)
-        let registered = try UninstallDrainRecord(phase: plan.drain.phase, preview: plan.preview, admission: legacy,
+        // Version 1 is the historical registered form: the same device and inode, kept only for readback.
+        let registered = try UninstallDrainRecord(phase: plan.drain.phase, preview: plan.preview,
+            admission: .init(historicalDevice: legacy.device, fileID: legacy.inode),
             initiatingOwner: plan.drain.initiatingOwner)
         let limits = try CBORLimits(maxBytes: 512, maxDepth: 1, maxItems: 21)
         guard case .map(var fields) = try DeterministicCBOR.decode(plan.drain.bytes, limits: limits) else {

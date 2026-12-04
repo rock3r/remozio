@@ -98,7 +98,7 @@ final class AuthorityMaintenanceUnboundEndpointTests: XCTestCase, @unchecked Sen
     func testSharedDispatchReleasesTheHeldBusyWindowAndReadsItsActualGate() throws {
         try fixture { owner in
             let counts = Counts(), e = try endpoint(owner, counts: counts), before = try runtimeMaintenanceFixtureRows(owner.fixture.databasePath)
-            defer { e.close() }; XCTAssertEqual(try hello(e), 3)
+            defer { e.close() }; XCTAssertEqual(try hello(e), AuthorityMaintenanceChannelScope.protocolVersion)
             let probe = try gate(e, owner.records.request(.gate))
             XCTAssertEqual(probe.hold, .held); XCTAssertEqual(probe.admission, .busy)
             XCTAssertEqual(try release(e, owner.records.request(.release)).outcome, .released)
@@ -113,7 +113,7 @@ final class AuthorityMaintenanceUnboundEndpointTests: XCTestCase, @unchecked Sen
     func testCompetingCommandReturnsTheRealHeldBusyReplyWithoutOpeningTheFactory() throws {
         try fixture { owner in
             let counts = Counts(), budget = try AuthorityXPCWorkBudget(maximum: 1), e = try endpoint(owner, counts: counts, budget: budget)
-            defer { e.close() }; XCTAssertEqual(try hello(e), 3)
+            defer { e.close() }; XCTAssertEqual(try hello(e), AuthorityMaintenanceChannelScope.protocolVersion)
             let command = try owner.commands.acquire()
             let request = try owner.records.request(.gate), observed = try gate(e, request)
             XCTAssertEqual(observed.request, request); XCTAssertEqual(observed.hold, .held); XCTAssertEqual(observed.admission, .busy)
@@ -128,7 +128,7 @@ final class AuthorityMaintenanceUnboundEndpointTests: XCTestCase, @unchecked Sen
             let operation = try owner.operation()
             XCTAssertEqual(try operation.release(owner.records.request(.release)).outcome, .released)
             let reads = owner.reads.withLock { $0 }, counts = Counts(), e = try endpoint(owner, counts: counts)
-            defer { e.close() }; XCTAssertEqual(try hello(e), 3)
+            defer { e.close() }; XCTAssertEqual(try hello(e), AuthorityMaintenanceChannelScope.protocolVersion)
             let command = try owner.commands.acquire(); defer { command.close() }
             let observed = try gate(e, owner.records.request(.gate))
             XCTAssertEqual(observed.hold, .released); XCTAssertEqual(observed.admission, .busy)
@@ -140,7 +140,7 @@ final class AuthorityMaintenanceUnboundEndpointTests: XCTestCase, @unchecked Sen
             let counts = Counts(), e = try endpoint(owner, counts: counts, beforeOpen: {
                 throw AuthorityMaintenanceCommandExclusion.AcquisitionError.busy
             })
-            defer { e.close() }; XCTAssertEqual(try hello(e), 3)
+            defer { e.close() }; XCTAssertEqual(try hello(e), AuthorityMaintenanceChannelScope.protocolVersion)
             let observed = try gate(e, owner.records.request(.gate))
             XCTAssertEqual(observed.hold, .held); XCTAssertEqual(observed.admission, .busy)
             XCTAssertEqual(counts.value.withLock { $0.activities }, 1); XCTAssertEqual(counts.value.withLock { $0.opens }, 1)
@@ -152,7 +152,7 @@ final class AuthorityMaintenanceUnboundEndpointTests: XCTestCase, @unchecked Sen
     func testBusyGateRejectsAnotherAttemptInsteadOfInventingAHold() throws {
         try fixture { owner in
             let counts = Counts(), e = try endpoint(owner, counts: counts); defer { e.close() }
-            XCTAssertEqual(try hello(e), 3)
+            XCTAssertEqual(try hello(e), AuthorityMaintenanceChannelScope.protocolVersion)
             let q = try owner.records.request(.gate)
             let other = try AuthorityMaintenanceUnboundRequest(kind: .gate, installationID: q.installationID,
                 accountID: q.accountID, attemptID: unboundAuthorityBytes(91), revision: q.revision, rowDigest: q.rowDigest,
@@ -170,7 +170,7 @@ final class AuthorityMaintenanceUnboundEndpointTests: XCTestCase, @unchecked Sen
                 if count == 2 { throw AuthorityMaintenanceCommandExclusion.AcquisitionError.busy }
             }
             let counts = Counts(), e = try endpoint(owner, counts: counts, operation: operation)
-            defer { e.close() }; XCTAssertEqual(try hello(e), 3)
+            defer { e.close() }; XCTAssertEqual(try hello(e), AuthorityMaintenanceChannelScope.protocolVersion)
             let before = try runtimeMaintenanceFixtureRows(owner.fixture.databasePath)
             XCTAssertNil(try call(e, owner.records.request(.release).encoded, .exchange, endpoint: e))
             XCTAssertGreaterThan(counts.value.withLock { $0.closes }, 0)
@@ -194,7 +194,7 @@ final class AuthorityMaintenanceUnboundEndpointTests: XCTestCase, @unchecked Sen
             let counts = Counts(), e = try endpoint(owner, counts: counts); defer { e.close() }
             let request = try bound(owner)
             let opened = try AuthorityMaintenanceChannelResponse.decode(XCTUnwrap(call(e, request.encoded, .exchange, endpoint: e)), expected: request)
-            XCTAssertEqual(opened.outcome, .applied); XCTAssertEqual(try hello(e), 3)
+            XCTAssertEqual(opened.outcome, .applied); XCTAssertEqual(try hello(e), AuthorityMaintenanceChannelScope.protocolVersion)
             XCTAssertNil(try call(e, owner.records.request(.gate).encoded, .gate, endpoint: e))
             XCTAssertEqual(counts.value.withLock { $0.opens }, 0); XCTAssertEqual(owner.reads.withLock { $0 }, 0)
         }
@@ -203,7 +203,7 @@ final class AuthorityMaintenanceUnboundEndpointTests: XCTestCase, @unchecked Sen
         try fixture { owner in
             for selector in [Selector.exchange, .gate] {
                 let counts = Counts(), e = try endpoint(owner, counts: counts); defer { e.close() }
-                XCTAssertEqual(try hello(e), 3)
+                XCTAssertEqual(try hello(e), AuthorityMaintenanceChannelScope.protocolVersion)
                 let held = try gate(e, owner.records.request(.gate)); XCTAssertEqual(held.hold, .held)
                 let reads = owner.reads.withLock { $0 }, request = try bound(owner)
                 let bytes: Data
@@ -225,7 +225,7 @@ final class AuthorityMaintenanceUnboundEndpointTests: XCTestCase, @unchecked Sen
         try fixture { owner in
             for fault in 0..<3 {
                 let counts = Counts(), e = try endpoint(owner, counts: counts); defer { e.close() }
-                XCTAssertEqual(try hello(e), 3)
+                XCTAssertEqual(try hello(e), AuthorityMaintenanceChannelScope.protocolVersion)
                 let kind: AuthorityMaintenanceUnboundRequest.Kind = fault == 0 ? .release : .gate
                 var bytes = try owner.records.request(kind).encoded
                 if fault == 2 { bytes = Data([0xb8, 0x0c]) + bytes.dropFirst() }
@@ -239,7 +239,7 @@ final class AuthorityMaintenanceUnboundEndpointTests: XCTestCase, @unchecked Sen
         try fixture { owner in
             let counts = Counts(), budget = try AuthorityXPCWorkBudget(maximum: 1)
             let e = try endpoint(owner, counts: counts, budget: budget, activityFails: true); defer { e.close() }
-            XCTAssertEqual(try hello(e), 3)
+            XCTAssertEqual(try hello(e), AuthorityMaintenanceChannelScope.protocolVersion)
             XCTAssertNil(try call(e, owner.records.request(.release).encoded, .exchange, endpoint: e))
             XCTAssertEqual(counts.value.withLock { $0.opens }, 0); XCTAssertEqual(owner.reads.withLock { $0 }, 0)
             let command = try owner.commands.acquire(); command.close(); XCTAssertTrue(budget.acquire()); budget.release()
@@ -253,7 +253,7 @@ final class AuthorityMaintenanceUnboundEndpointTests: XCTestCase, @unchecked Sen
                 entered.withLock { $0 = true }
                 guard resumes.wait(timeout: .now() + 4) == .success else { throw Fault.timeout }
             })
-            defer { resumes.signal(); e.close() }; XCTAssertEqual(try hello(e), 3)
+            defer { resumes.signal(); e.close() }; XCTAssertEqual(try hello(e), AuthorityMaintenanceChannelScope.protocolVersion)
             let replies = Mutex(0)
             e.exchange(try owner.records.request(.release).encoded) { _ in replies.withLock { $0 += 1 } }
             try wait { entered.withLock { $0 } }; e.close(); resumes.signal(); try joinedClose(e)
@@ -328,7 +328,7 @@ final class AuthorityMaintenanceUnboundEndpointTests: XCTestCase, @unchecked Sen
             let failures = Mutex(0)
             let proxy = try XCTUnwrap(client.remoteObjectProxyWithErrorHandler { _ in failures.withLock { $0 += 1 } }
                 as? any AuthorityMaintenanceXPCProtocol)
-            XCTAssertEqual(try hello(proxy), 3)
+            XCTAssertEqual(try hello(proxy), AuthorityMaintenanceChannelScope.protocolVersion)
             let before = try runtimeMaintenanceFixtureRows(owner.fixture.databasePath)
             let release = try owner.records.request(.release), gate = try owner.records.request(.gate)
             let reply = try AuthorityMaintenanceUnboundReleaseResponse.decode(XCTUnwrap(call(proxy, release.encoded, .exchange, endpoint: e)))

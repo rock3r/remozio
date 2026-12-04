@@ -118,7 +118,8 @@ final class AuthorityMaintenanceChannelMessageTests: XCTestCase {
             var f = original
             switch key {
             case 2: f[key] = .unsigned(Request.Action.arm.rawValue)
-            case 9, 10: f[key] = .unsigned(99)
+            case 9: f[key] = .bytes(bytes(99))
+            case 10: f[key] = .unsigned(99)
             default: f[key] = .bytes(bytes(99, key == 7 ? 32 : 16))
             }
             if [3, 4, 5].contains(key) { f[6] = .bytes(try binding(Int(key) - 3).encoded) }
@@ -206,6 +207,57 @@ extension AuthorityMaintenanceChannelMessageTests {
             XCTAssertThrowsError(try Response.decode(r.encoded, expected: request(.arm, challenge: 99)))
             XCTAssertThrowsError(try Response.decode(r.encoded, expected: request(.observe)))
         }
+    }
+
+    /// The gate checks of the previous request decoder (channel 3, request version 1), copied from main before #1181.
+    private func previousRequestGate(_ bytes: Data) throws -> (device: UInt32, inode: UInt64) {
+        guard case .map(let f) = try DeterministicCBOR.decode(bytes, limits: CBORLimits(maxBytes: 512, maxDepth: 1, maxItems: 23)),
+              Set(f.keys) == Set(UInt64(0)...10), f[0] == .unsigned(1), f[1] == .text("authority.maintenance-request"),
+              case .unsigned(let device) = f[9], device <= UInt64(UInt32.max), case .unsigned(let inode) = f[10] else {
+            throw RuntimePreparationError.invalidRecord
+        }
+        return (UInt32(device), inode)
+    }
+    /// The checks of the previous close-marker decoder (version 1), copied from main before #1181.
+    private func previousCloseMarkerGate(_ bytes: Data) throws -> (device: UInt32, inode: UInt64) {
+        guard case .map(let f) = try DeterministicCBOR.decode(bytes, limits: CBORLimits(maxBytes: 512, maxDepth: 1, maxItems: 23)),
+              Set(f.keys) == Set(UInt64(0)...10), f[0] == .unsigned(1), f[1] == .text(AuthorityMaintenanceCloseMarker.formatName),
+              case .unsigned(let uid) = f[8], uid < UInt64(UInt32.max),
+              case .unsigned(let device) = f[9], device <= UInt64(UInt32.max), case .unsigned(let inode) = f[10] else {
+            throw RuntimePreparationError.invalidRecord
+        }
+        return (UInt32(device), inode)
+    }
+    func testPreviousReaderRejectsThePersistentIdentityAndTheCurrentReaderRejectsTheDeviceForm() throws {
+        let refused: (Error) -> Void = { XCTAssertEqual($0 as? RuntimePreparationError, .invalidRecord) }
+        for action in Request.Action.allCases {
+            let current = try request(action).encoded
+            XCTAssertEqual(try fields(current)[9], .bytes(Data([8] + [UInt8](repeating: 0, count: 14) + [1])))
+            XCTAssertThrowsError(try previousRequestGate(current), "version 2 request", refused)
+            // Field 9 alone also stops a previous reader: a byte string is never read as a device number.
+            var f = try fields(current); f[0] = .unsigned(1)
+            XCTAssertThrowsError(try previousRequestGate(encode(f)), "version 1 header with bytes in field 9", refused)
+            // The copied checks accept the previous form, and the current reader refuses it.
+            f[9] = .unsigned(16_777_232)
+            XCTAssertEqual(try previousRequestGate(encode(f)).device, 16_777_232)
+            XCTAssertThrowsError(try Request.decode(encode(f)), "device form", refused)
+            f[0] = .unsigned(2)
+            XCTAssertThrowsError(try Request.decode(encode(f)), "device number with the version 2 header", refused)
+        }
+
+        let marker = try maintenanceCloseMarker().encoded
+        XCTAssertEqual(try fields(marker)[0], .unsigned(2))
+        XCTAssertThrowsError(try previousCloseMarkerGate(marker), "version 2 close marker", refused)
+        var f = try fields(marker); f[0] = .unsigned(1)
+        XCTAssertThrowsError(try previousCloseMarkerGate(encode(f)), "version 1 header with bytes in field 9", refused)
+        // A retained version 1 marker stays readable, but only as a historical reference.
+        f[9] = .unsigned(16_777_232)
+        XCTAssertEqual(try previousCloseMarkerGate(encode(f)).device, 16_777_232)
+        let historical = try AuthorityMaintenanceCloseMarker.decode(encode(f))
+        XCTAssertTrue(historical.gate.isHistorical)
+        XCTAssertFalse(historical.gate.isValid)
+        f[0] = .unsigned(2)
+        XCTAssertThrowsError(try AuthorityMaintenanceCloseMarker.decode(encode(f)), "device number with the version 2 header", refused)
     }
 }
 

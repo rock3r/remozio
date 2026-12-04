@@ -65,8 +65,12 @@ final class AuthorityMaintenanceGateMessageTests: XCTestCase {
         var mutations: [[UInt64: CBORValue]] = []
         for key in original.keys { var f = original; f.removeValue(forKey: key); mutations.append(f) }
         var extra = original; extra[10] = .null; mutations.append(extra)
-        for version: UInt64 in [0, 2, .max] { var f = original; f[0] = .unsigned(version); mutations.append(f) }
-        var overflow = original; overflow[6] = .unsigned(UInt64(UInt32.max) + 1); mutations.append(overflow)
+        for version: UInt64 in [0, 1, 3, .max] { var f = original; f[0] = .unsigned(version); mutations.append(f) }
+        // Field 6 is the 16-byte volume UUID. A device number or any other width is refused.
+        for volume: CBORValue in [.unsigned(16_777_232), .bytes(Data(count: 16)), .bytes(Data(repeating: 1, count: 15)),
+                                  .bytes(Data(repeating: 1, count: 17))] {
+            var f = original; f[6] = volume; mutations.append(f)
+        }
         var zero = original; zero[7] = .unsigned(0); mutations.append(zero)
         for f in mutations { XCTAssertThrowsError(try Request.decode(encode(f))) }
     }

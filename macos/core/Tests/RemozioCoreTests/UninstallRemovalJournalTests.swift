@@ -236,7 +236,7 @@ final class UninstallRemovalJournalTests: XCTestCase {
         let (f, initial, plan) = try fixture()
         let directory = try ProtectedSetupDirectory(anchor: f.activity.root.path, relativePath: "Finalizer", owner: getuid())
         let binding = UninstallFinalizerBinding(attempt: UUID(), planDigest: try plan.digest,
-            protectedRoot: .init(f.identity), daemonPID: 456)
+            protectedRoot: .init(PreparationFileIdentity(device: 1, inode: f.identity.fileID)), daemonPID: 456)
         try initial.retain(plan, verify: {})
         return (f, initial, plan, .init(directory: directory, owner: getuid()), binding)
     }

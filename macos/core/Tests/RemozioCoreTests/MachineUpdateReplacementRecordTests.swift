@@ -28,8 +28,8 @@ final class MachineUpdateReplacementRecordTests: XCTestCase {
             candidate = try data.select(data.copy())
             previous = try installed.preparationCopyIdentity(name: "Remozio.app")
             admission = try .init(macID: inventory.macID, installationID: inventory.installationID,
-                machine: .init(volumeUUID: previous.volumeUUID!, fileID: 1),
-                accounts: [.init(accountID: data.account, identity: .init(volumeUUID: previous.volumeUUID!, fileID: 2))], designatedOwner: nil)
+                machine: .init(testVolume: 1, fileID: 1),
+                accounts: [.init(accountID: data.account, identity: .init(testVolume: 1, fileID: 2))], designatedOwner: nil)
             pending = try .init(candidate: candidate, inventory: inventory, admission: admission)
             started = try pending.starting(policyPreflightDigest: Data(repeating: 7, count: 32))
         }

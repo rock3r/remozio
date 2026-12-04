@@ -75,7 +75,7 @@ final class RuntimeMaintenanceBindingRecordTests: XCTestCase {
             XCTAssertThrowsError(try decode(f).requireReplacing(installed)) { XCTAssertEqual($0 as? RuntimePreparationError, .changedScope) }
         }
     }
-    func testOnlyRestoredDropsTheBindingAndReturnsToTheFrozenVersionOneEncoding() throws {
+    func testOnlyRestoredDropsTheBindingAndUsesTheUnboundPersistentGateEncoding() throws {
         let old = try base(), target = try binding(old)
         var row = try old.retainingShutdownBinding(target)
         let steps: [(Record.Phase, Record.OperationOutcome, Record.ServiceOutcome)] = [
@@ -90,8 +90,10 @@ final class RuntimeMaintenanceBindingRecordTests: XCTestCase {
             authorityIncarnation: target.incarnation, challenge: d(40), responseDigest: d(41, 32), hold: .released, admission: .available)
         let restored = try Record(id: row.id, revision: d(42), purpose: row.purpose, scope: row.scope, phase: .restored,
             operation: .committed, service: .healthy, gate: gate)
-        try restored.requireReplacing(row); XCTAssertNil(restored.shutdownBinding); XCTAssertEqual(restored.formatVersion, 1)
-        XCTAssertEqual(try FrozenMaintenanceWindowReader1.decode(restored.encoded).encoded, try restored.encoded)
+        // Version 4 is version 1 with a persistent gate identity. The frozen version 1 reader refuses it.
+        try restored.requireReplacing(row); XCTAssertNil(restored.shutdownBinding); XCTAssertEqual(restored.formatVersion, 4)
+        XCTAssertThrowsError(try FrozenMaintenanceWindowReader1.decode(restored.encoded))
+        XCTAssertEqual(try Record.decode(restored.encoded), restored)
         XCTAssertThrowsError(try Record(id: row.id, revision: d(42), purpose: row.purpose, scope: row.scope, phase: .restored,
             operation: .committed, service: .healthy, gate: gate, shutdownBinding: target))
     }

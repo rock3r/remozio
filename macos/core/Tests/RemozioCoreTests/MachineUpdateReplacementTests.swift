@@ -109,7 +109,8 @@ private final class MachineReplacementFixture {
             if maintenanceReaderFormats {
                 requiredFormats += try RuntimeMaintenanceWindowStorage.readerRequirements
                 requiredFormats += try [AuthorityCodeRole.authority, .setupController].map {
-                    try RetainedReleaseFormat(role: $0, name: RuntimeMaintenanceWindowRecord.formatName, readVersions: [2])
+                    // Version 5 is a bound record whose gate readback holds a persistent lock identity.
+                    try RetainedReleaseFormat(role: $0, name: RuntimeMaintenanceWindowRecord.formatName, readVersions: [2, 5])
                 }
             }
             if maintenanceWriterFormats {

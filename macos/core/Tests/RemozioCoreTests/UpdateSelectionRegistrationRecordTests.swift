@@ -104,8 +104,11 @@ final class UpdateSelectionRegistrationRecordTests: XCTestCase {
                 return value
             }
         }
-        let historical = try UpdateAdmissionRegistrationRecord.decode(bytes)
-        XCTAssertEqual(try historical.encoded, bytes)
+        // JSONSerialization does not use the record's canonical key order ("macID" before "machine"), so re-encode first.
+        let canonical = try JSONDecoder().decode(UpdateAdmissionRegistrationRecord.self, from: bytes).encoded
+        let historical = try UpdateAdmissionRegistrationRecord.decode(canonical)
+        XCTAssertEqual(historical.formatVersion, 1)
+        XCTAssertEqual(try historical.encoded, canonical)
         XCTAssertThrowsError(try historical.requirePersistentLocks()) {
             XCTAssertEqual($0 as? JournalLeaseError, .identityChanged)
         }

@@ -39,6 +39,7 @@ class ReleaseManifestBuildTests(unittest.TestCase):
                  'authority.journal-replay-counters',
                  'authority.retained-setup-completion-intent', 'authority.retained-setup-promotion-intent',
                  'authority.retained-setup-promotion-ready', 'runtime.maintenance-window-record', 'authority.maintenance-channel', 'authority.maintenance-gate', 'authority.maintenance-close-marker', 'authority.maintenance-unbound-release', 'authority.maintenance-unbound-gate',
+                 'setup.registered-uninstall-drain',
                  'runtime.retained-setup-release', 'runtime.retained-setup-completion',
                  'runtime.retained-setup-completion-archive', 'runtime.retained-setup-completion-configuration',
                  'runtime.retained-setup-completion-publication',
@@ -224,7 +225,7 @@ class ReleaseManifestBuildTests(unittest.TestCase):
         for role, *_ in MANIFEST.COMPONENTS:
             declarations = {value[0]: value for value in MANIFEST.declarations(role)}
             if role in (2, 8):
-                self.assertEqual(declarations[name], {0: name, 1: [1, 2, 3], 2: [1, 3] if role == 8 else [], 3: {}})
+                self.assertEqual(declarations[name], {0: name, 1: [1, 2, 3, 4, 5], 2: [1, 3, 4] if role == 8 else [], 3: {}})
                 preparation = declarations['authority.installation-preparation']
                 self.assertEqual(preparation[1], list(range(1, 30)))
                 self.assertEqual(29 in preparation[2], role == 8)
@@ -271,7 +272,7 @@ class ReleaseManifestBuildTests(unittest.TestCase):
         for role, *_ in MANIFEST.COMPONENTS:
             by_name = {value[0]: value for value in MANIFEST.declarations(role)}
             if role in (2, 8):
-                self.assertEqual(by_name[name], {0: name, 1: [1], 2: [1], 3: {}})
+                self.assertEqual(by_name[name], {0: name, 1: [1, 2], 2: [2], 3: {}})
             else:
                 self.assertNotIn(name, by_name)
 
@@ -280,7 +281,7 @@ class ReleaseManifestBuildTests(unittest.TestCase):
         for role, *_ in MANIFEST.COMPONENTS:
             by_name = {value[0]: value for value in MANIFEST.declarations(role)}
             if role in (2, 8):
-                self.assertEqual(by_name[name], {0: name, 1: [1, 2, 3, 4], 2: [1, 2, 3, 4], 3: {}})
+                self.assertEqual(by_name[name], {0: name, 1: list(range(1, 9)), 2: list(range(5, 9)), 3: {}})
             else:
                 self.assertNotIn(name, by_name)
 
@@ -558,8 +559,8 @@ class ReleaseManifestBuildTests(unittest.TestCase):
             declarations = {item[0]: item for item in MANIFEST.declarations(role)}
             if role in (2, 8):
                 self.assertEqual(declarations['authority.command-host-config'], expected)
-                self.assertEqual(declarations['authority.maintenance-channel'], {0: 'authority.maintenance-channel', 1: [3], 2: [3], 3: {}})
-                self.assertEqual(declarations['authority.maintenance-gate'], {0: 'authority.maintenance-gate', 1: [1], 2: [1], 3: {}})
+                self.assertEqual(declarations['authority.maintenance-channel'], {0: 'authority.maintenance-channel', 1: [4], 2: [4], 3: {}})
+                self.assertEqual(declarations['authority.maintenance-gate'], {0: 'authority.maintenance-gate', 1: [2], 2: [2], 3: {}})
             else:
                 self.assertNotIn('authority.command-host-config', declarations)
                 self.assertNotIn('authority.maintenance-channel', declarations)
@@ -569,7 +570,7 @@ class ReleaseManifestBuildTests(unittest.TestCase):
         sources = ROOT / 'macos/core/Sources/RemozioCore'
         scope = (sources / 'AuthorityMaintenanceXPCListener.swift').read_text()
         version = int(re.search(r'static let protocolVersion: UInt64 = (\d+)', scope).group(1))
-        self.assertEqual(version, 3)
+        self.assertEqual(version, 4)
         endpoint = (sources / 'AuthorityMaintenanceXPCEndpoint.swift').read_text()
         interface = re.search(r'@objc protocol AuthorityMaintenanceXPCProtocol \{(.*?)\n\}', endpoint, re.S).group(1)
         self.assertEqual(re.findall(r'func (\w+)\(', interface), ['hello', 'exchange', 'readGate', 'observeIncarnation'])
@@ -584,7 +585,7 @@ class ReleaseManifestBuildTests(unittest.TestCase):
             declarations = {item[0]: item for item in MANIFEST.declarations(role)}
             if role in (2, 8):
                 self.assertEqual(declarations['authority.maintenance-close-marker'],
-                                 {0: 'authority.maintenance-close-marker', 1: [1], 2: [1] if role == 2 else [], 3: {}})
+                                 {0: 'authority.maintenance-close-marker', 1: [1, 2], 2: [2] if role == 2 else [], 3: {}})
             else:
                 self.assertNotIn('authority.maintenance-close-marker', declarations)
 

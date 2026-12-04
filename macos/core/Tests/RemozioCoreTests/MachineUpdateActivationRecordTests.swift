@@ -301,7 +301,8 @@ final class MachineUpdateActivationRecordTests: XCTestCase {
 
     func testDecoderRejectsVersionPhaseAndPreflightMismatches() throws {
         let s = try scope()
-        for version in [0, 2, 3, 4, 5] {
+        // Wire version 5 is version 1 with a persistent lock identity. Versions 1 to 4 hold only a device number.
+        for version in [0, 1, 2, 3, 4, 6, 7, 8, 9] {
             XCTAssertThrowsError(try MachineUpdateActivationRecord.decode(replaceJSON(s.record, key: "formatVersion", value: version)))
         }
         for phase in [0, 5, 6, 7] {
