@@ -4,7 +4,10 @@ import Observation
 
 @MainActor @Observable
 public final class MacUninstallControls {
-    public enum RemovalResult: Equatable, Sendable { case completed, unconfirmed }
+    public enum RemovalResult: Equatable, Sendable {
+        case completed(fullDiskAccessReset: Bool)
+        case unconfirmed
+    }
 
     public private(set) var status: UninstallDrainStatus?
     public private(set) var failure: SetupUninstallReplyError?
@@ -15,7 +18,7 @@ public final class MacUninstallControls {
     @ObservationIgnored private var closed = false
     @ObservationIgnored private let openChannel: @MainActor () async throws -> MacSetupRecoveryChannel
     @ObservationIgnored private let makeAuthorization: @MainActor () throws -> SetupOperatorAuthorization
-    @ObservationIgnored private let finishRemoval: @MainActor (UUID, FileHandle) async throws -> Void
+    @ObservationIgnored private let finishRemoval: @MainActor (UUID, FileHandle) async throws -> Bool
 
     public convenience init() {
         self.init(openChannel: { try await MacAccountSetupConnection.openRecoveryClient(lane: .uninstall) },
@@ -24,7 +27,7 @@ public final class MacUninstallControls {
 
     init(openChannel: @escaping @MainActor () async throws -> MacSetupRecoveryChannel,
          makeAuthorization: @escaping @MainActor () throws -> SetupOperatorAuthorization,
-         finishRemoval: @escaping @MainActor (UUID, FileHandle) async throws -> Void = { _, _ in
+         finishRemoval: @escaping @MainActor (UUID, FileHandle) async throws -> Bool = { _, _ in
              throw AdministrativeSetupChannelError.invalidMessage
          }) {
         self.openChannel = openChannel
@@ -108,8 +111,8 @@ public final class MacUninstallControls {
                     status = .removalCommitted
                     defer { try? finalizer.endpoint.close() }
                     do {
-                        try await finishRemoval(finalizer.attempt, finalizer.endpoint)
-                        removalResult = .completed
+                        let reset = try await finishRemoval(finalizer.attempt, finalizer.endpoint)
+                        removalResult = .completed(fullDiskAccessReset: reset)
                     } catch { removalResult = .unconfirmed }
                     await disconnect()
                     return
@@ -131,10 +134,10 @@ public final class MacUninstallControls {
         Task { await previous?.close() }
     }
 
-    public func reportCompletionAfterDismissal(_ report: () -> Void) {
-        guard closed, removalResult == .completed else { return }
+    public func reportCompletionAfterDismissal(_ report: (Bool) -> Void) {
+        guard closed, case let .completed(fullDiskAccessReset)? = removalResult else { return }
         removalResult = nil
-        report()
+        report(fullDiskAccessReset)
     }
 
     private func connection() async throws -> MacSetupRecoveryChannel {
@@ -160,7 +163,7 @@ public final class MacUninstallControls {
         await disconnect()
     }
 
-    private static func finishNativeRemoval(_ attempt: UUID, _ endpoint: FileHandle) async throws {
+    private static func finishNativeRemoval(_ attempt: UUID, _ endpoint: FileHandle) async throws -> Bool {
         let fd = fcntl(endpoint.fileDescriptor, F_DUPFD_CLOEXEC, 32)
         guard fd >= 0 else { throw JournalLeaseError.system(errno) }
         let channel = try UninstallFinalizerChannel(taking: fd)
@@ -170,7 +173,7 @@ public final class MacUninstallControls {
             verifyInstalledApp: MacAccountSetupConnection.requireInstalledUninstallDriver)
         try UninstallFinalizerServiceManagement.unregisterSetup(deadline: deadline,
             verifyInstalledApp: MacAccountSetupConnection.requireInstalledUninstallDriver)
-        try await channel.waitForCompletion(attempt: attempt, until: deadline)
+        return try await channel.waitForCompletion(attempt: attempt, until: deadline)
     }
 
     private static func problem(_ error: any Error) -> SetupUninstallReplyError {

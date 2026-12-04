@@ -354,6 +354,7 @@
 "Uninstall Remozio" = "Uninstall Remozio";
 "Uninstall Remozio…" = "Uninstall Remozio…";
 "Remozio was removed" = "Remozio was removed";
+"If Remozio is still listed under Full Disk Access in System Settings, remove it." = "If Remozio is still listed under Full Disk Access in System Settings, remove it.";
 "Stopping Remozio…" = "Stopping Remozio…";
 "Removing files…" = "Removing files…";
 "Checking if Remozio can be removed…" = "Checking if Remozio can be removed…";

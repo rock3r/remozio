@@ -101,6 +101,7 @@ struct UninstallFinalizerHandoff {
         let binding: UninstallFinalizerBinding
         let journal: UninstallFinalizerJournal
         let profile: PackageBootstrapProfile
+        let appIdentifier: String
         let authority: UninstallRecoveryAuthority
 
         static func accept() throws -> Child {
@@ -118,7 +119,7 @@ struct UninstallFinalizerHandoff {
             guard try attempt.journal.phase(plan, binding: binding) == .unregisterIntent else {
                 throw UninstallDrainError.invalidRecord
             }
-            let profile = try UninstallFinalizerHandoff.validateChildSignature(plan)
+            let (profile, appIdentifier) = try UninstallFinalizerHandoff.validateChildSignature(plan)
             try UninstallDrainCoordinator.verifyLegacyFinalizerPlan(plan)
             let authority = try UninstallRecoveryAuthority.capture(plan)
             try authority.verifyCarrier(profile)
@@ -126,7 +127,7 @@ struct UninstallFinalizerHandoff {
             guard getppid() == process.parent else { throw UninstallFinalizerExecution.Failure.wrongAttempt }
             return .init(started: process.started, session: process.session, channel: process.channel,
                 custody: custody, plan: plan, binding: binding, journal: attempt.journal,
-                profile: profile, authority: authority)
+                profile: profile, appIdentifier: appIdentifier, authority: authority)
         }
 
         func finish(verifyJobsAbsent: @escaping () throws -> Void,
@@ -175,8 +176,16 @@ struct UninstallFinalizerHandoff {
             let deadline = started + UninstallFinalizerExecution.maximumLifetime
             try UninstallPackageRecovery.completeFromFinalizer(plan: plan, profile: profile, authority: authority,
                 custody: custody, binding: binding, deadline: deadline) {
-                    try channel.send(.completed(attempt: binding.attempt), until: deadline)
+                    // Finish using Full Disk Access before clearing the app's grant.
+                    let reset = resetFullDiskAccess(until: deadline)
+                    try channel.send(.completed(attempt: binding.attempt, fullDiskAccessReset: reset), until: deadline)
                 }
+        }
+
+        private func resetFullDiskAccess(until deadline: ContinuousClock.Instant) -> Bool {
+            guard ContinuousClock.now + .seconds(4) < deadline else { return false }
+            return (try? BoundedNativeCommand.run(executable: "/usr/bin/tccutil",
+                arguments: ["reset", "SystemPolicyAllFiles", appIdentifier], timeoutMilliseconds: 3_000).exitCode) == 0
         }
 
         static func requireDaemonAbsent(_ pid: pid_t) throws {
@@ -223,7 +232,7 @@ struct UninstallFinalizerHandoff {
         }
     }
 
-    private static func validateChildSignature(_ plan: UninstallRemovalPlan) throws -> PackageBootstrapProfile {
+    private static func validateChildSignature(_ plan: UninstallRemovalPlan) throws -> (PackageBootstrapProfile, String) {
         let configuration = try AdministrativeSetupConfiguration.load(path: AdministrativeSetupConfiguration.startupPath)
         guard configuration.macID == plan.drain.macID, configuration.installationID == plan.drain.installationID,
               configuration.releaseDigest == plan.drain.releaseDigest,
@@ -239,7 +248,8 @@ struct UninstallFinalizerHandoff {
         let release = try SignedReleaseInspection.inspect(URL(fileURLWithPath: MachineBootstrap.bundlePath),
             teamID: app.teamID, appIdentifier: app.identifier)
         try configuration.validate(release: release)
-        return try PackageBootstrapProfile(teamID: setup.teamID, setupHash: setup.codeDirectoryHash,
+        let profile = try PackageBootstrapProfile(teamID: setup.teamID, setupHash: setup.codeDirectoryHash,
             releaseDigest: configuration.releaseDigest)
+        return (profile, app.identifier)
     }
 }

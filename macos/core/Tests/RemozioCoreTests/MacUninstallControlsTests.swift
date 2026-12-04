@@ -42,7 +42,7 @@ final class MacUninstallControlsTests: XCTestCase {
 
     @MainActor private func harness(status: [Data], advances: [SetupClientReply] = [],
         prepare: @escaping @MainActor () async throws -> Void = {},
-        finish: @escaping @MainActor (UUID, FileHandle) async throws -> Void = { _, _ in }) -> (MacUninstallControls, Events) {
+        finish: @escaping @MainActor (UUID, FileHandle) async throws -> Bool = { _, _ in true }) -> (MacUninstallControls, Events) {
         let events = Events()
         let driver = Driver(events: events, status: status, advances: advances)
         let controls = MacUninstallControls(openChannel: { MacSetupRecoveryChannel(lane: .uninstall, driver: driver) },
@@ -71,11 +71,12 @@ final class MacUninstallControlsTests: XCTestCase {
             prepare: { await Task.yield() }, finish: { actual, endpoint in
                 XCTAssertEqual(actual, attempt)
                 XCTAssertEqual(endpoint, pair.driver.handle)
+                return true
             })
         defer { controls.close() }
         await controls.refresh()
         await controls.uninstall()
-        XCTAssertEqual(controls.removalResult, .completed)
+        XCTAssertEqual(controls.removalResult, .completed(fullDiskAccessReset: true))
         XCTAssertEqual(events.all, ["status", "status", "authorize", "status", "export", "begin", "status", "advance", "status", "advance"])
     }
 
@@ -123,26 +124,27 @@ final class MacUninstallControlsTests: XCTestCase {
             advances: [.uninstallFinalizer(try SetupUninstallWire.finalizerProgress(.ready(attempt)), pair.driver.handle)])
         defer { controls.close() }
         await controls.refresh()
-        XCTAssertEqual(controls.removalResult, .completed)
+        XCTAssertEqual(controls.removalResult, .completed(fullDiskAccessReset: true))
         XCTAssertEqual(events.all, ["status", "status", "advance"])
     }
 
-    @MainActor func testCompletedRemovalCanReportOnceAfterSheetCloses() async throws {
+    @MainActor func testCompletedRemovalReportsResetFailureOnceAfterSheetCloses() async throws {
         let pair = try UninstallFinalizerChannel.pair(), attempt = UUID()
         let (controls, _) = harness(status: try [.removalCommitted, .removalCommitted].map(SetupUninstallWire.status),
-            advances: [.uninstallFinalizer(try SetupUninstallWire.finalizerProgress(.ready(attempt)), pair.driver.handle)])
+            advances: [.uninstallFinalizer(try SetupUninstallWire.finalizerProgress(.ready(attempt)), pair.driver.handle)],
+            finish: { _, _ in false })
         defer { controls.close() }
         await controls.refresh()
-        XCTAssertEqual(controls.removalResult, .completed)
+        XCTAssertEqual(controls.removalResult, .completed(fullDiskAccessReset: false))
 
-        var completions = 0
-        controls.reportCompletionAfterDismissal { completions += 1 }
-        XCTAssertEqual(completions, 0)
+        var completions: [Bool] = []
+        controls.reportCompletionAfterDismissal { completions.append($0) }
+        XCTAssertTrue(completions.isEmpty)
 
         controls.close()
-        controls.reportCompletionAfterDismissal { completions += 1 }
-        controls.reportCompletionAfterDismissal { completions += 1 }
-        XCTAssertEqual(completions, 1)
+        controls.reportCompletionAfterDismissal { completions.append($0) }
+        controls.reportCompletionAfterDismissal { completions.append($0) }
+        XCTAssertEqual(completions, [false])
     }
 
     @MainActor func testUnexpectedDescriptorIsClosedBeforeReportingFailure() async throws {

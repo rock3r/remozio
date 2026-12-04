@@ -47,6 +47,8 @@ private struct UninstallSettingsSection: View {
     @State private var showingUninstall = false
     @State private var uninstallControls = MacUninstallControls()
     @State private var completionMessage = String(localized: "Remozio was removed")
+    @State private var fullDiskAccessWarning = String(localized: "If Remozio is still listed under Full Disk Access in System Settings, remove it.")
+    @State private var preferencesDomain = Bundle.main.bundleIdentifier
 
     var body: some View {
         Section("Uninstall") {
@@ -62,10 +64,14 @@ private struct UninstallSettingsSection: View {
 
     private func uninstallDismissed() {
         uninstallControls.close()
-        uninstallControls.reportCompletionAfterDismissal {
+        uninstallControls.reportCompletionAfterDismissal { fullDiskAccessReset in
             let alert = NSAlert()
             alert.messageText = completionMessage
+            if !fullDiskAccessReset { alert.informativeText = fullDiskAccessWarning }
             alert.runModal()
+            if let preferencesDomain {
+                UserDefaults.standard.removePersistentDomain(forName: preferencesDomain)
+            }
             NSApp.terminate(nil)
         }
     }

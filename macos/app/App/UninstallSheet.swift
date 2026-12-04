@@ -50,7 +50,7 @@ struct UninstallSheet: View {
             if phase == .active { Task { await controls.refresh() } }
         }
         .onChange(of: controls.removalResult) { _, result in
-            if result == .completed { dismiss() }
+            if case .completed? = result { dismiss() }
         }
         .onDisappear { controls.close() }
     }
