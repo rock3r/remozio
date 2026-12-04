@@ -1667,6 +1667,58 @@ public final class ApprovalRequestCoordinator {
         }
     }
 
+    /// Push relay token registration through this owner's binding and continuity writer.
+    func pushRelayRegistration(_ request: PhonePushRegistrationFrame, binding: AuthorityPeerBinding,
+                               provider: PushRelayRegistration, now: AuthorityMoment, wall: UInt64,
+                               validateTransport: (JournalTransaction) throws -> Void) throws -> PhonePushRegistrationFrame {
+        try running()
+        guard binding.scope.macID == mac, binding.scope.accountID == account else { throw GatewayAuthorityError.wrongScope }
+        switch request {
+        case .offer, .proof: break
+        default: throw AuthorityXPCError.invalidMessage
+        }
+        _ = try request.encode(); try checkClock(now)
+        return try write { tx in
+            try validateTransport(tx)
+            return try provider.process(request, binding: binding, transaction: tx, wall: wall)
+        }
+    }
+
+    /// A lost proof reply never consumes the proof again: stored state answers first.
+    func pushRelayRecovery(_ request: PhonePushRecoveryFrame, binding: AuthorityPeerBinding,
+                           provider: PushRelayRegistration, now: AuthorityMoment, wall: UInt64,
+                           validateTransport: (JournalTransaction) throws -> Void) throws -> PhonePushRecoveryFrame {
+        try running()
+        guard binding.scope.macID == mac, binding.scope.accountID == account else { throw GatewayAuthorityError.wrongScope }
+        guard case .resume = request else { throw AuthorityXPCError.invalidMessage }
+        _ = try request.encode(); try checkClock(now)
+        if let response = try read({ tx in
+            try validateTransport(tx)
+            return try provider.inspectRecovery(request, binding: binding, transaction: tx, wall: wall)
+        }) { return response }
+        return try write { tx in
+            try validateTransport(tx)
+            return try provider.processRecovery(request, binding: binding, transaction: tx, wall: wall)
+        }
+    }
+
+    /// Reads relay settings, phones and pending removals in one transaction.
+    func pushRelaySnapshot() throws -> (settings: PushRelaySettings?, phones: [PushRelayPhone], revocations: [Data]) {
+        try running()
+        return try read { tx in
+            try tx.withPushRelay { relay in
+                guard let relay else { return (nil, [], []) }
+                return (try relay.settings(), try relay.phones(), try relay.revocations())
+            }
+        }
+    }
+
+    /// Changes relay state with a continuity checkpoint.
+    func updatePushRelay<Value>(_ body: (PushRelayJournal) throws -> Value) throws -> Value {
+        try running()
+        return try write { tx in try tx.updatePushRelay(body) }
+    }
+
     private func append(_ tx: JournalTransaction, requestID: Data, category: AuditCategory, kind: AuditEventKind,
                         outcome: AuditOutcome, reason: AuditReason, receiptTimeMs: UInt64?) throws {
         let current = try head(tx)

@@ -34,7 +34,7 @@ struct RemozioApp: App {
                 PresenceSettingsSection(controls: presence)
                 CommandCallerSettingsForm()
                 AuditUpgradeSettingsSection()
-                GatewaySettingsSection()
+                PushRelaySettingsSection()
                 UninstallSettingsSection(applicationDelegate: applicationDelegate)
             }
             .formStyle(.grouped)

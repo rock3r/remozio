@@ -1,0 +1,188 @@
+import Darwin
+import Foundation
+import RemozioProtocol
+
+/// The owner's push relay settings call from the app to Root.
+/// The XPC peer policy proves that the caller is the owner's signed app. No administrator prompt is needed:
+/// the relay URL and the relay's answers grant no approval authority.
+public enum PushRelayControlRequest: Sendable, Equatable {
+    case read
+    case set(String)
+    case clear
+    case check
+
+    public func encode() throws -> Data {
+        var fields: [UInt64: CBORValue] = [0: .unsigned(1)]
+        switch self {
+        case .read: fields[1] = .unsigned(0)
+        case .set(let text): fields[1] = .unsigned(1); fields[2] = .text(text)
+        case .clear: fields[1] = .unsigned(2)
+        case .check: fields[1] = .unsigned(3)
+        }
+        return try DeterministicCBOR.encode(.map(fields), limits: PushRelayControlReply.limits)
+    }
+
+    public static func decode(_ bytes: Data) throws -> PushRelayControlRequest {
+        guard case .map(let f) = try DeterministicCBOR.decode(bytes, limits: PushRelayControlReply.limits), f[0] == .unsigned(1),
+              case .unsigned(let operation) = f[1] else { throw PushRelayError.invalidReply }
+        switch (operation, f[2]) {
+        case (0, nil) where f.count == 2: return .read
+        case (1, .text(let text)?) where f.count == 3 && text.utf8.count <= 300: return .set(text)
+        case (2, nil) where f.count == 2: return .clear
+        case (3, nil) where f.count == 2: return .check
+        default: throw PushRelayError.invalidReply
+        }
+    }
+}
+
+/// What Root reports to the app. `invalidURL` answers a `set` with a URL that Root refused; nothing changed.
+public struct PushRelayControlReply: Sendable, Equatable {
+    public enum Status: UInt64, Sendable {
+        case notConfigured = 0, checking, ready, macNotAllowed, relayMisconfigured, clockRejected, unreachable, invalidURL, requestRefused
+    }
+    public let status: Status
+    public let endpoint: String?
+    public let projectID: String?
+    public let packageName: String?
+    /// The Worker secret that allows this Mac. The value is this Mac's public relay key.
+    public let allowance: PushRelayMacAllowance
+
+    static var limits: CBORLimits { get throws { try CBORLimits(maxBytes: 4096, maxDepth: 1, maxItems: 16) } }
+
+    public init(status: Status, endpoint: String?, projectID: String?, packageName: String?, allowance: PushRelayMacAllowance) {
+        self.status = status; self.endpoint = endpoint; self.projectID = projectID; self.packageName = packageName
+        self.allowance = allowance
+    }
+
+    public func encode() throws -> Data {
+        var fields: [UInt64: CBORValue] = [0: .unsigned(1), 1: .unsigned(status.rawValue), 5: .bytes(allowance.publicKey)]
+        if let endpoint { fields[2] = .text(endpoint) }
+        if let projectID { fields[3] = .text(projectID) }
+        if let packageName { fields[4] = .text(packageName) }
+        return try DeterministicCBOR.encode(.map(fields), limits: Self.limits)
+    }
+
+    public static func decode(_ bytes: Data) throws -> PushRelayControlReply {
+        guard case .map(let f) = try DeterministicCBOR.decode(bytes, limits: limits), f[0] == .unsigned(1),
+              Set(f.keys).isSubset(of: [0, 1, 2, 3, 4, 5]),
+              case .unsigned(let raw) = f[1], let status = Status(rawValue: raw), case .bytes(let key) = f[5] else {
+            throw PushRelayError.invalidReply
+        }
+        func text(_ key: UInt64) throws -> String? {
+            guard let value = f[key] else { return nil }
+            guard case .text(let string) = value else { throw PushRelayError.invalidReply }
+            return string
+        }
+        return PushRelayControlReply(status: status, endpoint: try text(2), projectID: try text(3), packageName: try text(4),
+            allowance: try PushRelayMacAllowance(publicKey: key))
+    }
+}
+
+extension PushRelayRoot {
+    /// Handles one owner call. Only `set` with an invalid URL is answered without a change.
+    func control(_ request: PushRelayControlRequest) throws -> PushRelayControlReply {
+        var refused = false
+        switch request {
+        case .read: break
+        case .set(let text):
+            if let endpoint = try? PushRelayEndpoint(text) { try setEndpoint(endpoint) } else { refused = true }
+        case .clear: try setEndpoint(nil)
+        case .check: check()
+        }
+        let settings = try settings()
+        let status: PushRelayControlReply.Status = if refused { .invalidURL } else {
+            switch (settings, self.status) {
+            case (nil, _): .notConfigured
+            case (_, .notConfigured), (_, .checking): .checking
+            case (_, .ready): .ready
+            case (_, .macNotAllowed): .macNotAllowed
+            case (_, .relayMisconfigured): .relayMisconfigured
+            case (_, .clockRejected): .clockRejected
+            case (_, .unreachable): .unreachable
+            case (_, .requestRefused): .requestRefused
+            }
+        }
+        return PushRelayControlReply(status: status, endpoint: settings?.endpoint.origin, projectID: settings?.projectID,
+            packageName: settings?.packageName, allowance: try PushRelayMacAllowance(publicKey: publicKey))
+    }
+}
+
+/// The relay settings selector on the owner's app connection to Root.
+@objc public protocol AuthorityPushRelayXPCProtocol {
+    func pushRelayControl(_ payload: Data, reply: @escaping @Sendable (Data?) -> Void)
+}
+
+/// Root's side of the relay settings call. One call runs at a time on each connection.
+final class PushRelayControlEndpoint: @unchecked Sendable {
+    private let relay: PushRelayRoot
+    private let verify: () throws -> Void
+    private let lock = NSLock()
+    private var busy = false
+
+    init(relay: PushRelayRoot, verify: @escaping () throws -> Void) { self.relay = relay; self.verify = verify }
+
+    func pushRelayControl(_ payload: Data, reply: @escaping @Sendable (Data?) -> Void) {
+        do {
+            try verify()
+            try lock.withLock { guard !busy else { throw AuthorityPresenceIPCError.unavailable }; busy = true }
+            defer { lock.withLock { busy = false } }
+            reply(try relay.control(PushRelayControlRequest.decode(payload)).encode())
+        } catch { reply(nil) }
+    }
+}
+
+public enum PushRelaySettingsClientError: Error, Equatable { case unavailable, timedOut }
+
+/// The app's client for the relay settings call. It opens a short connection for each call.
+public struct PushRelaySettingsClient: Sendable {
+    private let configuration: AuthorityPresenceClientConfiguration
+
+    public init(configuration: AuthorityPresenceClientConfiguration) { self.configuration = configuration }
+
+    public static func forCurrentAccount() throws -> PushRelaySettingsClient {
+        try PushRelaySettingsClient(configuration: .load(path: "/Library/Application Support/Remozio/presence-client-\(getuid()).cbor"))
+    }
+
+    public func call(_ request: PushRelayControlRequest) async throws -> PushRelayControlReply {
+        let payload = try request.encode()
+        let policy = configuration.rootPolicy
+        let box = ConnectionBox(NSXPCConnection(machServiceName: configuration.serviceName, options: .privileged))
+        let connection = box.connection
+        connection.remoteObjectInterface = NSXPCInterface(with: AuthorityAppXPCProtocol.self)
+        policy.configure(connection)
+        connection.activate()
+        defer { connection.invalidate() }
+        let timeout = configuration.timeoutMilliseconds
+        let bytes: Data = try await withCheckedThrowingContinuation { continuation in
+            let once = OnceContinuation(continuation)
+            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(Int(timeout))) {
+                once.resume(throwing: PushRelaySettingsClientError.timedOut)
+            }
+            guard let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
+                once.resume(throwing: PushRelaySettingsClientError.unavailable)
+            }) as? any AuthorityAppXPCProtocol else { once.resume(throwing: PushRelaySettingsClientError.unavailable); return }
+            proxy.pushRelayControl(payload) { reply in
+                do {
+                    _ = try policy.verifyCredentials(box.connection)
+                    guard let reply else { throw PushRelaySettingsClientError.unavailable }
+                    once.resume(returning: reply)
+                } catch { once.resume(throwing: error) }
+            }
+        }
+        return try PushRelayControlReply.decode(bytes)
+    }
+}
+
+private final class ConnectionBox: @unchecked Sendable {
+    let connection: NSXPCConnection
+    init(_ connection: NSXPCConnection) { self.connection = connection }
+}
+
+private final class OnceContinuation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Data, any Error>?
+    init(_ continuation: CheckedContinuation<Data, any Error>) { self.continuation = continuation }
+    func resume(returning value: Data) { take()?.resume(returning: value) }
+    func resume(throwing error: any Error) { take()?.resume(throwing: error) }
+    private func take() -> CheckedContinuation<Data, any Error>? { lock.withLock { defer { continuation = nil }; return continuation } }
+}

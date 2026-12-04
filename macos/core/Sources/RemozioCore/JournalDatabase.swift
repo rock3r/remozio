@@ -285,6 +285,15 @@ public final class JournalDatabase {
         return PairingRecoveryStageJournal(db: db)
     }
 
+    /// Nil until the first push relay write creates the relay tables.
+    fileprivate func pushRelay(_ token: UUID, install: Bool) throws -> PushRelayJournal? {
+        _ = try access(token)
+        guard let db else { throw JournalDatabaseError.expiredTransaction }
+        if install { try AuthorityJournalSchema.installPushRelayTables(on: db) }
+        guard try AuthorityJournalSchema.pushRelayInstalled(on: db) else { return nil }
+        return PushRelayJournal(db: db)
+    }
+
     fileprivate func firstUnconfirmedGrantAbandonment(_ token: UUID) throws -> UInt64? {
         guard try featureTier(token) >= 18 else { return nil }
         return try statement("""
@@ -539,7 +548,8 @@ public final class JournalDatabase {
         let version = try expectedVersion ?? AuthorityJournalSchema.featureTier(on: db)
         if format >= AuthorityJournalSchema.recoveryFormat {
             _ = try JournalContinuityDigest.requireCatalog(db, recoveryFormat: true, tier: version,
-                permanentReplay: format == AuthorityJournalSchema.permanentReplayFormat)
+                permanentReplay: format == AuthorityJournalSchema.permanentReplayFormat,
+                pushRelay: AuthorityJournalSchema.pushRelayInstalled(on: db))
             try PairingRecoveryStageJournal.validateStorage(on: db)
         } else {
             try statement("""
@@ -736,6 +746,24 @@ public final class JournalTransaction {
             _ = try tables(write: write)
             guard let owner else { throw JournalDatabaseError.expiredTransaction }
             return try body(owner.pairingRecoveryStages(token, install: install))
+        } catch { failed = true; throw error }
+    }
+
+    /// Reads push relay state. A journal without the relay format has no relay and no relay phones.
+    func withPushRelay<Value>(_ body: (PushRelayJournal?) throws -> Value) throws -> Value {
+        do {
+            _ = try tables()
+            guard let owner else { throw JournalDatabaseError.expiredTransaction }
+            return try body(owner.pushRelay(token, install: false))
+        } catch { failed = true; throw error }
+    }
+
+    /// Changes push relay state. The first change installs the relay format in this transaction.
+    func updatePushRelay<Value>(_ body: (PushRelayJournal) throws -> Value) throws -> Value {
+        do {
+            _ = try tables(write: true)
+            guard let owner, let relay = try owner.pushRelay(token, install: true) else { throw JournalDatabaseError.expiredTransaction }
+            return try body(relay)
         } catch { failed = true; throw error }
     }
 
@@ -1086,7 +1114,7 @@ public final class JournalTransaction {
 
     func revokeManagedPhone(_ phone: DeliveryRecipient, expectedTrustRevision: UUID, eventID: Data,
                             writer: AuditEpochWriter, expectedAuditHead: UInt64) throws -> PhoneRevocationStatus {
-        try withEnrollment(write: true) { ledger in
+        let status: PhoneRevocationStatus = try withEnrollment(write: true) { ledger in
             let registration = try ledger.gatewayRegistration()
             _ = try ledger.revoke(phone: phone.phoneID, epoch: phone.enrollmentEpoch, expected: expectedTrustRevision,
                 gatewayIntent: registration)
@@ -1094,6 +1122,17 @@ public final class JournalTransaction {
                 writer: writer, expectedHead: expectedAuditHead, snapshot: ledger.snapshot())
             return registration == nil ? .revokedOnMac : .gatewayPending
         }
+        try removePushRelayPhone(phone.phoneID)
+        return status
+    }
+
+    /// The phone stops being a wake target in the same transaction. The relay deletes its token later.
+    private func removePushRelayPhone(_ phoneID: Data) throws {
+        do {
+            _ = try tables(write: true)
+            guard let owner else { throw JournalDatabaseError.expiredTransaction }
+            try owner.pushRelay(token, install: false)?.remove(phoneID: phoneID)
+        } catch { failed = true; throw error }
     }
 
     func removeRecoveryStageForRevocation(phoneID: Data, enrollmentEpoch: Data, writer: AuditEpochWriter) throws -> Bool {
@@ -1128,7 +1167,7 @@ public final class JournalTransaction {
     public func revokeApprovalEnrollment(phoneID: Data, epoch: Data, expectedTrustRevision: UUID,
                                          eventID: Data, receiptTimeMs: UInt64?, writer: AuditEpochWriter, expectedAuditHead: UInt64,
                                          gateway: EnrollmentGatewayRemoval? = nil) throws -> (revision: UUID, gatewayControl: GatewayAuthorityEnvelope?) {
-        try withEnrollment(write: true) { ledger in
+        let result: (revision: UUID, gatewayControl: GatewayAuthorityEnvelope?) = try withEnrollment(write: true) { ledger in
             if try ledger.hasGateway(), gateway == nil { throw EnrollmentJournalError.gatewayRequired }
             let (old, next) = try ledger.revoke(phone: phoneID, epoch: epoch, expected: expectedTrustRevision)
             var control: GatewayAuthorityEnvelope?
@@ -1141,6 +1180,8 @@ public final class JournalTransaction {
                 writer: writer, expectedHead: expectedAuditHead, snapshot: ledger.snapshot())
             return (next, control)
         }
+        try removePushRelayPhone(phoneID)
+        return result
     }
 
     /// Root-signed revocation evidence can only restrict authority. Expired delivery envelopes remain valid evidence.

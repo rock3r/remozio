@@ -135,6 +135,7 @@ public final class AuthorityService: @unchecked Sendable {
          phoneUpdateScheduling: AuthorityPhoneUpdateSchedulingProvider? = nil,
          wakeHintFeed: AuthorityWakeHintFeed? = nil,
          wakeHints: (@Sendable () throws -> AuthorityWakeHints)? = nil,
+         pushRelay: PushRelayRoot? = nil,
          reconcileExpired: (@Sendable ([ApprovalRequestState]) throws -> Void)? = nil,
          auditExecutionIsIdle: @escaping @Sendable () -> Bool = { true },
          onMaintenanceFailure: @escaping @Sendable () -> Void = {},
@@ -196,7 +197,7 @@ public final class AuthorityService: @unchecked Sendable {
                 exchangeRequest: exchangeHandler, pairingReceipt: requestProviders?.pairingReceipt,
                 pairingLookup: requestProviders?.pairingLookupProvider(clock: self.requestClock),
                 phonePushRegistration: phonePushRegistration, phonePushRecovery: phonePushRecovery, phoneAudit: auditHandler, phoneRouting: routingHandler,
-                phoneUpdateScheduling: phoneUpdateScheduling, wakeHints: hintHandler, onCommandAuthorized: onCommandAuthorized)
+                phoneUpdateScheduling: phoneUpdateScheduling, wakeHints: hintHandler, pushRelay: pushRelay, onCommandAuthorized: onCommandAuthorized)
             let requestEpoch = try self.requestClock().epoch
             try journal.prepareRequests(clockEpoch: requestEpoch, maximumPayloadBytes: configuration.maximumPayloadBytes)
             if let requestProviders, let reconcileExpired {

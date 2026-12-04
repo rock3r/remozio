@@ -31,6 +31,8 @@ public actor AuthorityWakeService {
     private let commandReceiver: AuthorityCommandReceiveWorker?
     private let commandExecutionWorker: AuthorityCommandExecutionWorker?
     private let makePublisher: @Sendable () throws -> AuthorityWakePublisher
+    /// When present, the push relay replaces the gateway publisher. The two never run together.
+    nonisolated let pushRelay: PushRelayRoot?
     private let phonePushCapability: AuthorityPhonePushCapability?
     private let updateScheduling: AuthorityUpdateSchedulingStartup?
     private let hints: AuthorityWakeHintSource
@@ -76,6 +78,7 @@ public actor AuthorityWakeService {
          phonePushCapability: AuthorityPhonePushCapability? = nil,
          gatewaySettingsBinding: GatewaySettingsControlBinding? = nil,
          updateScheduling: AuthorityUpdateSchedulingStartup? = nil,
+         pushRelay: PushRelayRoot? = nil,
          makeInstalledReadinessReply: @escaping @Sendable (MachineUpdateConsumerHealthRequest, MachineUpdateRestartHealthPlan.Requirement,
              MachineUpdateAuthorityReadinessGateway?, @Sendable () throws -> Void) throws -> Data = { _, _, _, _ in
                  throw MachineUpdateRoleChallengeError.unavailable
@@ -86,6 +89,7 @@ public actor AuthorityWakeService {
         self.gatewaySettingsBinding = gatewaySettingsBinding
         self.phonePushCapability = phonePushCapability
         self.updateScheduling = updateScheduling
+        self.pushRelay = pushRelay
         self.makeInstalledReadinessReply = makeInstalledReadinessReply
         self.presence = presence; self.makePublisher = makePublisher; self.hints = hints; self.interval = interval
         self.initialRetry = initialRetryMilliseconds; self.maximumRetry = maximumRetryMilliseconds
@@ -96,7 +100,7 @@ public actor AuthorityWakeService {
     deinit {
         maintenanceActive.withLock { $0 = false }
         recoveryTicket?.revoke(); acceptedRecoveryTicket?.revoke()
-        phonePushCapability?.close()
+        phonePushCapability?.close(); pushRelay?.close()
         task?.cancel(); receiverObserver?.cancel(); executionObserver?.cancel(); commandReceiver?.requestStop(); commandExecutionWorker?.requestStop(); presence?.close(); hints.close()
         let offers = updateScheduling?.offers, maintenance = maintenanceOwners.withLock { $0?.pairing }
         let worker = task, drain = settingsDrain, recovery = recoveryDrain, observer = receiverObserver, executionObserver = executionObserver, publisher = publisher, pending = closing, closeRequests = closeRequests, stopRequestProducers = stopRequestProducers, commandReceiver = commandReceiver, commandExecutionWorker = commandExecutionWorker
@@ -236,14 +240,31 @@ public actor AuthorityWakeService {
                     ownerRouting: ownerRouting, phonePush: phoneCapability.publication, phonePushSource: { phoneCapability.publication },
                     gatewayRevocations: gatewayRevocations)
             }
+            let relaySigner = try AuthorityKeyProvisioning.restoreOrCreateRelayKey(
+                directoryPath: (configuration.request.keyRecordPath as NSString).deletingLastPathComponent,
+                macID: configuration.request.service.macID, accountID: configuration.request.service.accountID)
+            let relayRouting: @Sendable (ApprovalRequestCoordinator, AuthorityMoment) throws -> PresenceRouting =
+                ownerRouting ?? { _, _ in try routing() }
+            let relayRegistration = PushRelayRegistration(registration: configuration.registration)
+            let pushRelay = PushRelayRoot(journal: journal, signer: relaySigner, registration: relayRegistration,
+                clock: { try clock.now() }, wall: phonePushWall, routing: relayRouting)
             let updateScheduling = try updateSchedulingFactory?(journal, signer, clock)
             let executionWorker = try commandExecutionFactory?(journal, clock)
             let service = try AuthorityService(configuration: configuration.request.service, journal: journal,
                 maintenanceIntervalMilliseconds: configuration.request.maintenanceIntervalMilliseconds,
                 validateSelf: AuthoritySelfValidation.validate, requestClock: { try clock.now() }, requestProviders: providers,
-                phonePushRegistration: phoneCapability.registrationProvider(),
-                phonePushRecovery: phoneCapability.recoveryProvider(), phoneUpdateScheduling: updateScheduling?.provider,
-                wakeHints: { try hints.current() }, reconcileExpired: reconcileExpired,
+                phonePushRegistration: { owner, binding, frame, validate in
+                    try AuthorityPhonePushExchange.request(frame, binding: binding)
+                    return try owner.pushRelayRegistration(frame, binding: binding, provider: relayRegistration,
+                        now: clock.now(), wall: phonePushWall(), validateTransport: validate)
+                },
+                phonePushRecovery: { owner, binding, frame, validate in
+                    try AuthorityPhonePushRecoveryExchange.request(frame, binding: binding)
+                    return try owner.pushRelayRecovery(frame, binding: binding, provider: relayRegistration,
+                        now: clock.now(), wall: phonePushWall(), validateTransport: validate)
+                },
+                phoneUpdateScheduling: updateScheduling?.provider,
+                wakeHints: { try hints.current() }, pushRelay: pushRelay, reconcileExpired: reconcileExpired,
                 auditExecutionIsIdle: {
                     guard let executionWorker else { return true }
                     let work = executionWorker.maintenanceExecutionWork
@@ -261,7 +282,7 @@ public actor AuthorityWakeService {
                 presenceListener = try AuthorityPresenceXPCListener(configuration: appEndpoint, journal: journal, presence: presence, clock: clock,
                     pairingConfiguration: pairingConfiguration, signer: pairingConfiguration == nil ? nil : signer,
                     minimumEnvelopeVersion: configuration.request.service.minimumEnvelopeVersion, auditVersions: auditVersions,
-                    gatewayRevocations: gatewayRevocations)
+                    gatewayRevocations: gatewayRevocations, pushRelay: pushRelay)
             } else { presenceListener = nil }
             if let pairingAccess = presenceListener?.pairingAccess, let pairingOwners = presenceListener?.maintenancePairingOwners {
                 try service.preparePairingProofs(access: pairingAccess, owners: pairingOwners)
@@ -273,7 +294,7 @@ public actor AuthorityWakeService {
                 requestsRetired: { retired.value.withLock { $0 } }, presence: presence, commandReceiver: commandReceiver, commandExecutionWorker: executionWorker,
                 stopRequestProducers: { await journal.stopCommandExchanges() }, phonePushCapability: phoneCapability,
                 gatewaySettingsBinding: .init(accountID: configuration.registration.accountID, rootEpoch: clock.epoch),
-                updateScheduling: updateScheduling, makeInstalledReadinessReply: { request, expected, gateway, verifyCurrent in
+                updateScheduling: updateScheduling, pushRelay: pushRelay, makeInstalledReadinessReply: { request, expected, gateway, verifyCurrent in
                     let reply = try journal.answerMachineUpdateInstalledReadiness(request, expected: expected,
                         macID: configuration.request.service.macID, accountID: configuration.request.service.accountID,
                         keyPublicKey: signer.publicKey, gateway: gateway, now: clock.now(),
@@ -556,6 +577,14 @@ public actor AuthorityWakeService {
     }
     private func startPublisherLoop() {
         guard !closed, !retired, !startupRestorePending, !recoveryStartupHold, recoveryTicket == nil, settingsChange == nil, task == nil else { return }
+        if let pushRelay {
+            wakeStatus = .running
+            task = Task { [weak self, pushRelay, requestsRetired, interval] in
+                await Self.relay(pushRelay, requestsRetired: requestsRetired, interval: interval,
+                    failed: { [weak self] in await self?.publisherDidStop() })
+            }
+            return
+        }
         task = Task { [weak self, makePublisher, hints, requestsRetired, interval, initialRetry, maximumRetry] in
             await Self.publish(makePublisher: makePublisher, hints: hints, requestsRetired: requestsRetired,
                 interval: interval, initialRetry: initialRetry, maximumRetry: maximumRetry,
@@ -572,7 +601,7 @@ public actor AuthorityWakeService {
         let previous = task; task = nil; previous?.cancel(); commandReceiver?.requestStop(); commandExecutionWorker?.requestStop()
         let observer = receiverObserver; receiverObserver = nil; observer?.cancel()
         let executionObserver = executionObserver; self.executionObserver = nil; executionObserver?.cancel()
-        hints.close(); presence?.close()
+        hints.close(); presence?.close(); pushRelay?.close()
         let offers = updateScheduling?.offers
         let publisher = publisher, drain = settingsDrain, recovery = recoveryDrain, closeRequests = closeRequests, stopRequestProducers = stopRequestProducers, commandReceiver = commandReceiver, commandExecutionWorker = commandExecutionWorker
         let maintenance = maintenancePresence()
@@ -646,6 +675,22 @@ public actor AuthorityWakeService {
                 do { try await Task.sleep(for: .milliseconds(retry)) } catch { return }
                 retry = min(retry * 2, maximumRetry)
             }
+        }
+    }
+    /// Root's relay turn. Transport sends the queued requests; this loop only decides them from journal state.
+    private static func relay(_ relay: PushRelayRoot, requestsRetired: @Sendable () -> Bool, interval: UInt64,
+                              failed: @Sendable () async -> Void) async {
+        do {
+            try relay.start()
+            while !Task.isCancelled {
+                guard !requestsRetired() else { throw AuthorityXPCEndpointError.unavailable }
+                try relay.reconcile()
+                try await Task.sleep(for: .milliseconds(interval))
+            }
+        } catch {
+            relay.close()
+            if Task.isCancelled { return }
+            await failed()
         }
     }
     private static func retryWake(_ error: any Error) -> Bool {
