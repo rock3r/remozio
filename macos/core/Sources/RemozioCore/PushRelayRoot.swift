@@ -1,0 +1,292 @@
+import Foundation
+import RemozioHostCore
+import RemozioProtocol
+import Synchronization
+
+/// What the app shows about the relay. It is a local diagnostic, not proof of delivery to a phone.
+public enum PushRelayStatus: Equatable, Sendable {
+    case notConfigured
+    case checking
+    case ready(projectID: String, packageName: String)
+    case macNotAllowed
+    case relayMisconfigured
+    case clockRejected
+    case unreachable
+}
+
+/// Root's push relay sender. Root decides every request and signs it with the relay key.
+/// Transport fetches signed requests, sends them, and returns the HTTP results. Transport cannot change a signed byte.
+///
+/// Durable state (the relay URL, phone tokens, registration progress and pending removals) is in the journal.
+/// The queue itself is rebuilt from that state, except one-shot wakes, which only matter while their request is open.
+final class PushRelayRoot: @unchecked Sendable {
+    static let maximumBatch = 8
+    static let leaseMilliseconds: UInt64 = 30_000
+    static let failureBackoffMilliseconds: UInt64 = 60_000
+
+    enum Kind: Equatable, Sendable {
+        case info(PushRelayEndpoint)
+        case register(phoneID: Data, candidate: Data)
+        case challenge(phoneID: Data, candidate: Data)
+        case wake(delivery: UUID, phoneID: Data)
+        case revoke(handle: Data)
+    }
+    private struct Item: Sendable {
+        let kind: Kind
+        let fields: PushRelayFields
+        var notBefore: UInt64 = 0
+        var leasedUntil: UInt64 = 0
+        /// Monotonic deadline for a wake. Other kinds stay while the journal still needs them.
+        var expiresAt: UInt64?
+        /// Wakes and repair registrations are not derived from journal state, so a turn does not remove them.
+        var oneShot = false
+    }
+    private struct State {
+        var items: [UUID: Item] = [:]
+        var order: [UUID] = []
+        var status = PushRelayStatus.notConfigured
+        var infoRequested = true
+        var closed = false
+    }
+
+    private let state = Mutex(State())
+    private let journal: AuthorityJournal
+    private let signer: EnclaveAuthorityRequestSigner
+    private let registration: PushRelayRegistration
+    private let clock: @Sendable () throws -> AuthorityMoment
+    private let wall: @Sendable () throws -> UInt64
+    private let routing: @Sendable (ApprovalRequestCoordinator, AuthorityMoment) throws -> PresenceRouting
+    private let session = UUID()
+    let publicKey: Data
+
+    init(journal: AuthorityJournal, signer: EnclaveAuthorityRequestSigner, registration: PushRelayRegistration,
+         clock: @escaping @Sendable () throws -> AuthorityMoment, wall: @escaping @Sendable () throws -> UInt64,
+         routing: @escaping @Sendable (ApprovalRequestCoordinator, AuthorityMoment) throws -> PresenceRouting) {
+        self.journal = journal; self.signer = signer; self.registration = registration
+        self.clock = clock; self.wall = wall; self.routing = routing; publicKey = signer.publicKey
+    }
+
+    var status: PushRelayStatus { state.withLock { $0.status } }
+
+    func start() throws {
+        try journal.withRequests { [session] in try $0.beginWakePublicationSession(session) }
+    }
+
+    func close() {
+        state.withLock { $0.closed = true; $0.items.removeAll(); $0.order.removeAll() }
+        try? journal.withRequests { [session] in $0.endWakePublicationSession(session) }
+    }
+
+    // MARK: App
+
+    func settings() throws -> PushRelaySettings? { try journal.withRequests { try $0.pushRelaySnapshot().settings } }
+
+    /// Sets or clears the relay. A new relay is checked with `info` before any phone registers there.
+    func setEndpoint(_ endpoint: PushRelayEndpoint?) throws {
+        let changed = try journal.withRequests { try $0.updatePushRelay { try $0.setEndpoint(endpoint) } }
+        state.withLock {
+            $0.infoRequested = true
+            if changed { $0.items.removeAll(); $0.order.removeAll(); $0.status = endpoint == nil ? .notConfigured : .checking }
+        }
+    }
+
+    /// The owner selected Check. The next work batch asks the relay for `info` again.
+    func check() { state.withLock { $0.infoRequested = true; if $0.status != .notConfigured { $0.status = .checking } } }
+
+    // MARK: Publisher turn
+
+    /// One bounded turn. It reads journal state and open wake work, and queues the requests the relay needs.
+    func reconcile() throws {
+        try state.withLock { guard !$0.closed else { throw AuthorityWakePublisherError.closed } }
+        let snapshot = try journal.withRequests { try $0.pushRelaySnapshot() }
+        let moment = try clock()
+        guard let settings = snapshot.settings else {
+            state.withLock { $0.items.removeAll(); $0.order.removeAll(); $0.status = .notConfigured }
+            try acknowledgeWakes(phones: [], endpointReady: false, now: moment)
+            return
+        }
+        var standing: [(Kind, PushRelayFields)] = []
+        let needsInfo = state.withLock { $0.infoRequested } || settings.projectID == nil
+        if needsInfo { standing.append((.info(settings.endpoint), .info)) }
+        let ready = settings.projectID != nil
+        if ready {
+            for phone in snapshot.phones {
+                switch phone.state {
+                case .register:
+                    standing.append((.register(phoneID: phone.phoneID, candidate: phone.candidate),
+                                     .register(phone: phone.handle, token: phone.token)))
+                case .challenge:
+                    let binding = try candidateBinding(phone.candidate)
+                    standing.append((.challenge(phoneID: phone.phoneID, candidate: phone.candidate),
+                                     .challenge(phone: phone.handle, candidate: binding.candidateID, challenge: binding.challenge,
+                                                enrollment: binding.enrollmentTag)))
+                case .awaitingProof, .active: break
+                }
+            }
+            for handle in snapshot.revocations { standing.append((.revoke(handle: handle), .revoke(phone: handle))) }
+        }
+        state.withLock { current in
+            let wanted = standing.map(\.0)
+            for id in current.order where !current.items[id]!.oneShot && !wanted.contains(current.items[id]!.kind) {
+                current.items.removeValue(forKey: id)
+            }
+            for (kind, fields) in standing where !current.items.values.contains(where: { $0.kind == kind }) {
+                let id = UUID(); current.items[id] = Item(kind: kind, fields: fields); current.order.append(id)
+            }
+            current.order.removeAll { current.items[$0] == nil }
+        }
+        try acknowledgeWakes(phones: ready ? snapshot.phones.filter { $0.state == .active } : [], endpointReady: ready, now: moment)
+    }
+
+    /// Wakes follow the existing request delivery rules. A delivery to a phone without an active relay registration
+    /// waits. Withdrawals need no relay call: a wake carries no request content, and the phone fetches only open requests.
+    private func acknowledgeWakes(phones: [PushRelayPhone], endpointReady: Bool, now: AuthorityMoment) throws {
+        let work = try journal.withRequests { [session, routing] owner in
+            try owner.requireWakePublicationSession(session)
+            let route = try routing(owner, now)
+            return (try owner.reconcileWakePublications(routing: route, now: now, receiptTimeMs: nil), route)
+        }
+        for delivery in work.0.withdrawals {
+            _ = try journal.withRequests { [session] owner in
+                try owner.requireWakePublicationSession(session)
+                return try owner.acknowledgeWakeWithdrawal(delivery)
+            }
+            state.withLock { current in
+                current.items = current.items.filter {
+                    if case .wake(let id, _) = $0.value.kind { return id != delivery.id }; return true
+                }
+                current.order.removeAll { current.items[$0] == nil }
+            }
+        }
+        guard endpointReady, work.1.destination == .phones else { return }
+        for delivery in work.0.registrations {
+            guard let phone = phones.first(where: {
+                $0.phoneID == delivery.recipient.phoneID && $0.enrollmentEpoch == delivery.recipient.enrollmentEpoch
+            }), delivery.deadlineMilliseconds > now.milliseconds else { continue }
+            let binding = try candidateBinding(phone.candidate)
+            let ttl = Int(min(UInt64(PushRelayFields.maximumWakeTTLSeconds), max(1, (delivery.deadlineMilliseconds - now.milliseconds) / 1000)))
+            let fields = PushRelayFields.wake(phone: phone.handle, wake: PushRelayRegistration.random(32),
+                enrollment: binding.enrollmentTag, ttlSeconds: ttl)
+            let acknowledged = try journal.withRequests { [session, routing, clock] owner in
+                try owner.requireWakePublicationSession(session)
+                let moment = try clock()
+                return try owner.acknowledgeWakeRegistration(delivery, routing: routing(owner, moment), now: moment, receiptTimeMs: nil)
+            }
+            guard acknowledged else { continue }
+            state.withLock {
+                let id = UUID()
+                $0.items[id] = Item(kind: .wake(delivery: delivery.id, phoneID: phone.phoneID), fields: fields,
+                    expiresAt: delivery.deadlineMilliseconds, oneShot: true)
+                $0.order.append(id)
+            }
+        }
+    }
+
+    private func candidateBinding(_ candidate: Data) throws -> GatewayTokenBinding {
+        try GatewayTokenCandidate.decode(candidate, limits: CBORLimits(maxBytes: 4096, maxDepth: 8, maxItems: 128)).binding
+    }
+
+    // MARK: Transport
+
+    /// Signs up to `maximumBatch` due requests with a fresh time and ID. A leased request is handed out again
+    /// only after its lease ends without a result.
+    func work() throws -> PushRelayWorkBatch {
+        let wallNow = try wall(), moment = try clock()
+        guard let endpoint = try settings()?.endpoint else { return PushRelayWorkBatch(items: []) }
+        let due: [(UUID, PushRelayFields)] = state.withLock { current in
+            guard !current.closed else { return [] }
+            for id in current.order {
+                if let expires = current.items[id]?.expiresAt, expires <= moment.milliseconds { current.items.removeValue(forKey: id) }
+            }
+            current.order.removeAll { current.items[$0] == nil }
+            var batch: [(UUID, PushRelayFields)] = []
+            // Revocations and registrations first, so a removed phone is never woken after a new offer.
+            for id in current.order where batch.count < Self.maximumBatch {
+                guard var item = current.items[id], item.notBefore <= wallNow, item.leasedUntil <= wallNow else { continue }
+                item.leasedUntil = wallNow + Self.leaseMilliseconds
+                current.items[id] = item
+                if case .info = item.kind { current.infoRequested = false }
+                batch.append((id, item.fields))
+            }
+            return batch
+        }
+        return PushRelayWorkBatch(items: try due.map { id, fields in
+            let request = try PushRelayRequest(fields, timestamp: Int64(wallNow / 1000), id: PushRelayRegistration.random(16))
+            let signature = try signer.sign(request.signedBytes(for: endpoint))
+            return PushRelayWorkItem(workID: id, request: try PushRelaySignedRequest(endpoint: endpoint,
+                operation: request.operation, body: request.body, publicKey: publicKey, signature: signature))
+        })
+    }
+
+    /// Applies one HTTP result. A result for a request that is no longer queued changes nothing.
+    func result(_ result: PushRelayWorkResult) throws {
+        let wallNow = try wall()
+        guard let item = state.withLock({ $0.items[result.workID] }) else { return }
+        let reply = result.status == 0 ? PushRelayReply.retry(afterSeconds: nil)
+            : PushRelayReply.parse(operation: item.fields.operation, status: result.status, retryAfter: result.retryAfter, body: result.body)
+        var done = false
+        switch (item.kind, reply) {
+        case (.info(let endpoint), .info(let project, let package)):
+            try journal.withRequests { try $0.updatePushRelay { try $0.recordInfo(endpoint: endpoint, projectID: project, packageName: package) } }
+            state.withLock { $0.status = .ready(projectID: project, packageName: package) }
+            done = true
+        case (.register(let phone, let candidate), .ok):
+            try advance(phone, candidate, .register, .challenge); done = true
+        case (.challenge(let phone, let candidate), .sent):
+            try advance(phone, candidate, .challenge, .awaitingProof); done = true
+        case (.challenge(let phone, let candidate), .unknownPhone):
+            try advance(phone, candidate, .challenge, .register); done = true
+        case (.register(let phone, let candidate), .phoneLimit):
+            // The relay is full. Keep the phone and try again later; the owner can remove another phone.
+            _ = (phone, candidate)
+        case (.wake, .sent):
+            done = true
+        case (.wake(_, let phone), .unknownPhone):
+            // The relay lost this phone, for example after the owner replaced its token key. The phone already
+            // proved this token, so registering the same token again is enough.
+            if let stored = try journal.withRequests({ try $0.pushRelaySnapshot().phones.first { $0.phoneID == phone } }),
+               stored.state == .active {
+                state.withLock {
+                    let kind = Kind.register(phoneID: stored.phoneID, candidate: stored.candidate)
+                    guard !$0.items.values.contains(where: { $0.kind == kind }) else { return }
+                    let id = UUID()
+                    $0.items[id] = Item(kind: kind, fields: .register(phone: stored.handle, token: stored.token), oneShot: true)
+                    $0.order.insert(id, at: 0)
+                }
+            }
+            done = true
+        case (.wake(_, let phone), .unregistered), (.wake(_, let phone), .wrongProject):
+            if let stored = try journal.withRequests({ try $0.pushRelaySnapshot().phones.first { $0.phoneID == phone } }) {
+                try journal.withRequests { try $0.updatePushRelay { try $0.forget(phoneID: stored.phoneID, candidate: stored.candidate) } }
+            }
+            done = true
+        case (.register(let phone, let candidate), .unregistered), (.register(let phone, let candidate), .wrongProject),
+             (.challenge(let phone, let candidate), .unregistered), (.challenge(let phone, let candidate), .wrongProject):
+            try journal.withRequests { try $0.updatePushRelay { try $0.forget(phoneID: phone, candidate: candidate) } }
+            done = true
+        case (.revoke(let handle), .ok):
+            try journal.withRequests { try $0.updatePushRelay { try $0.completeRevocation(handle) } }
+            done = true
+        default: break
+        }
+        let failure: PushRelayStatus? = switch reply {
+        case .macNotAllowed, .badSignature: .macNotAllowed
+        case .relayMisconfigured: .relayMisconfigured
+        case .badTime: .clockRejected
+        case .retry, .unexpected, .badRequest: result.status == 0 ? .unreachable : nil
+        default: nil
+        }
+        state.withLock { current in
+            if let failure { current.status = failure }
+            if done { current.items.removeValue(forKey: result.workID); current.order.removeAll { $0 == result.workID }; return }
+            guard var retained = current.items[result.workID] else { return }
+            let wait: UInt64 = if case .retry(let seconds?) = reply { UInt64(seconds) * 1000 } else { Self.failureBackoffMilliseconds }
+            retained.leasedUntil = 0; retained.notBefore = wallNow + wait
+            current.items[result.workID] = retained
+        }
+    }
+
+    private func advance(_ phone: Data, _ candidate: Data, _ from: PushRelayPhone.State, _ to: PushRelayPhone.State) throws {
+        try journal.withRequests { try $0.updatePushRelay { _ = try $0.advance(phoneID: phone, candidate: candidate, from: from, to: to) } }
+    }
+}

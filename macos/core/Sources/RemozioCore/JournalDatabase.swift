@@ -1115,7 +1115,7 @@ public final class JournalTransaction {
 
     func revokeManagedPhone(_ phone: DeliveryRecipient, expectedTrustRevision: UUID, eventID: Data,
                             writer: AuditEpochWriter, expectedAuditHead: UInt64) throws -> PhoneRevocationStatus {
-        try withEnrollment(write: true) { ledger in
+        let status: PhoneRevocationStatus = try withEnrollment(write: true) { ledger in
             let registration = try ledger.gatewayRegistration()
             _ = try ledger.revoke(phone: phone.phoneID, epoch: phone.enrollmentEpoch, expected: expectedTrustRevision,
                 gatewayIntent: registration)
@@ -1123,6 +1123,17 @@ public final class JournalTransaction {
                 writer: writer, expectedHead: expectedAuditHead, snapshot: ledger.snapshot())
             return registration == nil ? .revokedOnMac : .gatewayPending
         }
+        try removePushRelayPhone(phone.phoneID)
+        return status
+    }
+
+    /// The phone stops being a wake target in the same transaction. The relay deletes its token later.
+    private func removePushRelayPhone(_ phoneID: Data) throws {
+        do {
+            _ = try tables(write: true)
+            guard let owner else { throw JournalDatabaseError.expiredTransaction }
+            try owner.pushRelay(token, install: false)?.remove(phoneID: phoneID)
+        } catch { failed = true; throw error }
     }
 
     func removeRecoveryStageForRevocation(phoneID: Data, enrollmentEpoch: Data, writer: AuditEpochWriter) throws -> Bool {
@@ -1157,7 +1168,7 @@ public final class JournalTransaction {
     public func revokeApprovalEnrollment(phoneID: Data, epoch: Data, expectedTrustRevision: UUID,
                                          eventID: Data, receiptTimeMs: UInt64?, writer: AuditEpochWriter, expectedAuditHead: UInt64,
                                          gateway: EnrollmentGatewayRemoval? = nil) throws -> (revision: UUID, gatewayControl: GatewayAuthorityEnvelope?) {
-        try withEnrollment(write: true) { ledger in
+        let result: (revision: UUID, gatewayControl: GatewayAuthorityEnvelope?) = try withEnrollment(write: true) { ledger in
             if try ledger.hasGateway(), gateway == nil { throw EnrollmentJournalError.gatewayRequired }
             let (old, next) = try ledger.revoke(phone: phoneID, epoch: epoch, expected: expectedTrustRevision)
             var control: GatewayAuthorityEnvelope?
@@ -1170,6 +1181,8 @@ public final class JournalTransaction {
                 writer: writer, expectedHead: expectedAuditHead, snapshot: ledger.snapshot())
             return (next, control)
         }
+        try removePushRelayPhone(phoneID)
+        return result
     }
 
     /// Root-signed revocation evidence can only restrict authority. Expired delivery envelopes remain valid evidence.
