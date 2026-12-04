@@ -98,23 +98,31 @@ private struct UninstallSettingsSection: View {
 
 @MainActor
 final class RemozioApplicationDelegate: NSObject, NSApplicationDelegate {
+    private enum Termination { case idle, closingRecovery, uninstallCompleted }
+
     let recovery = MacSetupRecoveryControls()
-    private var terminating = false
-    private var uninstallPreferencesDomain: String?
+    private var termination = Termination.idle
 
     func terminateAfterUninstall(preferencesDomain: String?) {
-        uninstallPreferencesDomain = preferencesDomain
-        NSApp.terminate(nil)
+        let replyPending = termination == .closingRecovery
+        termination = .uninstallCompleted
+        if let preferencesDomain {
+            UserDefaults.standard.removePersistentDomain(forName: preferencesDomain)
+        }
+        if replyPending {
+            NSApp.reply(toApplicationShouldTerminate: true)
+        } else {
+            NSApp.terminate(nil)
+        }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !terminating else { return .terminateLater }
-        terminating = true
+        if termination == .uninstallCompleted { return .terminateNow }
+        guard termination == .idle else { return .terminateLater }
+        termination = .closingRecovery
         Task {
             await recovery.close()
-            if let uninstallPreferencesDomain {
-                UserDefaults.standard.removePersistentDomain(forName: uninstallPreferencesDomain)
-            }
+            guard termination == .closingRecovery else { return }
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater

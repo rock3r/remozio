@@ -2,7 +2,11 @@ import Darwin
 import Foundation
 import Security
 
-enum MacSetupRecoveryLane: Equatable, Sendable { case status, recovery, uninstall }
+enum MacSetupRecoveryLane: Equatable, Sendable {
+    case status, recovery, uninstall
+
+    var replyTimeout: Duration { self == .uninstall ? .seconds(120) : .seconds(5) }
+}
 
 enum MacSetupUninstallCall: Sendable {
     case status
@@ -116,7 +120,7 @@ actor MacSetupRecoveryChannel {
             supportsPhaseStatus: SetupPhaseStatusWire.supports(verifiedRelease),
             scheduleTimeout: { expire in
                 Task {
-                    do { try await Task.sleep(for: lane == .uninstall ? .seconds(60) : .seconds(5)) }
+                    do { try await Task.sleep(for: lane.replyTimeout) }
                     catch { return }
                     await expire()
                 }
