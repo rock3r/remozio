@@ -10,6 +10,7 @@ case "$host" in
 esac
 
 ./scripts/check.sh
+./scripts/check-push-relay.sh
 set -- :protocol-kotlin:jvmTest :phone-pairing:jvmTest :phone-enrollment:jvmTest :phone-core:test :phone-ui:jvmTest :dev-invitation:test
 if [ "$host" = Darwin ]; then
     # check.sh builds the native Mac peers required by this integration task.
