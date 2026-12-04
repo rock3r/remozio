@@ -47,35 +47,41 @@ private struct UninstallSettingsSection: View {
     let applicationDelegate: RemozioApplicationDelegate
     @State private var showingUninstall = false
     @State private var uninstallControls = MacUninstallControls()
-    @State private var settingsWindow: NSWindow?
+    @State private var settingsWindowNumber: Int?
     @State private var completionMessage = String(localized: "Remozio was removed")
     @State private var fullDiskAccessWarning = String(localized: "If Remozio is still listed under Full Disk Access in System Settings, remove it.")
     @State private var preferencesDomain = Bundle.main.bundleIdentifier
 
+    private var removalCompleted: Bool {
+        if case .completed? = uninstallControls.removalResult { true } else { false }
+    }
+
     var body: some View {
         Section("Uninstall") {
             Button("Uninstall Remozio…") {
-                settingsWindow = NSApp.keyWindow
+                settingsWindowNumber = NSApp.keyWindow?.windowNumber
                 uninstallControls = MacUninstallControls()
                 showingUninstall = true
             }
+            .disabled(removalCompleted)
         }
         .sheet(isPresented: $showingUninstall, onDismiss: presentUninstallCompletion) {
             UninstallSheet(controls: uninstallControls)
         }
-        .onChange(of: uninstallControls.removalResult) { _, result in
-            guard case .completed? = result else { return }
+        .onChange(of: removalCompleted) { _, completed in
+            guard completed else { return }
             showingUninstall = false
             presentUninstallCompletion()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndSheetNotification)) { event in
-            guard let window = event.object as? NSWindow, window === settingsWindow else { return }
+            guard let window = event.object as? NSWindow, window.windowNumber == settingsWindowNumber else { return }
             presentUninstallCompletion()
         }
     }
 
     private func presentUninstallCompletion() {
         Task { @MainActor in
+            let settingsWindow = settingsWindowNumber.flatMap { NSApp.window(withWindowNumber: $0) }
             guard !showingUninstall, settingsWindow?.attachedSheet == nil else { return }
             uninstallControls.close()
             uninstallControls.reportCompletionAfterDismissal { fullDiskAccessReset in
