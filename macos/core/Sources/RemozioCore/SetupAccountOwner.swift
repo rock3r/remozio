@@ -2856,7 +2856,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
             }
             let transport: CloudflareProvisioningScopeClient.Send
             if let send { transport = send }
-            else { let native = try FCMHTTPTransport(timeoutSeconds: 30); transport = { try await native.send($0) } }
+            else { let native = try HTTPSTransport(timeoutSeconds: 30); transport = { try await native.send($0) } }
             let scoped: CloudflareProvisioningScopeClient.Send = { request in
                 try Task.checkCancellation(); try verifyRetained()
                 return try await transport(request)

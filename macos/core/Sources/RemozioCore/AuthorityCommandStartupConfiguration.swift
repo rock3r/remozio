@@ -46,7 +46,7 @@ public struct AuthorityCommandStartupConfiguration: Sendable, CustomStringConver
                 approvalLifetimeMilliseconds: UInt64 = 60_000, execution: AuthorityCommandExecutionConfiguration? = nil) throws {
         let service = presence.wake.request.service
         let parts = policyPath.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
-        guard GatewayWakeEndpointConfiguration.validServiceName(serviceName),
+        guard MacServiceNamespace.validServiceName(serviceName),
               serviceName.utf8.count < remozio_frontend_service_name_capacity(),
               ![service.serviceName, presence.endpoint.serviceName, presence.wake.gatewayServiceName].contains(serviceName),
               policyPath.hasPrefix("/"), policyPath.utf8.count < Int(PATH_MAX), !parts.isEmpty,

@@ -80,7 +80,7 @@ final class FCMWakeSenderTests: XCTestCase, @unchecked Sendable {
 
     private func sender(_ project: String = "fixture-success") throws -> FCMWakeSender {
         try FCMWakeSender(project: project, packageName: "dev.sebastiano.remozio.android",
-            transport: FCMHTTPTransport(timeoutSeconds: 5, protocolClasses: [FCMFixtureProtocol.self]))
+            transport: HTTPSTransport(timeoutSeconds: 5, protocolClasses: [FCMFixtureProtocol.self]))
     }
     private func wake(ttl: UInt32 = 300, priority: FCMPriority = .high) throws -> FCMWake {
         try FCMWake(registrationToken: "synthetic-registration", identifier: Data(repeating: 7, count: 32), enrollmentTag: Data(repeating: 9, count: 32), ttlSeconds: ttl, priority: priority)
@@ -90,11 +90,11 @@ final class FCMWakeSenderTests: XCTestCase, @unchecked Sendable {
         try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
     }
     private func reply(_ status: Int, code: String? = nil, type: String = "type.googleapis.com/google.firebase.fcm.v1.FcmError",
-                       retryAfter: String? = nil, outerCode: Int? = nil) throws -> FCMHTTPReply {
+                       retryAfter: String? = nil, outerCode: Int? = nil) throws -> HTTPSReply {
         let detail: [[String: String]] = code.map { [["@type": type, "errorCode": $0]] } ?? []
         let data = try JSONSerialization.data(withJSONObject: ["error": ["code": outerCode ?? status, "details": detail,
             "message": "synthetic secret must not escape"]])
-        return FCMHTTPReply(status: status, retryAfter: retryAfter, body: data)
+        return HTTPSReply(status: status, retryAfter: retryAfter, body: data)
     }
 
     func testBuildsOnlyOpaqueWakeAndExplicitAndroidDeliveryOptions() throws {
@@ -158,7 +158,7 @@ final class FCMWakeSenderTests: XCTestCase, @unchecked Sendable {
         let request = try XCTUnwrap(FCMFixtureProtocol.requests.last("fixture-success"))
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer synthetic-oauth-token")
         for text in ["{}", "not JSON", #"{"name":"projects/other/messages/123"}"#, #"{"name":"projects/fixture-success/messages/"}"#] {
-            XCTAssertThrowsError(try sender().classify(FCMHTTPReply(status: 200, retryAfter: nil, body: Data(text.utf8)), validateOnly: false, now: Date()))
+            XCTAssertThrowsError(try sender().classify(HTTPSReply(status: 200, retryAfter: nil, body: Data(text.utf8)), validateOnly: false, now: Date()))
         }
     }
 

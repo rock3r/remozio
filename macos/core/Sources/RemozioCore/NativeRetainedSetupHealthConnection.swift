@@ -31,7 +31,7 @@ final class NativeRetainedSetupHealthConnection: MachineUpdateRetainedSetupHealt
         completionScope: NativeRetainedSetupCompletionHealthScope?) throws {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         let paths = try RuntimePreparationPaths(accountID: pin.requirement.binding.accountID)
-        guard GatewayWakeEndpointConfiguration.validServiceName(serviceName),
+        guard MacServiceNamespace.validServiceName(serviceName),
               serviceName.hasPrefix(paths.namespace + ".") else { throw MachineUpdateRoleChallengeError.changedScope }
         let connection = NSXPCConnection(machServiceName: serviceName, options: .privileged)
         let policy = pin.policy

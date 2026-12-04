@@ -596,7 +596,7 @@ final class GatewayDeliveryCoordinatorTests: XCTestCase, @unchecked Sendable {
         CoordinatorHTTPFixture.requests.withLock { $0 = [] }
         let fixture = try Fixture(), provider = Provider([])
         let sender = try FCMWakeSender(project: "coordinator-fixture", packageName: "dev.sebastiano.remozio.android",
-            transport: FCMHTTPTransport(timeoutSeconds: 2, protocolClasses: [CoordinatorHTTPFixture.self]))
+            transport: HTTPSTransport(timeoutSeconds: 2, protocolClasses: [CoordinatorHTTPFixture.self]))
         let coordinator = try fixture.coordinator(provider, sender: sender)
         try await coordinator.replaceTrustedEnrollments([fixture.enrollment()], active: true)
         try await fixture.admit(coordinator)
@@ -1637,7 +1637,7 @@ final class GatewayDeliveryCoordinatorTests: XCTestCase, @unchecked Sendable {
         CoordinatorHTTPFixture.requests.withLock { $0 = [] }
         let f = try Fixture(), provider = Provider([])
         let sender = try FCMWakeSender(project: "coordinator-fixture", packageName: "dev.sebastiano.remozio.android",
-            transport: FCMHTTPTransport(timeoutSeconds: 2, protocolClasses: [CoordinatorHTTPFixture.self]))
+            transport: HTTPSTransport(timeoutSeconds: 2, protocolClasses: [CoordinatorHTTPFixture.self]))
         let c = try f.coordinator(provider, sender: sender, wakePolicy: wakePolicy())
         try await prepareWakes(f, c)
         try await c.enqueueWake(f.delivery())
