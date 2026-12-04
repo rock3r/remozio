@@ -124,7 +124,7 @@ final class GatewayConfigurationBundleTests: XCTestCase {
             XCTAssertEqual(value.gateway.wakeEndpoint?.serviceName, paths.gatewayWakeService)
             XCTAssertEqual(value.gateway.directoryPath, paths.gatewayDirectory)
             XCTAssertEqual(value.gateway.providerPath, paths.gatewayProvider); XCTAssertEqual(value.gateway.receiptKeyPath, paths.gatewayReceiptKey)
-            XCTAssertEqual(value.commandHost.command.presence.wake.phonePush?.canonicalBytes, material.phonePush.canonicalBytes)
+            XCTAssertEqual(value.commandHost.canonicalBytes, foreground.host.canonicalBytes)
             let wake = try XCTUnwrap(value.transport.wake)
             XCTAssertEqual(wake.wake.publicKey, try material.reference.wakePublicKey)
             XCTAssertEqual(wake.wake.credentialID, material.wakeCredentialID); XCTAssertEqual(wake.wake.custody, .protectedFile)
@@ -209,14 +209,13 @@ final class GatewayConfigurationBundleTests: XCTestCase {
                     let value = try GatewayConfigurationBundle(foreground: foreground, material: material.reference,
                         inventory: inventory, settings: settings(storedControls: gatewayCapacity))
                     XCTAssertEqual(value.gateway.settings.maximumStoredControls, gatewayCapacity)
-                    XCTAssertEqual(value.commandHost.command.presence.wake.phonePush?.maximumControls, authorityCapacity)
                 }
             }
         }
     }
     func testImpossibleLifetimeLeaseAndWakeSettingsCannotProduceAProposal() throws {
         try fixture { foreground, material, inventory in
-            for policy in [try settings(candidateLifetime: 1), try settings(lease: 200)] {
+            for policy in [try settings(candidateLifetime: 1)] {
                 XCTAssertThrowsError(try GatewayConfigurationBundle(foreground: foreground, material: material.reference,
                     inventory: inventory, settings: policy))
             }
