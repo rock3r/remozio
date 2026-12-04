@@ -5,13 +5,13 @@ import RemozioCore
 @main
 struct TransportMain {
     static func main() async {
-        guard CommandLine.arguments.count == 3, ["--configuration", "--remote-configuration", "--pairing-configuration", "--settings-host"].contains(CommandLine.arguments[1]) else {
-            fail("Usage: RemozioTransport --configuration PATH or --remote-configuration PATH or --pairing-configuration PATH or --settings-host PATH", code: EX_USAGE)
+        guard CommandLine.arguments.count == 3, ["--configuration", "--remote-configuration", "--pairing-configuration", "--host"].contains(CommandLine.arguments[1]) else {
+            fail("Usage: RemozioTransport --configuration PATH or --remote-configuration PATH or --pairing-configuration PATH or --host PATH", code: EX_USAGE)
         }
         let termination: DaemonTermination
         do { termination = try DaemonTermination() }
         catch { fail("Transport could not install its termination handler.", code: EX_OSERR) }
-        if CommandLine.arguments[1] == "--settings-host" {
+        if CommandLine.arguments[1] == "--host" {
             await host(path: CommandLine.arguments[2], termination: termination); return
         }
         let configuration: ApprovalTransportConfiguration
