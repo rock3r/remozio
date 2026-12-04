@@ -1,30 +1,30 @@
 import Foundation
 import Synchronization
 
-/// Owns only optional wake work. Direct approval, pairing and relay services have separate owners.
+/// Owns only push relay forwarding. Direct approval, pairing and relay services have separate owners.
 actor GatewaySettingsTransportRuntime: OwnedGatewaySettingsConsumerRuntime {
     private final class State: Sendable {
         struct Value {
             var retired = false
-            var attempt: TransportWakeAttempt?
+            var attempt: PushRelayForwardingAttempt?
             var opening: Task<Void, Error>?
             var worker: Task<Void, Never>?
-            var status = TransportWakeRunner.Status.idle
+            var status = PushRelayForwardingStatus.idle
         }
         let value = Mutex(Value())
-        let report: @Sendable (TransportWakeRunner.Status) -> Void
-        init(report: @escaping @Sendable (TransportWakeRunner.Status) -> Void) { self.report = report }
+        let report: @Sendable (PushRelayForwardingStatus) -> Void
+        init(report: @escaping @Sendable (PushRelayForwardingStatus) -> Void) { self.report = report }
         func requireLive() throws {
             try Task.checkCancellation()
-            guard !value.withLock({ $0.retired }) else { throw TransportWakeRuntimeError.closed }
+            guard !value.withLock({ $0.retired }) else { throw PushRelayForwardingRuntimeError.closed }
         }
-        func retain(_ attempt: TransportWakeAttempt) throws {
+        func retain(_ attempt: PushRelayForwardingAttempt) throws {
             let live = try value.withLock { value in
-                guard value.attempt == nil else { throw TransportWakeRuntimeError.busy }
+                guard value.attempt == nil else { throw PushRelayForwardingRuntimeError.busy }
                 value.attempt = attempt
                 return !value.retired
             }
-            guard live else { throw TransportWakeRuntimeError.closed }
+            guard live else { throw PushRelayForwardingRuntimeError.closed }
         }
         func retire() {
             let tasks = value.withLock { value in value.retired = true; return (value.opening, value.worker) }
@@ -38,7 +38,7 @@ actor GatewaySettingsTransportRuntime: OwnedGatewaySettingsConsumerRuntime {
             let retired = value.withLock { $0.worker = task; return $0.retired }
             if retired { task?.cancel() }
         }
-        func update(_ status: TransportWakeRunner.Status) {
+        func update(_ status: PushRelayForwardingStatus) {
             let changed = value.withLock {
                 guard (!$0.retired || status == .closed), $0.status != status else { return false }
                 $0.status = status; return true
@@ -53,7 +53,7 @@ actor GatewaySettingsTransportRuntime: OwnedGatewaySettingsConsumerRuntime {
     }
     private nonisolated let state: State
     private let verifyCurrent: @Sendable () throws -> Void
-    private let makeAttempt: @Sendable () async throws -> TransportWakeAttempt
+    private let makeAttempt: @Sendable () async throws -> PushRelayForwardingAttempt
     private let interval: UInt64
     private let initialRetry: UInt64
     private let maximumRetry: UInt64
@@ -65,7 +65,7 @@ actor GatewaySettingsTransportRuntime: OwnedGatewaySettingsConsumerRuntime {
 
     init(selection: GatewaySettingsConsumerSelection, permit: GatewaySettingsConsumerPermit,
          initialRetryMilliseconds: UInt64 = 1000, maximumRetryMilliseconds: UInt64 = 30000,
-         report: @escaping @Sendable (TransportWakeRunner.Status) -> Void = { _ in }) throws {
+         report: @escaping @Sendable (PushRelayForwardingStatus) -> Void = { _ in }) throws {
         guard selection.binding.role == .transport else { throw GatewayPreparationError.changedScope }
         let role = try GatewayRuntimeExtension.decode(selection.configuration)
         try selection.commit.validate(role)
@@ -78,38 +78,38 @@ actor GatewaySettingsTransportRuntime: OwnedGatewaySettingsConsumerRuntime {
     }
     init(initial: TransportSettingsInitialPublication, verifyCurrent: @escaping @Sendable () throws -> Void,
          initialRetryMilliseconds: UInt64 = 1000, maximumRetryMilliseconds: UInt64 = 30000,
-         report: @escaping @Sendable (TransportWakeRunner.Status) -> Void = { _ in }) throws {
+         report: @escaping @Sendable (PushRelayForwardingStatus) -> Void = { _ in }) throws {
         guard initial.configuration.target == .transport, let wake = initial.configuration.wake else { throw GatewayPreparationError.changedScope }
         try self.init(wake: wake, initialRetryMilliseconds: initialRetryMilliseconds, maximumRetryMilliseconds: maximumRetryMilliseconds,
             verifyCurrent: verifyCurrent, report: report)
     }
     private init(wake: TransportWakeStartupConfiguration, initialRetryMilliseconds: UInt64, maximumRetryMilliseconds: UInt64,
                  verifyCurrent: @escaping @Sendable () throws -> Void,
-                 report: @escaping @Sendable (TransportWakeRunner.Status) -> Void) throws {
+                 report: @escaping @Sendable (PushRelayForwardingStatus) -> Void) throws {
         try self.init(intervalMilliseconds: wake.pollMilliseconds, initialRetryMilliseconds: initialRetryMilliseconds,
             maximumRetryMilliseconds: maximumRetryMilliseconds, verifyCurrent: verifyCurrent, makeAttempt: { verify in
-                let runtime = try wake.makeRuntime(verifyCurrent: verify)
-                return .init(start: { try await runtime.start() }, poll: { try await runtime.poll() },
-                    close: { await runtime.close() }, intervalMilliseconds: wake.pollMilliseconds)
+                try wake.transport.requireNativeProcess()
+                try verify()
+                return try .native(transport: wake.transport, intervalMilliseconds: wake.pollMilliseconds)
             }, report: report)
     }
     /// Owned attempts exercise lifetime races. This constructor does not perform native admission.
     init(intervalMilliseconds: UInt64 = 1000, initialRetryMilliseconds: UInt64 = 1000,
          maximumRetryMilliseconds: UInt64 = 30000, verifyCurrent: @escaping @Sendable () throws -> Void,
-         makeAttempt: @escaping @Sendable (@escaping @Sendable () throws -> Void) async throws -> TransportWakeAttempt,
-         report: @escaping @Sendable (TransportWakeRunner.Status) -> Void = { _ in }) throws {
+         makeAttempt: @escaping @Sendable (@escaping @Sendable () throws -> Void) async throws -> PushRelayForwardingAttempt,
+         report: @escaping @Sendable (PushRelayForwardingStatus) -> Void = { _ in }) throws {
         guard (10...60000).contains(intervalMilliseconds), (100...60000).contains(initialRetryMilliseconds),
-              (initialRetryMilliseconds...300000).contains(maximumRetryMilliseconds) else { throw TransportWakeRuntimeError.invalidConfiguration }
+              (initialRetryMilliseconds...300000).contains(maximumRetryMilliseconds) else { throw PushRelayForwardingRuntimeError.invalidConfiguration }
         let state = State(report: report)
         let verify: @Sendable () throws -> Void = { try state.requireLive(); try verifyCurrent(); try state.requireLive() }
         self.state = state; self.verifyCurrent = verify; self.makeAttempt = { try await makeAttempt(verify) }
         interval = intervalMilliseconds; initialRetry = initialRetryMilliseconds; maximumRetry = maximumRetryMilliseconds
     }
-    nonisolated var status: TransportWakeRunner.Status { state.value.withLock { $0.status } }
+    nonisolated var status: PushRelayForwardingStatus { state.value.withLock { $0.status } }
     nonisolated func retire() { state.retire() }
     /// A returned start has completed the actual channel handshake, rather than only queuing a retry worker.
     func start() async throws {
-        guard !started else { throw TransportWakeRuntimeError.closed }
+        guard !started else { throw PushRelayForwardingRuntimeError.closed }
         try state.requireLive(); started = true
         let state = state, verify = verifyCurrent, make = makeAttempt, interval = interval
         state.update(.starting)
@@ -133,9 +133,9 @@ actor GatewaySettingsTransportRuntime: OwnedGatewaySettingsConsumerRuntime {
         } catch { retire(); throw error }
     }
     private static func validateInterval(_ milliseconds: UInt64) throws {
-        guard (10...60000).contains(milliseconds) else { throw TransportWakeRuntimeError.invalidConfiguration }
+        guard (10...60000).contains(milliseconds) else { throw PushRelayForwardingRuntimeError.invalidConfiguration }
     }
-    private static func run(state: State, make: @escaping @Sendable () async throws -> TransportWakeAttempt,
+    private static func run(state: State, make: @escaping @Sendable () async throws -> PushRelayForwardingAttempt,
                             verify: @escaping @Sendable () throws -> Void, interval: UInt64,
                             initialRetry: UInt64, maximumRetry: UInt64) async {
         var retry = initialRetry
@@ -149,14 +149,14 @@ actor GatewaySettingsTransportRuntime: OwnedGatewaySettingsConsumerRuntime {
                     try verify(); try validateInterval(backend.intervalMilliseconds ?? interval)
                     try await backend.start(); try verify(); state.update(.ready)
                 }
-                guard let backend = state.value.withLock({ $0.attempt }) else { throw TransportWakeRuntimeError.closed }
+                guard let backend = state.value.withLock({ $0.attempt }) else { throw PushRelayForwardingRuntimeError.closed }
                 try verify(); try await backend.poll(); try verify()
                 retry = initialRetry
                 try await Task.sleep(for: .milliseconds(backend.intervalMilliseconds ?? interval))
             } catch {
                 await state.closeCurrent()
                 do { try verify() } catch { state.update(.failed); return }
-                guard TransportWakeRunner.isRetryable(error) else { state.update(.failed); return }
+                guard PushRelayForwardingAttempt.isRetryable(error) else { state.update(.failed); return }
                 state.update(.waiting(retryMilliseconds: retry))
                 do { try await Task.sleep(for: .milliseconds(retry)) } catch { return }
                 retry = min(retry * 2, maximumRetry)

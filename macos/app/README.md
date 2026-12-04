@@ -176,9 +176,9 @@ Native installation, hardware custody, target credentials and Mac–Pixel pairin
 `RemozioTransport` is embedded at `Contents/Library/LaunchServices/RemozioTransport`.
 Debug and Release have separate signing identifiers and retain security generation 1.
 It accepts `--configuration /absolute/protected/transport.cbor` for direct approvals.
-It also accepts `--wake-configuration /absolute/protected/wake.cbor` for the optional [wake recovery runner](../../docs/experiments/transport-wake-recovery.md).
+Transport forwards the push relay requests that Root signs. It has its own Root connection, so a forwarding failure never stops direct approvals.
 The optional `--remote-configuration PATH` adds the [native approval relay](../../docs/experiments/native-approval-relay.md).
-It includes the same transport metadata, an optional wake worker, and a fixed loopback WebSocket port.
+It includes the same transport metadata and a fixed loopback WebSocket port.
 The relay forwards opaque TLS bytes only to the current approval listener. Cloudflare provisioning remains pending.
 The process loads Root-owned public metadata and requires the configured service UID as both its real and effective UID.
 It rejects Root and the recorded interactive owner account.

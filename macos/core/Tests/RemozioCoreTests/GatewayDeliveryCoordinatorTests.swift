@@ -871,19 +871,6 @@ final class GatewayDeliveryCoordinatorTests: XCTestCase, @unchecked Sendable {
             challenge: GatewayWakeChallenge(bytes: challenge, issuedAt: 100, deadline: 11_100))
     }
 
-    private final class WakeEndpointDriver: GatewayWakeDriver, @unchecked Sendable {
-        let endpoint: GatewayWakeXPCEndpoint
-        init(_ endpoint: GatewayWakeXPCEndpoint) { self.endpoint = endpoint }
-        func start(closed: @escaping @Sendable () -> Void) {}
-        func invoke(_ call: GatewayWakeCall, reply: @escaping @Sendable (GatewayWakeResponse) -> Void) {
-            switch call {
-            case .hello: endpoint.hello { reply(.version($0)) }
-            case .challenge: endpoint.challenge { reply(.challenge($0)) }
-            case .wake(let payload, let signature): endpoint.wake(payload, signature: signature) { reply(.accepted($0)) }
-            }
-        }
-        func close() { endpoint.close() }
-    }
     private final class RootEndpointDriver: GatewayRootDriver, @unchecked Sendable {
         let endpoint: GatewayXPCEndpoint
         init(_ endpoint: GatewayXPCEndpoint) { self.endpoint = endpoint }
@@ -893,19 +880,6 @@ final class GatewayDeliveryCoordinatorTests: XCTestCase, @unchecked Sendable {
             case .hello: endpoint.hello { reply(.version($0)) }
             case .synchronize(let bytes): endpoint.synchronize(bytes) { reply(.synchronized($0)) }
             case .command(let bytes): endpoint.command(bytes) { reply(.command($0)) }
-            }
-        }
-        func close() { endpoint.close() }
-    }
-    private final class HintEndpointDriver: AuthorityWakeHintDriver, @unchecked Sendable {
-        let endpoint: AuthorityXPCEndpoint
-        init(_ endpoint: AuthorityXPCEndpoint) { self.endpoint = endpoint }
-        func start(closed: @escaping @Sendable () -> Void) {}
-        func invoke(_ call: AuthorityWakeHintCall, reply: @escaping @Sendable (AuthorityWakeHintResponse) -> Void) {
-            switch call {
-            case .hello: endpoint.hello { reply(.version($0)) }
-            case .version: endpoint.requestWakeVersion { reply(.version($0)) }
-            case .hints: endpoint.wakeDeliveryHints { reply(.hints($0)) }
             }
         }
         func close() { endpoint.close() }
@@ -1189,101 +1163,6 @@ final class GatewayDeliveryCoordinatorTests: XCTestCase, @unchecked Sendable {
         try await coordinator.shutdown()
     }
 
-    func testRetainedRootPublicationThroughHintRuntimeStartsActualGatewayAndWithdrawsForgottenRequest() async throws {
-        let fixture = try Fixture(), provider = Provider([]), clock = fixture.clock, key = P256.Signing.PrivateKey()
-        let lease = try GatewayAuthorityLease(epoch: clock.epoch, maximumLifetime: 1000, sample: { clock.sample().moment })
-        let validateLease = Mutex(false)
-        let coordinator = try fixture.coordinator(provider, wakePolicy: wakePolicy(), validateAuthority: {
-            if validateLease.withLock({ $0 }) { try lease.validate() }
-        })
-        try await prepareWakes(fixture, coordinator)
-        try await submissionControl(fixture, coordinator, key: key, revision: 3, credential: 20)
-        let (journal, request) = try fixture.requestJournal()
-        defer { try? journal.close() }
-        let receiptKey = P256.Signing.PrivateKey(), limits = try CBORLimits(maxBytes: 4096, maxDepth: 12, maxItems: 256)
-        let receipts = try GatewayReceiptSigner(bytes: DeterministicCBOR.encode(.map([0: .unsigned(1),
-            1: .text("remozio-gateway-receipt-key"), 2: .bytes(receiptKey.x963Representation)]), limits: limits),
-            expectedPublicKey: receiptKey.publicKey.x963Representation)
-        let dispatcher = GatewayRootDispatcher(coordinator: coordinator, lease: lease, receipts: receipts, retryInterval: 10)
-        let rootEndpoint = try GatewayXPCEndpoint(verify: {}, budget: AuthorityXPCWorkBudget(), invalidate: { lease.retire() },
-            synchronize: { try await dispatcher.synchronize($0) }, execute: { try await dispatcher.execute($0) })
-        let route = PresenceRouting(destination: .phones, reason: .manualAway, detectionLimited: false)
-        let publisher = try AuthorityWakePublisher(journal: journal, channel: GatewayRootChannel(driver: RootEndpointDriver(rootEndpoint)),
-            registration: fixture.identity(), leaseMilliseconds: 1000, clock: { clock.sample().moment }, routing: { route })
-        validateLease.withLock { $0 = true }
-        try await publisher.start(); try await publisher.reconcile()
-        let feed = publisher.hintFeed
-        let trust = DirectApprovalTrust(macID: id(2), accountID: id(3), revision: UUID(), peers: [])
-        let hintEndpoint = try AuthorityXPCEndpoint(macID: id(2), accountID: id(3), budget: AuthorityXPCWorkBudget(), verify: {},
-            invalidate: {}, snapshot: { trust }, validate: { _ in false }, wakeHints: { try feed.current() })
-        let wakeEndpoint = try GatewayWakeXPCEndpoint(verify: {}, budget: AuthorityXPCWorkBudget(),
-            sample: { clock.sample().moment.milliseconds }, challengeLifetimeMillis: 100, invalidate: {},
-            execute: { _ = try await coordinator.submitWake($0, signature: $1, challenge: $2) })
-        let signerConfiguration = try GatewayWakeSignerConfiguration(binding: feed.binding, credentialID: id(20), transportUID: 401,
-            ownerUID: 501, gatewayUID: 402, serviceName: "dev.remozio.gateway.wake", teamID: "TEAMID1234",
-            gatewayIdentifier: "dev.sebastiano.remozio.macos.gateway", gatewayHashes: [id(4, 20)], custody: .protectedFile,
-            keyRecordPath: "/Library/Remozio/transport/wake.cbor", publicKey: key.publicKey.x963Representation)
-        let record = try GatewayWakeKeyRecord(binding: feed.binding, credentialID: id(20), fileKey: key)
-        let signer = try GatewayWakeSigner.load(configuration: signerConfiguration, realUID: 401, effectiveUID: 401,
-            read: { _, _ in try record.encode() })
-        let runtime = try TransportWakeRuntime(hints: AuthorityWakeHintChannel(driver: HintEndpointDriver(hintEndpoint), binding: feed.binding),
-            gateway: GatewayWakeChannel(driver: WakeEndpointDriver(wakeEndpoint)), signer: signer)
-        let hints = try await publisher.readyDeliveryIDs(), deliveryID = try XCTUnwrap(hints.first)
-        let beforeWake = await provider.wakes
-        XCTAssertTrue(beforeWake.isEmpty)
-        await provider.hold()
-        try await runtime.start(); try await runtime.poll()
-        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
-        while await provider.wakes.isEmpty, ContinuousClock.now < deadline { await Task.yield() }
-        let wakes = await provider.wakes
-        XCTAssertEqual(wakes.count, 1)
-        let progress = try await coordinator.wakeProgress(deliveryID: deliveryID)
-        XCTAssertEqual(progress?.deliveryID, deliveryID)
-        XCTAssertEqual(try journal.withRequests { try $0.state(requestID: request.requestID).deadlineMilliseconds }, 10_100)
-        try journal.withRequests { owner in
-            _ = try owner.retirePending(requestID: request.requestID, reason: .cancelled, now: clock.sample().moment, receiptTimeMs: nil)
-            try owner.forgetTerminal(requestID: request.requestID)
-        }
-        try await publisher.reconcile(); try await runtime.poll()
-        XCTAssertTrue(try feed.current().deliveryIDs.isEmpty)
-        let withdrawn = try await coordinator.wakeProgress(deliveryID: deliveryID)
-        XCTAssertEqual(withdrawn?.status, .withdrawn)
-        await runtime.close(); await publisher.close()
-        XCTAssertThrowsError(try lease.validate())
-        try await coordinator.shutdown()
-    }
-
-    func testRestrictedNativeChannelRechecksChallengeAtCoordinatorAdmission() async throws {
-        let f = try Fixture(), provider = Provider([]), key = P256.Signing.PrivateKey(), delayed = Counter()
-        let c = try f.coordinator(provider, wakePolicy: wakePolicy())
-        try await prepareWakes(f, c)
-        try await submissionControl(f, c, key: key, revision: 3, credential: 20)
-        let delivery = try f.delivery()
-        try await c.registerWake(delivery)
-        let clock = f.clock
-        let endpoint = try GatewayWakeXPCEndpoint(verify: {}, budget: AuthorityXPCWorkBudget(maximum: 1),
-            sample: { clock.sample().moment.milliseconds }, challengeLifetimeMillis: 100, invalidate: {},
-            execute: { submission, signature, challenge in
-                let first = delayed.value.withLock { value in value += 1; return value == 1 }
-                if first { clock.advance(100) }
-                _ = try await c.submitWake(submission, signature: signature, challenge: challenge)
-            })
-        let channel = GatewayWakeChannel(driver: WakeEndpointDriver(endpoint))
-        try await channel.start()
-        let binding = try GatewaySubmissionBinding(ownerID: id(1), macID: id(2), accountID: id(3), gatewayID: id(4), lifecycleEpoch: id(5))
-        do {
-            try await channel.wake(binding: binding, credentialID: id(20), deliveryID: delivery.id,
-                sign: { try key.signature(for: $0).rawRepresentation })
-            XCTFail("Expired challenge survived actor admission")
-        } catch { XCTAssertEqual(error as? GatewayWakeChannelError, .rejected) }
-        let untouched = try await wakeState(c, delivery)
-        XCTAssertEqual(untouched.status, .queued); XCTAssertEqual(untouched.attempts, 0)
-        try await channel.wake(binding: binding, credentialID: id(20), deliveryID: delivery.id,
-            sign: { try key.signature(for: $0).rawRepresentation })
-        let result = try await c.deliverWakeBatch(phoneID: id(6), enrollmentEpoch: id(7))
-        XCTAssertEqual(result.first?.status, .accepted); XCTAssertEqual(result.first?.attempts, 1)
-        await channel.close(); try await c.shutdown()
-    }
 
     func testRestrictedWakeRechecksAllAuthorityChangesDuringOAuth() async throws {
         for mode in 0...4 {

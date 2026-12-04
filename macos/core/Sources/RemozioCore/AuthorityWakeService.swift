@@ -264,7 +264,7 @@ public actor AuthorityWakeService {
                         now: clock.now(), wall: phonePushWall(), validateTransport: validate)
                 },
                 phoneUpdateScheduling: updateScheduling?.provider,
-                wakeHints: { try hints.current() }, pushRelay: pushRelay, reconcileExpired: reconcileExpired,
+                pushRelay: pushRelay, reconcileExpired: reconcileExpired,
                 auditExecutionIsIdle: {
                     guard let executionWorker else { return true }
                     let work = executionWorker.maintenanceExecutionWork

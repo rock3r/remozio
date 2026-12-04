@@ -503,29 +503,6 @@ final class AuthorityWakePublisherTests: XCTestCase, @unchecked Sendable {
         do { _ = try await publisher.readyDeliveryIDs(); XCTFail("Closed journal returned a grant") } catch {}
         await publisher.close()
     }
-    func testPublisherFeedComposesWithNegotiatedRootEndpointAndReflectsTerminalForget() async throws {
-        let fixture = try Fixture(), driver = Driver(), publisher = try fixture.publisher(driver)
-        try await publisher.start(); try await publisher.reconcile()
-        let feed = publisher.hintFeed, binding = feed.binding
-        let trust = DirectApprovalTrust(macID: binding.macID, accountID: binding.accountID, revision: UUID(), peers: [])
-        let endpoint = try AuthorityXPCEndpoint(macID: binding.macID, accountID: binding.accountID, budget: AuthorityXPCWorkBudget(),
-            verify: {}, invalidate: {}, snapshot: { trust }, validate: { _ in false }, wakeHints: { try feed.current() })
-        endpoint.hello { XCTAssertEqual($0, 1) }
-        endpoint.requestWakeVersion { XCTAssertEqual($0, 1) }
-        let response = Mutex<Data?>(nil)
-        endpoint.wakeDeliveryHints { bytes in response.withLock { $0 = bytes } }
-        let bytes = try XCTUnwrap(response.withLock { $0 })
-        let hint = try AuthorityWakeHints.decode(bytes, expectedBinding: binding)
-        XCTAssertEqual(hint.deliveryIDs, driver.value.withLock { $0.registrations.map(\.id) })
-        try fixture.cancelAndForget()
-        endpoint.wakeDeliveryHints { bytes in response.withLock { $0 = bytes } }
-        let terminal = try AuthorityWakeHints.decode(XCTUnwrap(response.withLock { $0 }), expectedBinding: binding)
-        XCTAssertTrue(terminal.deliveryIDs.isEmpty)
-        try await publisher.reconcile()
-        XCTAssertEqual(driver.value.withLock { $0.withdrawals }, hint.deliveryIDs)
-        await publisher.close()
-        endpoint.wakeDeliveryHints { XCTAssertNil($0) }
-    }
     func testServiceShutdownCancelsRunningRegistrationBeforeClosingRequestJournal() async throws {
         let fixture = try Fixture(), driver = Driver(), publisher = try fixture.publisher(driver)
         driver.value.withLock { $0.holdRegistration = true }

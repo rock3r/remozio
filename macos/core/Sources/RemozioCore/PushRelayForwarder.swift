@@ -32,15 +32,9 @@ private final class NativePushRelayForwarderDriver: PushRelayForwarderDriver, @u
         }
         switch call {
         case .hello: proxy.hello { [self] in checked(.version($0), reply) }
-        case .version:
-            guard let call = proxy.pushRelayVersion else { reply(.version(0)); return }
-            call { [self] in checked(.version($0), reply) }
-        case .work:
-            guard let call = proxy.pushRelayWork else { reply(.failed); return }
-            call { [self] in checked(.work($0), reply) }
-        case .result(let data):
-            guard let call = proxy.pushRelayResult else { reply(.failed); return }
-            call(data) { [self] in checked(.accepted($0), reply) }
+        case .version: proxy.pushRelayVersion { [self] in checked(.version($0), reply) }
+        case .work: proxy.pushRelayWork { [self] in checked(.work($0), reply) }
+        case .result(let data): proxy.pushRelayResult(data) { [self] in checked(.accepted($0), reply) }
         }
     }
     private func checked(_ response: PushRelayForwarderResponse, _ reply: @Sendable (PushRelayForwarderResponse) -> Void) {
