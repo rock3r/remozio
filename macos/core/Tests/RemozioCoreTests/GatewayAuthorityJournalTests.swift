@@ -204,7 +204,7 @@ final class GatewayAuthorityJournalTests: XCTestCase {
             XCTAssertThrowsError(try consume(db, first, trusted: trusted))
         }
         XCTAssertThrowsError(try consume(db, first, peer: 9))
-        let other = try GatewayTokenBinding(ownerID: id(1), macID: id(2), accountID: id(3), gatewayID: id(4), lifecycleEpoch: id(5),
+        let other = try GatewayTokenBinding(ownerID: id(1), macID: id(2), accountID: id(3), relaySenderID: id(4), lifecycleEpoch: id(5),
             phoneID: id(6), enrollmentEpoch: id(7), candidateID: candidate(first).binding.candidateID,
             tokenDigest: candidate(first).binding.tokenDigest, challenge: id(99, count: 32), enrollmentTag: id(6, count: 32))
         var signed = false
@@ -898,7 +898,7 @@ final class GatewayAuthorityJournalTests: XCTestCase {
         let history = try XCTUnwrap(gatewayEvidence([first] + lost, after: 1).1)
         let b = try candidate(first).binding
         let binding = try GatewayTokenBinding(ownerID: b.ownerID, macID: b.macID, accountID: b.accountID,
-            gatewayID: b.gatewayID, lifecycleEpoch: b.lifecycleEpoch, phoneID: b.phoneID, enrollmentEpoch: id(99),
+            relaySenderID: b.relaySenderID, lifecycleEpoch: b.lifecycleEpoch, phoneID: b.phoneID, enrollmentEpoch: id(99),
             candidateID: id(97), tokenDigest: b.tokenDigest, challenge: b.challenge, enrollmentTag: b.enrollmentTag)
         let unknown = try GatewayTokenCandidate(binding: binding, revision: 99, operationID: id(98), issuedAtUnixMillis: 100, expiresAtUnixMillis: 200)
         let restricted = try db.write { try $0.restrictUnknownGatewayTrust(kind: .candidate, canonicalPayload: unknown.encode(limits: limits),

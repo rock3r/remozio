@@ -10,8 +10,10 @@ import RemozioProtocol
 /// because only the device that holds the token can receive the challenge.
 struct PushRelayRegistration: Sendable {
     static let candidateLifetimeMilliseconds: UInt64 = 300_000
-    /// Fixed binding identifiers that the phone protocol still carries. They come from protected setup.
+    /// Fixed owner, Mac, account and lifecycle identifiers for the binding. They come from protected setup.
     let registration: GatewayRegistrationIdentity
+    /// The installation's relay sender ID from the protected service account plan.
+    let relaySenderID: Data
     private var limits: CBORLimits { get throws { try .init(maxBytes: 4096, maxDepth: 8, maxItems: 128) } }
 
     func process(_ request: PhonePushRegistrationFrame, binding: AuthorityPeerBinding, transaction tx: JournalTransaction,
@@ -83,7 +85,7 @@ struct PushRelayRegistration: Sendable {
         let (expiry, overflow) = wall.addingReportingOverflow(Self.candidateLifetimeMilliseconds)
         guard !overflow else { throw GatewayAuthorityError.invalidClock }
         let r = registration
-        let binding = try GatewayTokenBinding(ownerID: r.ownerID, macID: r.macID, accountID: r.accountID, gatewayID: r.gatewayID,
+        let binding = try GatewayTokenBinding(ownerID: r.ownerID, macID: r.macID, accountID: r.accountID, relaySenderID: relaySenderID,
             lifecycleEpoch: r.lifecycleEpoch, phoneID: scope.phoneID, enrollmentEpoch: scope.enrollmentEpoch,
             candidateID: Self.random(16), tokenDigest: Data(SHA256.hash(data: Data(token.utf8))), challenge: Self.random(32),
             enrollmentTag: enrollment.notificationTag)

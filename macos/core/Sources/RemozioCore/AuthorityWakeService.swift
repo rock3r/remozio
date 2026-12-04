@@ -245,7 +245,7 @@ public actor AuthorityWakeService {
                 macID: configuration.request.service.macID, accountID: configuration.request.service.accountID)
             let relayRouting: @Sendable (ApprovalRequestCoordinator, AuthorityMoment) throws -> PresenceRouting =
                 ownerRouting ?? { _, _ in try routing() }
-            let relayRegistration = PushRelayRegistration(registration: configuration.registration)
+            let relayRegistration = PushRelayRegistration(registration: configuration.registration, relaySenderID: configuration.relaySenderID)
             let pushRelay = PushRelayRoot(journal: journal, signer: relaySigner, registration: relayRegistration,
                 clock: { try clock.now() }, wall: phonePushWall, routing: relayRouting)
             let updateScheduling = try updateSchedulingFactory?(journal, signer, clock)

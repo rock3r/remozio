@@ -55,7 +55,7 @@ struct GatewayConfigurationBundle: CustomStringConvertible, CustomDebugStringCon
             teamID: rootCode.teamID, authorityIdentifier: rootCode.identifier, authorityHashes: [rootCode.codeDirectoryHash],
             project: material.phonePush.projectID, packageName: material.phonePush.packageName, settings: settings, wakeEndpoint: endpoint)
         let wake = try AuthorityWakeStartupConfiguration(request: oldWake.request, registration: oldWake.registration,
-            gatewayServiceName: oldWake.gatewayServiceName, gatewayUID: gatewayClaim.number, teamID: gatewayCode.teamID,
+            relaySenderID: oldWake.relaySenderID, gatewayServiceName: oldWake.gatewayServiceName, gatewayUID: gatewayClaim.number, teamID: gatewayCode.teamID,
             gatewayIdentifier: gatewayCode.identifier, gatewayHashes: [gatewayCode.codeDirectoryHash],
             leaseMilliseconds: oldWake.leaseMilliseconds, pollMilliseconds: oldWake.pollMilliseconds,
             timeoutMilliseconds: oldWake.timeoutMilliseconds, phonePush: material.phonePush)

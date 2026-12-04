@@ -15,7 +15,7 @@ final class WakeStartupConfigurationTests: XCTestCase {
         let request = try AuthorityRequestStartupConfiguration(service: service, keyRecordPath: "/Library/Remozio/root/key.cbor", authorityPublicKey: key)
         let registration = try GatewayRegistrationIdentity(ownerID: id(3), macID: id(1), accountID: id(2), gatewayID: id(4),
             lifecycleEpoch: id(5), rootPublicKey: key)
-        return try .init(request: request, registration: registration, gatewayServiceName: "dev.remozio.gateway.root", gatewayUID: 402,
+        return try .init(request: request, registration: registration, relaySenderID: id(7), gatewayServiceName: "dev.remozio.gateway.root", gatewayUID: 402,
             teamID: "TEAMID1234", gatewayIdentifier: "dev.sebastiano.remozio.macos.gateway", gatewayHashes: [id(4, count: 20)])
     }
     private func transport(owner: UInt32 = 501, mac: UInt8 = 1) throws -> ApprovalTransportConfiguration {
@@ -34,14 +34,17 @@ final class WakeStartupConfigurationTests: XCTestCase {
         XCTAssertEqual(decoded.canonicalBytes, original.canonicalBytes)
         XCTAssertEqual(decoded.registration.rootPublicKey, decoded.request.authorityPublicKey)
         XCTAssertEqual(decoded.gatewayPolicy.expectedUserID, 402)
+        XCTAssertEqual(decoded.relaySenderID, id(7))
         XCTAssertEqual(decoded.leaseMilliseconds, 10_000); XCTAssertEqual(decoded.pollMilliseconds, 1000)
         let limits = try CBORLimits(maxBytes: 65_536, maxDepth: 3, maxItems: 128)
         guard case .map(let fields) = try DeterministicCBOR.decode(original.canonicalBytes, limits: limits) else { return XCTFail() }
         for (field, value): (UInt64, CBORValue) in [(0, .unsigned(2)), (4, .unsigned(401)), (8, .unsigned(0)),
-            (8, .unsigned(60_001)), (9, .unsigned(5001)), (10, .unsigned(5001)), (11, .null)] {
+            (8, .unsigned(60_001)), (9, .unsigned(5001)), (10, .unsigned(5001)), (11, .null), (12, .bytes(id(7, count: 15)))] {
             var changed = fields; changed[field] = value
             XCTAssertThrowsError(try AuthorityWakeStartupConfiguration.decode(DeterministicCBOR.encode(.map(changed), limits: limits)))
         }
+        var missing = fields; missing[12] = nil
+        XCTAssertThrowsError(try AuthorityWakeStartupConfiguration.decode(DeterministicCBOR.encode(.map(missing), limits: limits)))
         let other = try GatewayRegistrationIdentity(ownerID: id(3), macID: id(1), accountID: id(2), gatewayID: id(4), lifecycleEpoch: id(5),
             rootPublicKey: P256.Signing.PrivateKey().publicKey.x963Representation)
         var changed = fields; changed[2] = .bytes(try other.encode())

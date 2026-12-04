@@ -734,7 +734,7 @@ final class GatewayAuthorityJournal {
         guard !overflow, !monoOverflow else { throw GatewayAuthorityError.invalidClock }
         let r = trust.registration, e = trust.enrollment, candidateID = uuid(UUID()), operation = uuid(UUID())
         let challenge = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
-        let binding = try GatewayTokenBinding(ownerID: r.ownerID, macID: mac, accountID: account, gatewayID: r.gatewayID,
+        let binding = try GatewayTokenBinding(ownerID: r.ownerID, macID: mac, accountID: account, relaySenderID: r.gatewayID,
             lifecycleEpoch: r.lifecycleEpoch, phoneID: e.phoneID, enrollmentEpoch: e.epoch, candidateID: candidateID,
             tokenDigest: Data(SHA256.hash(data: Data(token.utf8))), challenge: challenge, enrollmentTag: e.tag)
         let candidate = try GatewayTokenCandidate(binding: binding, revision: expectedHead + 1, operationID: operation,

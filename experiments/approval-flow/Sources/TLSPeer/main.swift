@@ -338,7 +338,7 @@ if setup.negotiate == true {
                     throw ProbeError.invalidInput
                 }
                 let binding = try GatewayTokenBinding(ownerID: Data(repeating: 6, count: 16), macID: scope.macID, accountID: scope.accountID,
-                    gatewayID: Data(repeating: 7, count: 16), lifecycleEpoch: Data(repeating: 8, count: 16), phoneID: scope.phoneID,
+                    relaySenderID: Data(repeating: 7, count: 16), lifecycleEpoch: Data(repeating: 8, count: 16), phoneID: scope.phoneID,
                     enrollmentEpoch: scope.enrollmentEpoch, candidateID: Data(repeating: 9, count: 16),
                     tokenDigest: Data(SHA256.hash(data: Data(offer.token.utf8))), challenge: Data(repeating: 10, count: 32),
                     enrollmentTag: Data(repeating: 11, count: 32))

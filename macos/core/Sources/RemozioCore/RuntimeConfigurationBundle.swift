@@ -234,7 +234,7 @@ struct RuntimeConfigurationBundle: CustomStringConvertible {
             keyRecordPath: paths.authorityDirectory + "/Key/" + AuthorityKeyProvisioning.recordFileName,
             authorityPublicKey: reference.services.authorityPublicKey)
         let wake = try AuthorityWakeStartupConfiguration(request: request, registration: reference.gateway,
-            gatewayServiceName: paths.gatewayService, gatewayUID: gatewayClaim.number, teamID: gateway.teamID,
+            relaySenderID: reference.services.relaySenderID, gatewayServiceName: paths.gatewayService, gatewayUID: gatewayClaim.number, teamID: gateway.teamID,
             gatewayIdentifier: gateway.identifier, gatewayHashes: [gateway.codeDirectoryHash])
         let presence = try AuthorityPresenceStartupConfiguration(wake: wake, ownerUID: account.ownerUID,
             appServiceName: paths.presenceService, teamID: app.teamID, appIdentifier: app.identifier,
@@ -374,7 +374,7 @@ struct RuntimeConfigurationBundle: CustomStringConvertible {
               service.auditVersions == Set(reference.auditDeliveryVersion.map { [$0] } ?? []),
               request.keyRecordPath == paths.authorityDirectory + "/Key/" + AuthorityKeyProvisioning.recordFileName,
               request.authorityPublicKey == services.authorityPublicKey,
-              wake.registration == reference.gateway, wake.gatewayServiceName == paths.gatewayService,
+              wake.registration == reference.gateway, wake.relaySenderID == reference.services.relaySenderID, wake.gatewayServiceName == paths.gatewayService,
               matches(wake.gatewayPolicy, gatewayPeer),
               presence.presence.macID == account.macID, presence.presence.accountID == account.accountID,
               presence.presence.ownerUID == account.ownerUID, presence.endpoint.serviceName == paths.presenceService,

@@ -725,7 +725,7 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
 
         let registration = try XCTUnwrap(f.gatewayRevocations?.registration)
         let binding = try GatewayTokenBinding(ownerID: registration.ownerID, macID: registration.macID,
-            accountID: registration.accountID, gatewayID: registration.gatewayID, lifecycleEpoch: registration.lifecycleEpoch,
+            accountID: registration.accountID, relaySenderID: registration.gatewayID, lifecycleEpoch: registration.lifecycleEpoch,
             phoneID: phone.phoneID, enrollmentEpoch: Data(repeating: 97, count: 16), candidateID: Data(repeating: 98, count: 16),
             tokenDigest: Data(repeating: 95, count: 32), challenge: Data(repeating: 96, count: 32),
             enrollmentTag: Data(repeating: 97, count: 32))
@@ -770,7 +770,7 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         let phone = try XCTUnwrap(listed.phones.first)
         let registration = try XCTUnwrap(f.gatewayRevocations?.registration)
         let binding = try GatewayTokenBinding(ownerID: registration.ownerID, macID: registration.macID,
-            accountID: registration.accountID, gatewayID: registration.gatewayID, lifecycleEpoch: registration.lifecycleEpoch,
+            accountID: registration.accountID, relaySenderID: registration.gatewayID, lifecycleEpoch: registration.lifecycleEpoch,
             phoneID: phone.phoneID, enrollmentEpoch: Data(repeating: 97, count: 16), candidateID: Data(repeating: 98, count: 16),
             tokenDigest: Data(repeating: 95, count: 32), challenge: Data(repeating: 96, count: 32),
             enrollmentTag: Data(repeating: 97, count: 32))
@@ -5250,7 +5250,7 @@ final class AuthorityJournalSchema19MigrationTests: XCTestCase, @unchecked Senda
         let registration = try XCTUnwrap(f.gatewayRevocations?.registration)
         let phone = proposal.phone.scope.phoneID
         let binding = try GatewayTokenBinding(ownerID: registration.ownerID, macID: registration.macID,
-            accountID: registration.accountID, gatewayID: registration.gatewayID, lifecycleEpoch: registration.lifecycleEpoch,
+            accountID: registration.accountID, relaySenderID: registration.gatewayID, lifecycleEpoch: registration.lifecycleEpoch,
             phoneID: phone, enrollmentEpoch: Data(repeating: 97, count: 16), candidateID: Data(repeating: 98, count: 16),
             tokenDigest: Data(repeating: 95, count: 32), challenge: Data(repeating: 96, count: 32),
             enrollmentTag: Data(repeating: 97, count: 32))
