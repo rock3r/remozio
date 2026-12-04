@@ -8,7 +8,15 @@ struct RemozioApp: App {
     @State private var presence = PresenceControls()
     @State private var login = MacLoginItemControls()
     @State private var setup = MacSetupServiceControls()
-    @AppStorage("showMenuBarExtra") private var showMenuBarExtra = true
+    @AppStorage(PortableAppPreferences.menuBarKey) private var showMenuBarExtra = true
+
+    private var menuBarVisibility: Binding<Bool> {
+        Binding(get: { applicationDelegate.allowsPreferenceWrites && showMenuBarExtra }, set: { visible in
+            // SwiftUI can update the binding while removing the menu bar scene.
+            guard applicationDelegate.allowsPreferenceWrites else { return }
+            showMenuBarExtra = visible
+        })
+    }
 
     var body: some Scene {
         Window("Remozio", id: "main") {
@@ -18,7 +26,7 @@ struct RemozioApp: App {
         .defaultSize(width: 600, height: 440)
         .windowResizability(.contentMinSize)
 
-        MenuBarExtra("Remozio", systemImage: "hand.raised", isInserted: $showMenuBarExtra) {
+        MenuBarExtra("Remozio", systemImage: "hand.raised", isInserted: menuBarVisibility) {
             RemozioMenu(presence: presence)
                 .task { presence.start() }
         }
@@ -26,7 +34,7 @@ struct RemozioApp: App {
         Settings {
             Form {
                 Section {
-                    Toggle("Show Remozio in the menu bar", isOn: $showMenuBarExtra)
+                    Toggle("Show Remozio in the menu bar", isOn: menuBarVisibility)
                     Text("You can always open Remozio from the Dock or Applications.")
                         .foregroundStyle(.secondary)
                 }
@@ -102,6 +110,8 @@ final class RemozioApplicationDelegate: NSObject, NSApplicationDelegate {
 
     let recovery = MacSetupRecoveryControls()
     private var termination = Termination.idle
+
+    var allowsPreferenceWrites: Bool { termination != .uninstallCompleted }
 
     func terminateAfterUninstall(preferencesDomain: String?) {
         let replyPending = termination == .closingRecovery
