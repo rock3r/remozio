@@ -47,6 +47,8 @@ public final class MacUninstallControls {
             status = observation
             if observation == .admissionClosed || observation == .activityQuiesced || observation == .removalCommitted {
                 try await finishOperation(on: channel)
+            } else {
+                await disconnect()
             }
         } catch { await report(error) }
     }
@@ -58,25 +60,34 @@ public final class MacUninstallControls {
         removalResult = nil
         defer { busy = false }
         do {
-            let channel = try await connection()
             // Recheck the authenticated service before showing an authorization prompt.
-            let observation = try await channel.uninstallStatus()
-            status = observation
-            guard observation == .inactive || observation == .activityTimedOut else {
-                throw SetupUninstallReplyError.alreadyStarted
-            }
-            status = try await begin(on: channel)
+            let preflight = try await connection()
+            try await requireStartable(on: preflight)
+            await disconnect()
+            let channel = try await begin()
             try await finishOperation(on: channel)
         } catch { await report(error) }
     }
 
-    private func begin(on channel: MacSetupRecoveryChannel) async throws -> UninstallDrainStatus {
+    private func requireStartable(on channel: MacSetupRecoveryChannel) async throws {
+        let observation = try await channel.uninstallStatus()
+        status = observation
+        guard observation == .inactive || observation == .activityTimedOut else {
+            throw SetupUninstallReplyError.alreadyStarted
+        }
+    }
+
+    private func begin() async throws -> MacSetupRecoveryChannel {
+        try Task.checkCancellation()
+        guard !closed else { throw AdministrativeSetupChannelError.closed }
         let grant = try makeAuthorization()
         defer { grant.close() }
         try await grant.prepare()
-        try Task.checkCancellation()
-        guard !closed else { throw AdministrativeSetupChannelError.closed }
-        return try await channel.uninstallBegin(readAuthorization: grant.readForm)
+        // The authorization prompt can stay open longer than the Setup connection's idle lifetime.
+        let channel = try await connection()
+        try await requireStartable(on: channel)
+        status = try await channel.uninstallBegin(readAuthorization: grant.readForm)
+        return channel
     }
 
     private func finishOperation(on channel: MacSetupRecoveryChannel) async throws {

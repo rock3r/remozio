@@ -65,7 +65,7 @@ final class MacUninstallControlsTests: XCTestCase {
 
     @MainActor func testSlowApprovalStillStartsAndOneGrantCoversEveryRemovalStep() async throws {
         let pair = try UninstallFinalizerChannel.pair(), attempt = UUID()
-        let (controls, events) = harness(status: try [.inactive, .inactive, .activityQuiesced, .removalCommitted].map(SetupUninstallWire.status),
+        let (controls, events) = harness(status: try [.inactive, .inactive, .inactive, .activityQuiesced, .removalCommitted].map(SetupUninstallWire.status),
             advances: [.uninstallFinalizer(try SetupUninstallWire.finalizerProgress(.pending), nil),
                        .uninstallFinalizer(try SetupUninstallWire.finalizerProgress(.ready(attempt)), pair.driver.handle)],
             prepare: { await Task.yield() }, finish: { actual, endpoint in
@@ -76,16 +76,45 @@ final class MacUninstallControlsTests: XCTestCase {
         await controls.refresh()
         await controls.uninstall()
         XCTAssertEqual(controls.removalResult, .completed)
-        XCTAssertEqual(events.all, ["status", "status", "authorize", "export", "begin", "status", "advance", "status", "advance"])
+        XCTAssertEqual(events.all, ["status", "status", "authorize", "status", "export", "begin", "status", "advance", "status", "advance"])
+    }
+
+    @MainActor func testClosingBothIdleChannelsStillBeginsUninstallOnce() async throws {
+        let events = Events()
+        let inactive = try SetupUninstallWire.status(.inactive)
+        let timedOut = try SetupUninstallWire.status(.activityTimedOut)
+        let confirmation = MacSetupRecoveryChannel(lane: .uninstall, driver: Driver(events: events, status: [inactive]))
+        let preflight = MacSetupRecoveryChannel(lane: .uninstall, driver: Driver(events: events, status: [inactive]))
+        let removal = MacSetupRecoveryChannel(lane: .uninstall, driver: Driver(events: events, status: [inactive, timedOut]))
+        var channels = [confirmation, preflight, removal]
+        let controls = MacUninstallControls(openChannel: {
+            guard !channels.isEmpty else { throw AdministrativeSetupChannelError.closed }
+            return channels.removeFirst()
+        }, makeAuthorization: {
+            .init(prepare: {
+                events.append("authorize")
+                await preflight.close()
+            }, readForm: { events.append("export"); return Driver.form }, close: {})
+        })
+        defer { controls.close() }
+
+        await controls.refresh()
+        await confirmation.close()
+        XCTAssertTrue(controls.canStart)
+        await controls.uninstall()
+
+        XCTAssertTrue(channels.isEmpty)
+        XCTAssertEqual(controls.failure, .activityTimedOut)
+        XCTAssertEqual(events.all, ["status", "status", "authorize", "status", "export", "begin", "status"])
     }
 
     @MainActor func testTimeoutNeverRequestsAFinalizerWhileWorkRemains() async throws {
-        let (controls, events) = harness(status: try [.inactive, .inactive, .activityTimedOut].map(SetupUninstallWire.status))
+        let (controls, events) = harness(status: try [.inactive, .inactive, .inactive, .activityTimedOut].map(SetupUninstallWire.status))
         defer { controls.close() }
         await controls.refresh()
         await controls.uninstall()
         XCTAssertEqual(controls.failure, .activityTimedOut)
-        XCTAssertEqual(events.all, ["status", "status", "authorize", "export", "begin", "status"])
+        XCTAssertEqual(events.all, ["status", "status", "authorize", "status", "export", "begin", "status"])
     }
 
     @MainActor func testReopenedSheetContinuesCommittedOperationWithoutAnotherGrant() async throws {
