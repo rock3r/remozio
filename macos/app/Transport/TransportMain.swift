@@ -15,31 +15,28 @@ struct TransportMain {
             await settingsHost(path: CommandLine.arguments[2], termination: termination); return
         }
         let configuration: ApprovalTransportConfiguration
-        let wake: TransportWakeStartupConfiguration?
         let relayPort: UInt16?
         let pairing: TransportPairingControlConfiguration?
         do {
             try termination.checkCancellation()
             if CommandLine.arguments[1] == "--pairing-configuration" {
                 let value = try TransportPairingStartupConfiguration.load(path: CommandLine.arguments[2])
-                configuration = value.transport; wake = value.wake; relayPort = value.relayPort; pairing = value.control
+                configuration = value.transport; relayPort = value.relayPort; pairing = value.control
             } else if CommandLine.arguments[1] == "--remote-configuration" {
                 let value = try TransportRemoteStartupConfiguration.load(path: CommandLine.arguments[2])
-                configuration = value.transport; wake = value.wake; relayPort = value.relayPort; pairing = nil
+                configuration = value.transport; relayPort = value.relayPort; pairing = nil
             } else if CommandLine.arguments[1] == "--wake-configuration" {
                 let value = try TransportWakeStartupConfiguration.load(path: CommandLine.arguments[2])
-                configuration = value.transport; wake = value; relayPort = nil; pairing = nil
+                configuration = value.transport; relayPort = nil; pairing = nil
             } else {
-                configuration = try ApprovalTransportConfiguration.load(path: CommandLine.arguments[2]); wake = nil; relayPort = nil; pairing = nil
+                configuration = try ApprovalTransportConfiguration.load(path: CommandLine.arguments[2]); relayPort = nil; pairing = nil
             }
         }
         catch is CancellationError { exit(EX_OK) }
         catch { fail("Transport startup requires protected configuration and the configured service account.", code: EX_CONFIG) }
-        let optionalWakePath = CommandLine.arguments[1] == "--pairing-configuration" && wake == nil ? CommandLine.arguments[2] : nil
         do {
             try await termination.run {
-                try await run(configuration, wake: wake, relayPort: relayPort, pairing: pairing,
-                              optionalWakePath: optionalWakePath, termination: termination)
+                try await run(configuration, relayPort: relayPort, pairing: pairing, termination: termination)
             }
         } catch is CancellationError {
             exit(EX_OK)
@@ -82,17 +79,8 @@ struct TransportMain {
         exit(EX_OK)
     }
 
-    private static func run(_ configuration: ApprovalTransportConfiguration, wake: TransportWakeStartupConfiguration?, relayPort: UInt16?, pairing: TransportPairingControlConfiguration?, optionalWakePath: String?, termination: DaemonTermination) async throws {
+    private static func run(_ configuration: ApprovalTransportConfiguration, relayPort: UInt16?, pairing: TransportPairingControlConfiguration?, termination: DaemonTermination) async throws {
         try termination.checkCancellation()
-        let recovery: TransportWakeRunner?
-        do {
-            if let wake { recovery = try TransportWakeRunner(configuration: wake, report: reportWake) }
-            else if let optionalWakePath { recovery = try TransportWakeRunner(pairingConfigurationPath: optionalWakePath, report: reportWake) }
-            else { recovery = nil }
-        } catch {
-            log("Wake delivery is unavailable. Direct approvals remain available.")
-            recovery = nil
-        }
         let relay = try relayPort.map { port in
             try ApprovalRelayCoordinator(listenPort: port, maximumConnections: configuration.maximumConnections,
                 timeoutMilliseconds: configuration.timeoutMilliseconds, report: reportRelay)
@@ -106,20 +94,14 @@ struct TransportMain {
             maximumConnections: configuration.maximumConnections, timeoutMilliseconds: configuration.timeoutMilliseconds,
             refreshMilliseconds: configuration.refreshMilliseconds, requestDeliveryTimeoutMilliseconds: configuration.timeoutMilliseconds,
             requestRefreshMilliseconds: configuration.refreshMilliseconds)
+        var pushRelay: Task<Void, Never>?
         do {
             try termination.checkCancellation()
             try await service.start()
             try termination.checkCancellation()
             try pairingListener?.start()
             try termination.checkCancellation()
-            if let recovery {
-                do { try await recovery.start() }
-                catch is CancellationError { throw CancellationError() }
-                catch {
-                    await recovery.close()
-                    log("Wake delivery is unavailable. Direct approvals remain available.")
-                }
-            }
+            pushRelay = Task { await forwardPushRelay(configuration) }
             var previous: DirectHostState?
             while true {
                 try termination.checkCancellation()
@@ -136,10 +118,31 @@ struct TransportMain {
         } catch {
             await pairingListener?.closeAndWait()
             await relay?.close()
-            await recovery?.close()
+            pushRelay?.cancel(); await pushRelay?.value
             await service.closeAndWait()
             if Task.isCancelled { throw CancellationError() }
             throw error
+        }
+    }
+    /// Sends the push relay requests that Root signed. It has its own Root connection, so a failure here
+    /// never stops direct approvals. A Root without the relay calls stops this loop for good.
+    private static func forwardPushRelay(_ configuration: ApprovalTransportConfiguration) async {
+        var reported = false
+        while !Task.isCancelled {
+            do {
+                let forwarder = try PushRelayForwarder(serviceName: configuration.authorityServiceName,
+                    transportUID: configuration.serviceUID, authorityPolicy: configuration.authorityPolicy)
+                try await forwarder.run(intervalMilliseconds: 1000)
+            } catch is CancellationError { return }
+            catch PushRelayForwarderError.unsupportedVersion {
+                log("Push relay delivery is unavailable. Direct approvals remain available."); return
+            } catch PushRelayForwarderError.invalidConfiguration {
+                log("Push relay delivery is unavailable. Direct approvals remain available."); return
+            } catch {
+                if !reported { log("Push relay delivery stopped. Retrying while direct approvals remain available.") }
+                reported = true
+            }
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
         }
     }
     private static func reportRelay(_ status: ApprovalRelayCoordinator.Status) {
