@@ -136,7 +136,9 @@ These limits are fixed in the code:
 | Phones for each Mac | 16 |
 | Wakes and challenges for each Mac | 30 a minute and 300 an hour |
 | Wakes and challenges for each phone | 3 at once, then 1 every 2 seconds |
-| Registrations, removals and checks for each Mac | 60 an hour |
+| Registrations and removals for each Mac | 60 an hour |
+
+A wake that the phone's own limit refuses does not count against the Mac's limits. A check (`info`) changes nothing and has no limit.
 
 ## Protocol
 

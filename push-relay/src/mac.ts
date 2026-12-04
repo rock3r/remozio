@@ -25,8 +25,11 @@ export interface MacEnv {
 }
 
 // One object per allowed Mac, named by the Mac key's fingerprint. A phone handle only exists inside the object of
-// the Mac that registered it. All state changes of one Mac run one at a time here, so a revoke is complete before
-// its reply, and rate limits cannot be raced.
+// the Mac that registered it. Each storage step below runs without an await in it, so another request of the same
+// Mac cannot interleave inside a step, and rate limits cannot be raced. A request can still interleave while another
+// one waits for FCM. So a revoke deletes the token before its reply, but a wake that was already on its way to FCM
+// can still reach the phone after the Mac has the revoke's reply. That is acceptable: a wake is only a hint, and the
+// phone fetches requests only over its own channel to the Mac.
 export class PushRelayMac extends DurableObject<MacEnv> {
 	private readonly sql: SqlStorage;
 
@@ -64,15 +67,19 @@ export class PushRelayMac extends DurableObject<MacEnv> {
 			"SELECT status, body FROM seen WHERE id = ?",
 			request.id,
 		).toArray()[0];
-		if (previous) return { status: previous.status, body: JSON.parse(previous.body) };
-
-		const limited = this.consumeMacLimit(request.op, nowSeconds);
-		if (limited !== null) return limited;
+		if (previous) {
+			// Status 0 marks a request that is still running. Its sender asks again shortly.
+			if (previous.status === 0) return { status: 429, body: { error: "in_progress" }, retryAfter: 1 };
+			return { status: previous.status, body: JSON.parse(previous.body) };
+		}
+		// The id is taken before any await, so a parallel request with the same id cannot send a second time.
+		this.sql.exec("INSERT INTO seen (id, at, status, body) VALUES (?, ?, 0, '{}')", request.id, nowSeconds);
 
 		let reply: Reply;
 		try {
-			reply = await this.run(fingerprint, request, nowMs);
+			reply = await this.run(fingerprint, request, nowMs, nowSeconds);
 		} catch (error) {
+			this.sql.exec("DELETE FROM seen WHERE id = ?", request.id);
 			if (error instanceof ConfigurationError) {
 				return { status: 500, body: { error: "relay_misconfigured" } };
 			}
@@ -81,18 +88,20 @@ export class PushRelayMac extends DurableObject<MacEnv> {
 		// Only final answers are remembered. A failed or limited request may be sent again with the same id.
 		if (reply.status === 200 || reply.status === 409) {
 			this.sql.exec(
-				"INSERT INTO seen (id, at, status, body) VALUES (?, ?, ?, ?)",
-				request.id,
-				nowSeconds,
+				"UPDATE seen SET status = ?, body = ? WHERE id = ?",
 				reply.status,
 				JSON.stringify(reply.body),
+				request.id,
 			);
+		} else {
+			this.sql.exec("DELETE FROM seen WHERE id = ?", request.id);
 		}
 		return reply;
 	}
 
-	private async run(fingerprint: string, request: RelayRequest, nowMs: number): Promise<Reply> {
+	private async run(fingerprint: string, request: RelayRequest, nowMs: number, nowSeconds: number): Promise<Reply> {
 		switch (request.op) {
+			// `info` changes nothing and sends nothing, so it uses no budget.
 			case "info": {
 				const account = parseServiceAccount(this.env.FCM_SERVICE_ACCOUNT);
 				await tokenKey(this.env.TOKEN_KEY);
@@ -103,12 +112,15 @@ export class PushRelayMac extends DurableObject<MacEnv> {
 			}
 			case "register": {
 				const key = await tokenKey(this.env.TOKEN_KEY);
+				const token = await encrypt(key, fingerprint, request.phone, request.token);
+				// From here on there is no await, so the phone count cannot be raced.
+				const limited = this.consumeMacLimit(request.op, nowSeconds);
+				if (limited !== null) return limited;
 				const exists = this.phone(request.phone) !== null;
 				if (!exists) {
 					const count = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM phones").one().n;
 					if (count >= MAX_PHONES) return { status: 409, body: { result: "phone_limit" } };
 				}
-				const token = await encrypt(key, fingerprint, request.phone, request.token);
 				this.sql.exec(
 					`INSERT INTO phones (handle, token, created_at, tokens, tokens_at) VALUES (?, ?, ?, ?, ?)
 					 ON CONFLICT (handle) DO UPDATE SET token = excluded.token`,
@@ -121,6 +133,8 @@ export class PushRelayMac extends DurableObject<MacEnv> {
 				return { status: 200, body: { result: "ok" } };
 			}
 			case "revoke": {
+				const limited = this.consumeMacLimit(request.op, nowSeconds);
+				if (limited !== null) return limited;
 				this.sql.exec("DELETE FROM phones WHERE handle = ?", request.phone);
 				return { status: 200, body: { result: "ok" } };
 			}
@@ -128,8 +142,15 @@ export class PushRelayMac extends DurableObject<MacEnv> {
 			case "wake": {
 				const phone = this.phone(request.phone);
 				if (phone === null) return { status: 200, body: { result: "unknown_phone" } };
-				const wait = this.consumePhoneLimit(request.phone, phone, nowMs);
-				if (wait !== null) return { status: 429, body: { error: "rate_limited" }, retryAfter: wait };
+				// The phone's own limit comes first, so a send that it refuses uses none of the Mac's budget.
+				const tokens = this.phoneTokens(phone, nowMs);
+				if (tokens < 1) {
+					const wait = Math.ceil((1 - tokens) / PHONE_REFILL_PER_SECOND);
+					return { status: 429, body: { error: "rate_limited" }, retryAfter: wait };
+				}
+				const limited = this.consumeMacLimit(request.op, nowSeconds);
+				if (limited !== null) return limited;
+				this.sql.exec("UPDATE phones SET tokens = ?, tokens_at = ? WHERE handle = ?", tokens - 1, nowMs, request.phone);
 				const account = parseServiceAccount(this.env.FCM_SERVICE_ACCOUNT);
 				const key = await tokenKey(this.env.TOKEN_KEY);
 				let token: string;
@@ -190,17 +211,14 @@ export class PushRelayMac extends DurableObject<MacEnv> {
 	}
 
 	// Each phone has a small bucket: a burst of 3 sends, refilled at one send every 2 seconds.
-	// Returns null when a send may go now, or the seconds to wait.
-	private consumePhoneLimit(handle: string, phone: { tokens: number; tokens_at: number }, nowMs: number): number | null {
+	// Returns the sends available now. A send may go when it is at least 1.
+	private phoneTokens(phone: { tokens: number; tokens_at: number }, nowMs: number): number {
 		const elapsed = Math.max(0, nowMs - phone.tokens_at) / 1000;
-		const tokens = Math.min(PHONE_BURST, phone.tokens + elapsed * PHONE_REFILL_PER_SECOND);
-		if (tokens < 1) return Math.ceil((1 - tokens) / PHONE_REFILL_PER_SECOND);
-		this.sql.exec("UPDATE phones SET tokens = ?, tokens_at = ? WHERE handle = ?", tokens - 1, nowMs, handle);
-		return null;
+		return Math.min(PHONE_BURST, phone.tokens + elapsed * PHONE_REFILL_PER_SECOND);
 	}
 
 	// Fixed windows for the whole Mac. Returns null when the request may go on.
-	private consumeMacLimit(op: RelayRequest["op"], nowSeconds: number): Reply | null {
+	private consumeMacLimit(op: Exclude<RelayRequest["op"], "info">, nowSeconds: number): Reply | null {
 		const windows =
 			op === "wake" || op === "challenge"
 				? [

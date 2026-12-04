@@ -212,6 +212,20 @@ describe("authentication", () => {
 		expect(google.sent.length).toBe(1);
 	});
 
+	it("sends once when two requests with the same id arrive together", async () => {
+		const phone = await registered();
+		const id = bytes(16);
+		const fields = wakeFields(phone);
+		const replies = await Promise.all([call("wake", fields, { id }), call("wake", fields, { id })]);
+		expect(google.sent.length).toBe(1);
+		const statuses = replies.map((r) => r.status).sort();
+		expect(statuses[0]).toBe(200);
+		// The second one either gets the first reply or is told to ask again.
+		expect([200, 429]).toContain(statuses[1]);
+		expect(await (await call("wake", fields, { id })).json()).toEqual({ result: "sent" });
+		expect(google.sent.length).toBe(1);
+	});
+
 	it("does not let a repeated id carry a different request", async () => {
 		const phone = await registered();
 		const id = bytes(16);

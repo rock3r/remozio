@@ -51,12 +51,28 @@ it("limits each Mac to 30 sends a minute across its phones", async () => {
 	await call("revoke", { phone: other }, { mac: "second" });
 });
 
-it("limits registrations, revocations and info to 60 an hour", async () => {
+it("limits registrations and revocations to 60 an hour, but not info", async () => {
 	for (let i = 0; i < CHANGES_PER_HOUR; i++) expect((await call("revoke", { phone: bytes(32) })).status).toBe(200);
-	const limited = await call("info");
-	expect(limited.status).toBe(429);
+	expect((await call("revoke", { phone: bytes(32) })).status).toBe(429);
+	expect((await call("register", { phone: bytes(32), token: "late" })).status).toBe(429);
+	// info changes nothing, so it still works.
+	expect((await call("info")).status).toBe(200);
 	// Wakes have their own limit.
 	expect(await (await wake(bytes(32))).json()).toEqual({ result: "unknown_phone" });
 	clock.advance(3_600_000);
-	expect((await call("info")).status).toBe(200);
+	expect((await call("revoke", { phone: bytes(32) })).status).toBe(200);
+});
+
+it("does not count a wake that the phone's own limit refuses against the Mac", async () => {
+	const busy = bytes(32);
+	await call("register", { phone: busy, token: "busy" });
+	for (let i = 0; i < PHONE_BURST; i++) expect((await wake(busy)).status).toBe(200);
+	for (let i = 0; i < SENDS_PER_MINUTE; i++) expect((await wake(busy)).status).toBe(429);
+	const phones = Array.from({ length: (SENDS_PER_MINUTE - PHONE_BURST) / PHONE_BURST }, () => bytes(32));
+	for (const phone of phones) await call("register", { phone, token: `token-${phone}` });
+	for (const phone of phones) {
+		for (let i = 0; i < PHONE_BURST; i++) expect((await wake(phone)).status).toBe(200);
+	}
+	expect(google.sent.length).toBe(SENDS_PER_MINUTE);
+	for (const phone of [busy, ...phones]) await call("revoke", { phone });
 });
