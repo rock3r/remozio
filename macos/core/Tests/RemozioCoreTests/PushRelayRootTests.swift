@@ -43,7 +43,8 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
     private func id(_ n: UInt8, _ count: Int = 16) -> Data { Data(repeating: n, count: count) }
     private var limits: CBORLimits { get throws { try .init(maxBytes: 4096, maxDepth: 12, maxItems: 256) } }
 
-    private func journal() throws -> AuthorityJournal {
+    private var contract: RequestContract { get throws { try .init(requestKind: .command, wireVersion: 1, schemaVersion: 1) } }
+    private func journal(enrolled: Bool = false) throws -> AuthorityJournal {
         let limits = try limits
         let contract = try RequestContract(requestKind: .command, wireVersion: 1, schemaVersion: 1)
         let capabilities = try ContractCapabilities(contracts: [contract: [1]])
@@ -53,8 +54,19 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
         let db = try JournalDatabase(lease: ProtectedJournalLease(anchor: fixture.root.path, relativeDirectory: "store", owner: getuid()),
             macID: id(1), accountID: id(2), recordLimits: limits, descriptorLimits: limits, decisionLimits: limits,
             maximumConsumptions: 30, busyMilliseconds: 100, initialize: true)
-        _ = try db.write { try $0.configureApprovalAuthority(capabilities: capabilities, allowedContracts: [contract]) }
+        let revision = try db.write { try $0.configureApprovalAuthority(capabilities: capabilities, allowedContracts: [contract]) }
         let writer = try db.write { try $0.createEpoch(descriptor) }
+        if enrolled {
+            let key = P256.Signing.PrivateKey()
+            let enrollment = try StoredApprovalEnrollment(epoch: id(9), notificationTag: id(33, 32),
+                identityPublicKey: P256.Signing.PrivateKey().publicKey.x963Representation,
+                approval: ApprovalEnrollment(phoneID: id(5), active: true, capabilities: capabilities, keys: [
+                    EnrolledApprovalKey(id: id(6), keyClass: .biometric, publicKey: key.publicKey.x963Representation),
+                    EnrolledApprovalKey(id: id(7), keyClass: .decision, publicKey: P256.Signing.PrivateKey().publicKey.x963Representation),
+                ]))
+            _ = try db.write { try $0.addApprovalEnrollment(enrollment, expectedTrustRevision: revision,
+                eventID: id(30), receiptTimeMs: nil, writer: writer, expectedAuditHead: 0) }
+        }
         let requests = try ApprovalRequestCoordinator(database: db, writer: writer, clockEpoch: clock.epoch,
             maximumRequests: 8, maximumRetainedBytes: 32768, requestLimits: limits, captureLimits: limits,
             decisionLimits: limits, signingLimits: limits, auditLimits: limits)
@@ -227,6 +239,33 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try relay.control(.set("http://other.example.com")).status, .invalidURL)
         XCTAssertEqual(try relay.control(.read).endpoint, "https://other.example.com", "A refused URL changes nothing")
         XCTAssertEqual(try relay.control(.clear).status, .notConfigured)
+    }
+
+    func testAnOpenRequestWakesTheActivePhoneOnce() throws {
+        let journal = try journal(enrolled: true), relay = relay(journal)
+        try relay.start(); defer { relay.close() }
+        try ready(journal, relay)
+        try offer(journal, phone: 5)
+        let stored = try candidate(phone: 5)
+        try journal.withRequests { owner in
+            try owner.updatePushRelay { _ = try $0.advance(phoneID: id(5), candidate: stored, from: .register, to: .active) }
+        }
+        let moment = clock.now()
+        let draft = try ApprovalRequestDraft(contract: contract, requiredFeatures: [1], capture: Data([0xa0]),
+            actions: [.init(choice: .execute, scope: .currentRequest), .init(choice: .decline, scope: .currentRequest)],
+            firstObservedAt: moment, deadlineMilliseconds: moment.milliseconds + 30_000,
+            createdUnixMilliseconds: 1000, expiresUnixMilliseconds: 1100)
+        _ = try journal.withRequests { try $0.admitFixture(draft, now: moment, receiptTimeMs: nil) }
+        try relay.reconcile()
+        let wake = try XCTUnwrap(relay.work().items.first)
+        XCTAssertEqual(wake.request.operation, .wake)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: wake.request.body) as? [String: Any])
+        XCTAssertEqual(body["phone"] as? String, PushRelayBase64URL.encode(PushRelayJournal.handle(phoneID: id(5), enrollmentEpoch: id(9))))
+        XCTAssertEqual(body["enrollment"] as? String, PushRelayBase64URL.encode(id(33, 32)))
+        XCTAssertEqual(body["ttl"] as? Int, 30)
+        try relay.result(reply(wake, 200, #"{"result":"sent"}"#))
+        try relay.reconcile()
+        XCTAssertEqual(try relay.work().items, [], "One request wakes the phone once")
     }
 
     func testAMacHasAtMostSixteenPhones() throws {
