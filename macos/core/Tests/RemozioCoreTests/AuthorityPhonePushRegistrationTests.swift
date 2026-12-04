@@ -147,4 +147,99 @@ final class AuthorityPhonePushRegistrationTests: XCTestCase {
         XCTAssertNotEqual(metadata.relaySenderID, h.registration.gatewayID)
         XCTAssertEqual(metadata.macID, h.registration.macID)
     }
+
+    // MARK: Relay registration security
+
+    private func checkedRelay(_ h: Harness) throws -> PushRelayRegistration {
+        let endpoint = try PushRelayEndpoint("https://relay.example.com")
+        try h.owner.updatePushRelay {
+            _ = try $0.setEndpoint(endpoint)
+            try $0.recordInfo(endpoint: endpoint, projectID: "project", packageName: "dev.sebastiano.remozio.android")
+        }
+        return unchecked(h)
+    }
+    private func unchecked(_ h: Harness) -> PushRelayRegistration {
+        PushRelayRegistration(identity: try! PushRelayBindingIdentity(ownerID: h.registration.ownerID, macID: h.registration.macID,
+            accountID: h.registration.accountID, relaySenderID: pushID(77), lifecycleEpoch: h.registration.lifecycleEpoch))
+    }
+    private func send(_ h: Harness, _ provider: PushRelayRegistration, _ frame: PhonePushRegistrationFrame,
+                      binding: AuthorityPeerBinding? = nil, wall: UInt64 = 1000,
+                      validate: (JournalTransaction) throws -> Void = { _ in }) throws -> PhonePushRegistrationFrame {
+        try h.owner.pushRelayRegistration(frame, binding: binding ?? h.binding, provider: provider,
+            now: .init(epoch: h.clock, milliseconds: 100), wall: wall, validateTransport: validate)
+    }
+    private func outcome(_ reply: PhonePushRegistrationFrame) -> PhonePushRegistrationOutcome? {
+        if case .outcome(_, let outcome) = reply { return outcome }; return nil
+    }
+    private func stored(_ h: Harness) throws -> PushRelayPhone? { try h.owner.pushRelaySnapshot().phones.first }
+    private func storedCandidate(_ h: Harness) throws -> GatewayTokenCandidate {
+        try GatewayTokenCandidate.decode(XCTUnwrap(stored(h)).candidate, limits: CBORLimits(maxBytes: 4096, maxDepth: 8, maxItems: 128))
+    }
+    private func challengeSent(_ h: Harness) throws {
+        let phone = try XCTUnwrap(stored(h))
+        try h.owner.updatePushRelay { _ = try $0.advance(phoneID: phone.phoneID, candidate: phone.candidate, from: .register, to: .challenge) }
+    }
+    private func proof(_ binding: GatewayTokenBinding) -> PhonePushRegistrationFrame {
+        .proof(correlationID: pushID(51), proof: GatewayTokenProof(binding: binding))
+    }
+
+    func testRelayOfferNeedsACheckedRelayAndItsFirebaseProject() throws {
+        let h = try Harness()
+        XCTAssertEqual(outcome(try send(h, unchecked(h), h.offer())), .unavailable, "No token is taken before Check confirms the relay")
+        let provider = try checkedRelay(h)
+        XCTAssertEqual(outcome(try send(h, provider, h.offer(project: "other-project"))), .incompatible)
+        let long = try PhonePushRegistrationFrame.offer(correlationID: pushID(50), offer: PhonePushTokenOffer(
+            token: String(repeating: "t", count: PushRelayFields.maximumTokenBytes + 1), projectID: "project", senderID: "123",
+            packageName: "dev.sebastiano.remozio.android"))
+        XCTAssertEqual(outcome(try send(h, provider, long)), .incompatible)
+        XCTAssertNil(try stored(h), "A refused offer stores no token")
+        try h.assertCheckpoint()
+    }
+
+    func testStaleBindingForeignScopeAndRejectedTransportStoreNothing() throws {
+        let h = try Harness(), provider = try checkedRelay(h)
+        let stale = try AuthorityPeerBinding(scope: h.binding.scope, transportPublicKey: h.binding.transportPublicKey, revision: UUID())
+        XCTAssertThrowsError(try send(h, provider, h.offer(), binding: stale), "A binding from an older trust revision is refused")
+        let scope = h.binding.scope
+        let foreign = try AuthorityPeerBinding(scope: ChannelScope(macID: pushID(99), accountID: scope.accountID, phoneID: scope.phoneID,
+            enrollmentEpoch: scope.enrollmentEpoch), transportPublicKey: h.binding.transportPublicKey, revision: h.binding.revision)
+        XCTAssertThrowsError(try send(h, provider, h.offer(), binding: foreign), "A binding for another Mac is refused")
+        XCTAssertThrowsError(try send(h, provider, h.offer(), validate: { _ in throw Failure.injected }),
+            "A Transport that fails validation cannot store a token")
+        XCTAssertNil(try stored(h))
+        try h.assertCheckpoint()
+    }
+
+    func testProofMustMatchTheStoredCandidateBeforeItExpires() throws {
+        let h = try Harness(enrollmentCount: 2), provider = try checkedRelay(h)
+        _ = try prepared(send(h, provider, h.offer()))
+        let candidate = try storedCandidate(h), good = candidate.binding
+        XCTAssertThrowsError(try send(h, provider, proof(good)), "No proof is taken before the relay sent the challenge")
+        try challengeSent(h)
+        let forged = try GatewayTokenBinding(ownerID: good.ownerID, macID: good.macID, accountID: good.accountID,
+            relaySenderID: good.relaySenderID, lifecycleEpoch: good.lifecycleEpoch, phoneID: good.phoneID,
+            enrollmentEpoch: good.enrollmentEpoch, candidateID: good.candidateID, tokenDigest: good.tokenDigest,
+            challenge: Data(repeating: 0, count: 32), enrollmentTag: good.enrollmentTag)
+        XCTAssertThrowsError(try send(h, provider, proof(forged)), "A proof without the delivered challenge is refused")
+        XCTAssertThrowsError(try send(h, provider, proof(good), binding: h.bindings[1]), "Another phone cannot prove this candidate")
+        XCTAssertThrowsError(try send(h, provider, proof(good), wall: candidate.expiresAtUnixMillis), "An expired candidate is refused")
+        XCTAssertEqual(try stored(h)?.state, .challenge)
+        XCTAssertEqual(outcome(try send(h, provider, proof(good))), .proofCommitted)
+        XCTAssertEqual(try stored(h)?.state, .active)
+        XCTAssertThrowsError(try send(h, provider, proof(good)), "A replayed proof does not activate the phone again")
+        XCTAssertEqual(try stored(h)?.state, .active)
+        try h.assertCheckpoint()
+    }
+
+    func testCheckpointFailureWithholdsTheProofOutcome() throws {
+        let h = try Harness(), provider = try checkedRelay(h)
+        _ = try prepared(send(h, provider, h.offer()))
+        try challengeSent(h)
+        let good = try storedCandidate(h).binding
+        try h.failCheckpoint(finalize: false)
+        XCTAssertThrowsError(try send(h, provider, proof(good)), "No outcome is returned when the checkpoint fails")
+        XCTAssertThrowsError(try stored(h), "A failed checkpoint retires the owner")
+        let state = try h.db.read { try $0.withPushRelay { try $0?.phone(pushID(5)) }?.state }
+        XCTAssertEqual(state, .challenge, "The phone does not become a wake target without a checkpoint")
+    }
 }
