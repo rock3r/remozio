@@ -175,7 +175,7 @@ final class GatewayDeliveryCoordinatorTests: XCTestCase, @unchecked Sendable {
         func admit(_ coordinator: GatewayDeliveryCoordinator, n: UInt8 = 1, expires: UInt64 = 11_000, phone: UInt8 = 6,
                    token: String = "synthetic", phoneEpoch: UInt8 = 7) async throws {
             let limits = try CBORLimits(maxBytes: 2048, maxDepth: 8, maxItems: 128)
-            let candidate = try GatewayTokenCandidate(binding: GatewayTokenBinding(ownerID: id(1), macID: id(2), accountID: id(3), gatewayID: id(4),
+            let candidate = try GatewayTokenCandidate(binding: GatewayTokenBinding(ownerID: id(1), macID: id(2), accountID: id(3), relaySenderID: id(4),
                 lifecycleEpoch: id(5), phoneID: id(phone), enrollmentEpoch: id(phoneEpoch), candidateID: id(n), tokenDigest: Data(SHA256.hash(data: Data(token.utf8))),
                 challenge: id(n, 32), enrollmentTag: id(phone, 32)), revision: UInt64(n), operationID: id(n), issuedAtUnixMillis: 1000, expiresAtUnixMillis: expires)
             let payload = try candidate.encode(limits: limits)
@@ -186,7 +186,7 @@ final class GatewayDeliveryCoordinatorTests: XCTestCase, @unchecked Sendable {
         func activate(_ coordinator: GatewayDeliveryCoordinator, n: UInt8 = 1, phone: UInt8 = 6,
                       token: String = "synthetic", phoneEpoch: UInt8 = 7) async throws {
             let limits = try CBORLimits(maxBytes: 2048, maxDepth: 8, maxItems: 128)
-            let binding = try GatewayTokenBinding(ownerID: id(1), macID: id(2), accountID: id(3), gatewayID: id(4),
+            let binding = try GatewayTokenBinding(ownerID: id(1), macID: id(2), accountID: id(3), relaySenderID: id(4),
                 lifecycleEpoch: id(5), phoneID: id(phone), enrollmentEpoch: id(phoneEpoch), candidateID: id(n),
                 tokenDigest: Data(SHA256.hash(data: Data(token.utf8))), challenge: id(n, 32), enrollmentTag: id(phone, 32))
             let value = try GatewayMappingActivation(binding: binding, revision: UInt64(n) + 1, operationID: id(n + 100),
@@ -649,7 +649,7 @@ final class GatewayDeliveryCoordinatorTests: XCTestCase, @unchecked Sendable {
             observedAtMilliseconds: 100, leaseDeadlineMilliseconds: 200, enrollments: [fixture.enrollment()],
             active: true, phoneRouting: true)
         try await coordinator.synchronizeHost(snapshot, lease: lease)
-        let binding = try GatewayTokenBinding(ownerID: id(1), macID: id(2), accountID: id(3), gatewayID: id(4),
+        let binding = try GatewayTokenBinding(ownerID: id(1), macID: id(2), accountID: id(3), relaySenderID: id(4),
             lifecycleEpoch: id(5), phoneID: id(6), enrollmentEpoch: id(7), candidateID: id(8),
             tokenDigest: id(9, 32), challenge: id(10, 32), enrollmentTag: id(6, 32))
         let key = P256.Signing.PrivateKey()

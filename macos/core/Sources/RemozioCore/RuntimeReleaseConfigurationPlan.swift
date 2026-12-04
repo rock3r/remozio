@@ -177,7 +177,7 @@ struct RuntimeReleaseConfigurationPlan: Sendable, CustomStringConvertible, Custo
               command.macID == services.macID, command.accountID == services.accountID, command.callerUID == services.ownerUID,
               let transportClaim = services.claims.first(where: { $0.role == .transport }),
               let gatewayClaim = services.claims.first(where: { $0.role == .gateway }),
-              request.authorityPublicKey == services.authorityPublicKey, wake.registration == reference.gateway,
+              request.authorityPublicKey == services.authorityPublicKey, wake.registration == reference.gateway, wake.relaySenderID == reference.services.relaySenderID,
               request.keyRecordPath == paths.authorityDirectory + "/Key/" + AuthorityKeyProvisioning.recordFileName,
               service.serviceName == paths.authorityService,
               service.auditVersions == Set(reference.auditDeliveryVersion.map { [$0] } ?? []),
@@ -223,7 +223,7 @@ struct RuntimeReleaseConfigurationPlan: Sendable, CustomStringConvertible, Custo
         let request = try AuthorityRequestStartupConfiguration(service: service, keyRecordPath: r.keyRecordPath,
             authorityPublicKey: r.authorityPublicKey, maintenanceIntervalMilliseconds: r.maintenanceIntervalMilliseconds)
         let wake = try AuthorityWakeStartupConfiguration(request: request, registration: w.registration,
-            gatewayServiceName: w.gatewayServiceName, gatewayUID: w.gatewayPolicy.expectedUserID, teamID: g.teamID,
+            relaySenderID: w.relaySenderID, gatewayServiceName: w.gatewayServiceName, gatewayUID: w.gatewayPolicy.expectedUserID, teamID: g.teamID,
             gatewayIdentifier: g.identifier, gatewayHashes: [g.codeDirectoryHash], leaseMilliseconds: w.leaseMilliseconds,
             pollMilliseconds: w.pollMilliseconds, timeoutMilliseconds: w.timeoutMilliseconds, phonePush: w.phonePush)
         let presence = try AuthorityPresenceStartupConfiguration(wake: wake, ownerUID: p.presence.ownerUID,

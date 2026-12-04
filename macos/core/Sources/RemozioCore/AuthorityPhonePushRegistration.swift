@@ -202,7 +202,7 @@ public struct AuthorityPhonePushRegistration: Sendable {
             let b = proof.binding
             guard b.macID == scope.macID, b.accountID == scope.accountID, b.phoneID == scope.phoneID,
                   b.enrollmentEpoch == scope.enrollmentEpoch, b.ownerID == r.ownerID,
-                  b.gatewayID == r.gatewayID, b.lifecycleEpoch == r.lifecycleEpoch else { throw GatewayAuthorityError.wrongScope }
+                  b.relaySenderID == r.gatewayID, b.lifecycleEpoch == r.lifecycleEpoch else { throw GatewayAuthorityError.wrongScope }
             _ = try tx.consumeGatewayProof(canonicalProof: proof.encode(limits: limits), authenticatedPhoneID: scope.phoneID,
                 authenticatedEnrollmentEpoch: scope.enrollmentEpoch, registration: r, registrationActive: true,
                 expectedTrustRevision: binding.revision, expectedHead: revision, nowUnixMillis: wall, now: now,

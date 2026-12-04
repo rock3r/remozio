@@ -165,6 +165,21 @@ final class AuthorityPhonePushRegistrationTests: XCTestCase {
         return try queryOwner.accept(GatewayMappingStateReply(canonicalPayload: payload,
             signature: key.signature(for: GatewayMappingStateWire.signingInput(payload)).rawRepresentation), now: now)
     }
+    func testRelayRegistrationBindsTheTokenToTheInstallationRelaySenderID() throws {
+        let h = try Harness()
+        let endpoint = try PushRelayEndpoint("https://relay.example.com")
+        try h.owner.updatePushRelay {
+            _ = try $0.setEndpoint(endpoint)
+            try $0.recordInfo(endpoint: endpoint, projectID: "project", packageName: "dev.sebastiano.remozio.android")
+        }
+        let provider = PushRelayRegistration(registration: h.registration, relaySenderID: pushID(77))
+        let metadata = try prepared(h.owner.pushRelayRegistration(h.offer(), binding: h.binding, provider: provider,
+            now: .init(epoch: h.clock, milliseconds: 100), wall: 1000, validateTransport: { _ in }))
+        XCTAssertEqual(metadata.relaySenderID, pushID(77), "The phone proves the installation's relay sender ID")
+        XCTAssertNotEqual(metadata.relaySenderID, h.registration.gatewayID)
+        XCTAssertEqual(metadata.macID, h.registration.macID)
+    }
+
     func testMissingMappingRepairRequiresFreshProofAndPreservesPairing() throws {
         let h = try Harness(), old = try h.candidate(prepared(h.exchange(h.offer())))
         _ = try h.exchange(proof(old), time: 110)

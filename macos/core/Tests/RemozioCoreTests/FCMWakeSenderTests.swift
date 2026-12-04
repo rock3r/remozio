@@ -9,14 +9,14 @@ final class FCMWakeSenderTests: XCTestCase, @unchecked Sendable {
     private func verifiedProbeCandidate() throws -> VerifiedGatewayCandidate {
         let key = P256.Signing.PrivateKey(), limits = try CBORLimits(maxBytes: 2048, maxDepth: 8, maxItems: 128)
         func id(_ n: UInt8, _ count: Int = 16) -> Data { Data(repeating: n, count: count) }
-        let binding = try GatewayTokenBinding(ownerID: id(1), macID: id(2), accountID: id(3), gatewayID: id(4), lifecycleEpoch: id(5),
+        let binding = try GatewayTokenBinding(ownerID: id(1), macID: id(2), accountID: id(3), relaySenderID: id(4), lifecycleEpoch: id(5),
             phoneID: id(6), enrollmentEpoch: id(7), candidateID: id(8), tokenDigest: Data(SHA256.hash(data: Data("synthetic-registration".utf8))),
             challenge: id(9, 32), enrollmentTag: id(10, 32))
         let candidate = try GatewayTokenCandidate(binding: binding, revision: 1, operationID: id(11), issuedAtUnixMillis: 1_000_000, expiresAtUnixMillis: 1_060_000)
         let payload = try candidate.encode(limits: limits)
         let input = try GatewayTokenCandidateSigningInput.make(wireVersion: 1, canonicalPayload: payload, payloadLimits: limits, inputLimits: limits)
         let trust = try GatewayCandidateTrust(ownerID: binding.ownerID, macID: binding.macID, accountID: binding.accountID,
-            gatewayID: binding.gatewayID, lifecycleEpoch: binding.lifecycleEpoch, rootPublicKey: key.publicKey.x963Representation,
+            gatewayID: binding.relaySenderID, lifecycleEpoch: binding.lifecycleEpoch, rootPublicKey: key.publicKey.x963Representation,
             active: true, revision: UUID(), appliedControlRevision: 0,
             enrollment: GatewayPhoneEnrollment(phoneID: binding.phoneID, epoch: binding.enrollmentEpoch, tag: binding.enrollmentTag, active: true))
         return try GatewayCandidateVerifier.verify(canonicalCandidate: payload, signature: key.signature(for: input).rawRepresentation,

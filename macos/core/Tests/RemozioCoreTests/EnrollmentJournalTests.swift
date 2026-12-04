@@ -1199,7 +1199,7 @@ final class EnrollmentJournalTests: XCTestCase {
                                tag: UInt8 = 5, operation: UInt8 = 90, registration: GatewayRegistrationIdentity? = nil) throws -> (Data, Data) {
         let r = try registration ?? identity()
         let binding = try GatewayTokenBinding(ownerID: r.ownerID, macID: r.macID, accountID: r.accountID,
-            gatewayID: r.gatewayID, lifecycleEpoch: r.lifecycleEpoch, phoneID: id(phone), enrollmentEpoch: id(epoch),
+            relaySenderID: r.gatewayID, lifecycleEpoch: r.lifecycleEpoch, phoneID: id(phone), enrollmentEpoch: id(epoch),
             candidateID: id(91), tokenDigest: id(92, count: 32), challenge: id(93, count: 32), enrollmentTag: id(tag, count: 32))
         switch kind {
         case .candidate:
