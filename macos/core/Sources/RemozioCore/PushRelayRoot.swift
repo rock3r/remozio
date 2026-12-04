@@ -19,7 +19,7 @@ public enum PushRelayStatus: Equatable, Sendable {
 ///
 /// Durable state (the relay URL, phone tokens, registration progress and pending removals) is in the journal.
 /// The queue itself is rebuilt from that state, except one-shot wakes, which only matter while their request is open.
-final class PushRelayRoot: @unchecked Sendable {
+public final class PushRelayRoot: @unchecked Sendable {
     static let maximumBatch = 8
     static let leaseMilliseconds: UInt64 = 30_000
     static let failureBackoffMilliseconds: UInt64 = 60_000

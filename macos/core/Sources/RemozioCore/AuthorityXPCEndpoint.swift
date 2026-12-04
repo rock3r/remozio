@@ -44,6 +44,8 @@ public final class AuthorityXPCEndpoint: NSObject, TransportAuthorityXPCProtocol
     private let pushRecovery: (@Sendable (AuthorityPeerBinding, PhonePushRecoveryFrame) throws -> PhonePushRecoveryFrame)?
     private let pushRegistration: (@Sendable (AuthorityPeerBinding, PhonePushRegistrationFrame) throws -> PhonePushRegistrationFrame)?
     private let wakeHints: (@Sendable () throws -> AuthorityWakeHints)?
+    private let pushRelay: PushRelayRoot?
+    private var pushRelayReady = false
     private var routingReady = false
     private var updateSchedulingReady = false
     private var auditReady = false
@@ -82,7 +84,7 @@ public final class AuthorityXPCEndpoint: NSObject, TransportAuthorityXPCProtocol
          phoneAudit: (@Sendable (AuthorityPeerBinding, PhoneAuditFrame) throws -> PhoneAuditFrame)? = nil,
          phoneRouting: (@Sendable (AuthorityPeerBinding, PhoneRoutingFrame) throws -> PhoneRoutingFrame)? = nil,
          phoneUpdateScheduling: (@Sendable (AuthorityPeerBinding, PhoneUpdateSchedulingFrame) throws -> PhoneUpdateSchedulingFrame)? = nil,
-         wakeHints: (@Sendable () throws -> AuthorityWakeHints)? = nil) throws {
+         wakeHints: (@Sendable () throws -> AuthorityWakeHints)? = nil, pushRelay: PushRelayRoot? = nil) throws {
         guard peerPolicy.expectedUserID != 0, macID.count == 16, accountID.count == 16 else { throw AuthorityXPCEndpointError.invalidConfiguration }
         _ = try peerPolicy.verifyCredentials(connection)
         let invocation = XPCInvocationGuard(connection: connection, policy: peerPolicy)
@@ -90,7 +92,7 @@ public final class AuthorityXPCEndpoint: NSObject, TransportAuthorityXPCProtocol
             verify: { _ = try invocation.verifyInvocation() },
             verifyProofPeer: { try invocation.verifyInvocation() }, verifyHandshakePolicy: verifyHandshakePolicy, invalidate: { [weak connection] in connection?.invalidate(); onClose() }, onHandshake: onHandshake,
             snapshot: snapshot, validate: validate, requestFrame: requestFrame, pendingRequestIDs: pendingRequestIDs,
-            exchangeRequest: exchangeRequest, recordPhoneRepairNotice: recordPhoneRepairNotice, pairingReceipt: pairingReceipt, pairingLookup: pairingLookup, pairingLookupBudget: pairingLookupBudget, phonePushRegistration: phonePushRegistration, phonePushRecovery: phonePushRecovery, phoneAudit: phoneAudit, phoneRouting: phoneRouting, phoneUpdateScheduling: phoneUpdateScheduling, wakeHints: wakeHints)
+            exchangeRequest: exchangeRequest, recordPhoneRepairNotice: recordPhoneRepairNotice, pairingReceipt: pairingReceipt, pairingLookup: pairingLookup, pairingLookupBudget: pairingLookupBudget, phonePushRegistration: phonePushRegistration, phonePushRecovery: phonePushRecovery, phoneAudit: phoneAudit, phoneRouting: phoneRouting, phoneUpdateScheduling: phoneUpdateScheduling, wakeHints: wakeHints, pushRelay: pushRelay)
         peerPolicy.configure(connection)
         connection.exportedInterface = NSXPCInterface(with: TransportAuthorityXPCProtocol.self)
         connection.exportedObject = self
@@ -116,7 +118,7 @@ public final class AuthorityXPCEndpoint: NSObject, TransportAuthorityXPCProtocol
          phoneAudit: (@Sendable (AuthorityPeerBinding, PhoneAuditFrame) throws -> PhoneAuditFrame)? = nil,
          phoneRouting: (@Sendable (AuthorityPeerBinding, PhoneRoutingFrame) throws -> PhoneRoutingFrame)? = nil,
          phoneUpdateScheduling: (@Sendable (AuthorityPeerBinding, PhoneUpdateSchedulingFrame) throws -> PhoneUpdateSchedulingFrame)? = nil,
-         wakeHints: (@Sendable () throws -> AuthorityWakeHints)? = nil) {
+         wakeHints: (@Sendable () throws -> AuthorityWakeHints)? = nil, pushRelay: PushRelayRoot? = nil) {
         self.activityJournal = activityJournal
         self.pairingProofs = pairingProofs
         self.verifyProofPeer = verifyProofPeer
@@ -125,7 +127,7 @@ public final class AuthorityXPCEndpoint: NSObject, TransportAuthorityXPCProtocol
         self.macID = macID; self.accountID = accountID; self.budget = budget
         self.verify = verify; self.verifyHandshakePolicy = verifyHandshakePolicy; self.invalidate = invalidate; self.onHandshake = onHandshake; self.snapshot = snapshot; self.validate = validate; self.frame = requestFrame; self.pendingRequests = pendingRequestIDs; self.exchange = exchangeRequest
         self.phoneRepairNotice = recordPhoneRepairNotice
-        self.wakeHints = wakeHints; self.receipt = pairingReceipt; self.pushRegistration = phonePushRegistration; self.pushRecovery = phonePushRecovery; self.auditExchange = phoneAudit; self.routingExchange = phoneRouting; self.updateSchedulingExchange = phoneUpdateScheduling
+        self.wakeHints = wakeHints; self.pushRelay = pushRelay; self.receipt = pairingReceipt; self.pushRegistration = phonePushRegistration; self.pushRecovery = phonePushRecovery; self.auditExchange = phoneAudit; self.routingExchange = phoneRouting; self.updateSchedulingExchange = phoneUpdateScheduling
     }
     deinit {
         pairingProofBootstrap.close()
@@ -490,6 +492,42 @@ public final class AuthorityXPCEndpoint: NSObject, TransportAuthorityXPCProtocol
             defer { completed.activity?.close() }
             send { reply(completed.value) }
         } catch { close(); reply(nil) }
+    }
+    /// Push relay forwarding. Transport negotiates it on its own connection, like wake hints.
+    public func pushRelayVersion(reply: @escaping @Sendable (UInt64) -> Void) {
+        do {
+            let completed = try work {
+                try verifyHandshakePolicy()
+                let supported = pushRelay != nil
+                lock.withLock { pushRelayReady = supported }
+                return supported ? UInt64(1) : UInt64(0)
+            }
+            defer { completed.activity?.close() }
+            send { reply(completed.value) }
+        } catch { close(); reply(0) }
+    }
+    public func pushRelayWork(reply: @escaping @Sendable (Data?) -> Void) {
+        do {
+            let completed = try work {
+                try verifyHandshakePolicy()
+                guard lock.withLock({ pushRelayReady }), let pushRelay else { throw AuthorityXPCEndpointError.unavailable }
+                return try pushRelay.work().encode()
+            }
+            defer { completed.activity?.close() }
+            send { reply(completed.value) }
+        } catch { close(); reply(nil) }
+    }
+    public func pushRelayResult(_ result: Data, reply: @escaping @Sendable (Bool) -> Void) {
+        do {
+            let completed = try work {
+                try verifyHandshakePolicy()
+                guard lock.withLock({ pushRelayReady }), let pushRelay else { throw AuthorityXPCEndpointError.unavailable }
+                try pushRelay.result(PushRelayWorkResult.decode(result))
+                return true
+            }
+            defer { completed.activity?.close() }
+            send { reply(completed.value) }
+        } catch { close(); reply(false) }
     }
     public func exchangeRequest(_ binding: Data, query: Data, reply: @escaping @Sendable (Data?) -> Void) {
         do {
