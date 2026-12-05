@@ -1,6 +1,60 @@
 import Darwin
 import Foundation
+import OSLog
 import RemozioProtocol
+
+enum PushRelaySettingsDiagnostic: String {
+    case configurationMissing = "configuration_missing"
+    case configurationAccessDenied = "configuration_access_denied"
+    case configurationUntrusted = "configuration_untrusted"
+    case configurationReadFailed = "configuration_read_failed"
+    case configurationInvalid = "configuration_invalid"
+    case requestInvalid = "request_invalid"
+    case connectionFailed = "connection_failed"
+    case connectionInterrupted = "connection_interrupted"
+    case connectionInvalidated = "connection_invalidated"
+    case connectionTimedOut = "connection_timed_out"
+    case replyPeerRejected = "reply_peer_rejected"
+    case replyMissing = "reply_missing"
+    case replyInvalid = "reply_invalid"
+    case authorityKeyUnavailable = "authority_key_unavailable"
+    case authorityEndpointUnavailable = "authority_endpoint_unavailable"
+    case authorityCallerRejected = "authority_caller_rejected"
+    case authorityBusy = "authority_busy"
+    case authorityRequestInvalid = "authority_request_invalid"
+    case authorityControlFailed = "authority_control_failed"
+
+    private static let logger = Logger(subsystem: "dev.sebastiano.remozio", category: "push-relay-settings")
+
+    func record() {
+        Self.logger.error("push_relay_settings_failed reason=\(rawValue, privacy: .public)")
+    }
+
+    static func recordUnconfiguredEndpoint() {
+        logger.notice("push_relay_settings_startup reason=authority_endpoint_not_configured")
+    }
+
+    static func configurationFailure(_ error: any Error) -> Self {
+        switch error {
+        case JournalLeaseError.system(ENOENT): .configurationMissing
+        case JournalLeaseError.system(EACCES), JournalLeaseError.system(EPERM): .configurationAccessDenied
+        case JournalLeaseError.unsafeMetadata, JournalLeaseError.identityChanged: .configurationUntrusted
+        case JournalLeaseError.system: .configurationReadFailed
+        default: .configurationInvalid
+        }
+    }
+
+    static func transportFailure(_ error: any Error) -> Self {
+        let failure = error as NSError
+        guard failure.domain == NSCocoaErrorDomain else { return .connectionFailed }
+        switch CocoaError.Code(rawValue: failure.code) {
+        case .xpcConnectionInterrupted: return .connectionInterrupted
+        case .xpcConnectionInvalid: return .connectionInvalidated
+        case .xpcConnectionReplyInvalid: return .replyInvalid
+        default: return .connectionFailed
+        }
+    }
+}
 
 /// The owner's push relay settings call from the app to Root.
 /// The XPC peer policy proves that the caller is the owner's signed app. No administrator prompt is needed:
@@ -116,18 +170,32 @@ extension PushRelayRoot {
 final class PushRelayControlEndpoint: @unchecked Sendable {
     private let relay: PushRelayRoot
     private let verify: () throws -> Void
+    private let reportFailure: @Sendable (PushRelaySettingsDiagnostic) -> Void
     private let lock = NSLock()
     private var busy = false
 
-    init(relay: PushRelayRoot, verify: @escaping () throws -> Void) { self.relay = relay; self.verify = verify }
+    init(relay: PushRelayRoot, verify: @escaping () throws -> Void,
+         reportFailure: @escaping @Sendable (PushRelaySettingsDiagnostic) -> Void = { $0.record() }) {
+        self.relay = relay
+        self.verify = verify
+        self.reportFailure = reportFailure
+    }
 
     func pushRelayControl(_ payload: Data, reply: @escaping @Sendable (Data?) -> Void) {
+        var diagnostic = PushRelaySettingsDiagnostic.authorityCallerRejected
         do {
             try verify()
+            diagnostic = .authorityBusy
             try lock.withLock { guard !busy else { throw AuthorityPresenceIPCError.unavailable }; busy = true }
             defer { lock.withLock { busy = false } }
-            reply(try relay.control(PushRelayControlRequest.decode(payload)).encode())
-        } catch { reply(nil) }
+            diagnostic = .authorityRequestInvalid
+            let request = try PushRelayControlRequest.decode(payload)
+            diagnostic = .authorityControlFailed
+            reply(try relay.control(request).encode())
+        } catch {
+            reportFailure(diagnostic)
+            reply(nil)
+        }
     }
 }
 
@@ -140,11 +208,22 @@ public struct PushRelaySettingsClient: Sendable {
     public init(configuration: AuthorityPresenceClientConfiguration) { self.configuration = configuration }
 
     public static func forCurrentAccount() throws -> PushRelaySettingsClient {
-        try PushRelaySettingsClient(configuration: .load(path: "/Library/Application Support/Remozio/presence-client-\(getuid()).cbor"))
+        let file = AdministrativeSetupPublication.File.presenceClient(ownerUID: getuid()).name
+        do {
+            return try PushRelaySettingsClient(configuration: .load(path: RuntimePreparationPaths.sharedDirectory + "/" + file))
+        } catch {
+            PushRelaySettingsDiagnostic.configurationFailure(error).record()
+            throw error
+        }
     }
 
     public func call(_ request: PushRelayControlRequest) async throws -> PushRelayControlReply {
-        let payload = try request.encode()
+        let payload: Data
+        do { payload = try request.encode() }
+        catch {
+            PushRelaySettingsDiagnostic.requestInvalid.record()
+            throw error
+        }
         let policy = configuration.rootPolicy
         let box = ConnectionBox(NSXPCConnection(machServiceName: configuration.serviceName, options: .privileged))
         let connection = box.connection
@@ -156,20 +235,29 @@ public struct PushRelaySettingsClient: Sendable {
         let bytes: Data = try await withCheckedThrowingContinuation { continuation in
             let once = OnceContinuation(continuation)
             DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(Int(timeout))) {
-                once.resume(throwing: PushRelaySettingsClientError.timedOut)
+                once.resume(throwing: PushRelaySettingsClientError.timedOut, diagnostic: .connectionTimedOut)
             }
-            guard let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
-                once.resume(throwing: PushRelaySettingsClientError.unavailable)
-            }) as? any AuthorityAppXPCProtocol else { once.resume(throwing: PushRelaySettingsClientError.unavailable); return }
+            guard let proxy = connection.remoteObjectProxyWithErrorHandler({ error in
+                once.resume(throwing: PushRelaySettingsClientError.unavailable, diagnostic: .transportFailure(error))
+            }) as? any AuthorityAppXPCProtocol else {
+                once.resume(throwing: PushRelaySettingsClientError.unavailable, diagnostic: .connectionFailed)
+                return
+            }
             proxy.pushRelayControl(payload) { reply in
-                do {
-                    _ = try policy.verifyCredentials(box.connection)
-                    guard let reply else { throw PushRelaySettingsClientError.unavailable }
-                    once.resume(returning: reply)
-                } catch { once.resume(throwing: error) }
+                do { _ = try policy.verifyCredentials(box.connection) }
+                catch { once.resume(throwing: error, diagnostic: .replyPeerRejected); return }
+                guard let reply else {
+                    once.resume(throwing: PushRelaySettingsClientError.unavailable, diagnostic: .replyMissing)
+                    return
+                }
+                once.resume(returning: reply)
             }
         }
-        return try PushRelayControlReply.decode(bytes)
+        do { return try PushRelayControlReply.decode(bytes) }
+        catch {
+            PushRelaySettingsDiagnostic.replyInvalid.record()
+            throw error
+        }
     }
 }
 
@@ -183,6 +271,10 @@ private final class OnceContinuation: @unchecked Sendable {
     private var continuation: CheckedContinuation<Data, any Error>?
     init(_ continuation: CheckedContinuation<Data, any Error>) { self.continuation = continuation }
     func resume(returning value: Data) { take()?.resume(returning: value) }
-    func resume(throwing error: any Error) { take()?.resume(throwing: error) }
+    func resume(throwing error: any Error, diagnostic: PushRelaySettingsDiagnostic) {
+        guard let continuation = take() else { return }
+        diagnostic.record()
+        continuation.resume(throwing: error)
+    }
     private func take() -> CheckedContinuation<Data, any Error>? { lock.withLock { defer { continuation = nil }; return continuation } }
 }

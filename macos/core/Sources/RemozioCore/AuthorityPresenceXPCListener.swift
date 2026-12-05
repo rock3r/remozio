@@ -95,6 +95,9 @@ public final class AuthorityPresenceXPCListener: NSObject, NSXPCListenerDelegate
         maintenancePairingOwners = pairingAccess.map { .init(admission: $0.maintenanceAdmission) }
         listener = owned?.listener ?? NSXPCListener(machServiceName: configuration.serviceName)
         super.init()
+        if pushRelay != nil, pairingAccess == nil {
+            PushRelaySettingsDiagnostic.recordUnconfiguredEndpoint()
+        }
         if let owned { owned.configure(policy.requirement) } else { policy.configure(listener) }; listener.delegate = self
     }
     deinit {

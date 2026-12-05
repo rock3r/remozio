@@ -107,6 +107,53 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
         try relay.result(reply(batch.items[0], 200, #"{"result":"ok","project_id":"p","package":"dev.example.app"}"#))
     }
 
+    func testSettingsDiagnosticsDistinguishConfigurationConnectionAndReplyFailures() {
+        XCTAssertEqual(PushRelaySettingsDiagnostic.configurationFailure(JournalLeaseError.system(ENOENT)), .configurationMissing)
+        XCTAssertEqual(PushRelaySettingsDiagnostic.configurationFailure(JournalLeaseError.system(EACCES)), .configurationAccessDenied)
+        XCTAssertEqual(PushRelaySettingsDiagnostic.configurationFailure(JournalLeaseError.identityChanged), .configurationUntrusted)
+        XCTAssertEqual(PushRelaySettingsDiagnostic.configurationFailure(JournalLeaseError.system(EIO)), .configurationReadFailed)
+        XCTAssertEqual(PushRelaySettingsDiagnostic.configurationFailure(AuthorityPresenceError.invalidConfiguration), .configurationInvalid)
+        XCTAssertEqual(PushRelaySettingsDiagnostic.transportFailure(CocoaError(.xpcConnectionInterrupted)), .connectionInterrupted)
+        XCTAssertEqual(PushRelaySettingsDiagnostic.transportFailure(CocoaError(.xpcConnectionInvalid)), .connectionInvalidated)
+        XCTAssertEqual(PushRelaySettingsDiagnostic.transportFailure(CocoaError(.xpcConnectionReplyInvalid)), .replyInvalid)
+        let unrelated = NSError(domain: "untrusted diagnostic", code: CocoaError.xpcConnectionInvalid.rawValue)
+        XCTAssertEqual(PushRelaySettingsDiagnostic.transportFailure(unrelated), .connectionFailed)
+    }
+
+    func testSettingsEndpointReportsTheStageOfEachFailedRequest() throws {
+        let journal = try journal(), relay = relay(journal)
+        try relay.start()
+        defer { relay.close(); try? journal.close() }
+
+        let verified = Mutex(false)
+        let diagnostics = Mutex<[PushRelaySettingsDiagnostic]>([])
+        let replies = Mutex<[Data?]>([])
+        let endpoint = PushRelayControlEndpoint(relay: relay, verify: {
+            guard verified.withLock({ $0 }) else { throw XPCPeerPolicyError.wrongPeer }
+        }, reportFailure: { failure in diagnostics.withLock { $0.append(failure) } })
+        let recordReply: @Sendable (Data?) -> Void = { reply in replies.withLock { $0.append(reply) } }
+        let read = try PushRelayControlRequest.read.encode()
+
+        endpoint.pushRelayControl(read, reply: recordReply)
+        verified.withLock { $0 = true }
+        endpoint.pushRelayControl(Data(), reply: recordReply)
+        endpoint.pushRelayControl(read) { reply in
+            recordReply(reply)
+            endpoint.pushRelayControl(read, reply: recordReply)
+        }
+        try journal.close()
+        endpoint.pushRelayControl(read, reply: recordReply)
+
+        let results = replies.withLock { $0 }
+        XCTAssertEqual(results.count, 5)
+        let successes = results.compactMap { $0 }
+        XCTAssertEqual(successes.count, 1)
+        let successful = try XCTUnwrap(successes.first)
+        XCTAssertEqual(try PushRelayControlReply.decode(successful).status, .notConfigured)
+        XCTAssertEqual(diagnostics.withLock { $0 },
+            [.authorityCallerRejected, .authorityRequestInvalid, .authorityBusy, .authorityControlFailed])
+    }
+
     func testRelayIsCheckedBeforeAnyPhoneRegisters() throws {
         let journal = try journal(), relay = relay(journal)
         try relay.start(); defer { relay.close() }
