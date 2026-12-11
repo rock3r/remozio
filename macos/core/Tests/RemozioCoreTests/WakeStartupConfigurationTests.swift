@@ -34,7 +34,8 @@ final class WakeStartupConfigurationTests: XCTestCase {
         XCTAssertEqual(decoded.relaySenderID, id(7)); XCTAssertEqual(decoded.pollMilliseconds, 1000)
         let limits = try CBORLimits(maxBytes: 65_536, maxDepth: 3, maxItems: 128)
         guard case .map(let fields) = try DeterministicCBOR.decode(original.canonicalBytes, limits: limits) else { return XCTFail() }
-        for (field, value): (UInt64, CBORValue) in [(0, .unsigned(2)), (2, .bytes(id(3, count: 15))), (3, .bytes(id(5, count: 17))),
+        XCTAssertEqual(fields[0], .unsigned(3), "Keys 2 to 5 changed meaning, so the format is new")
+        for (field, value): (UInt64, CBORValue) in [(0, .unsigned(1)), (0, .unsigned(2)), (2, .bytes(id(3, count: 15))), (3, .bytes(id(5, count: 17))),
             (4, .bytes(id(7, count: 15))), (4, .null), (5, .unsigned(99)), (5, .unsigned(5001)), (6, .null)] {
             var changed = fields; changed[field] = value
             XCTAssertThrowsError(try AuthorityWakeStartupConfiguration.decode(DeterministicCBOR.encode(.map(changed), limits: limits)))

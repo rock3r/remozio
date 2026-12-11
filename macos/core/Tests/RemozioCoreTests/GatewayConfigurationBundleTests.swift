@@ -144,7 +144,7 @@ final class GatewayConfigurationBundleTests: XCTestCase {
         try fixture(customized: true) { foreground, material, inventory in
             let value = try bundle(foreground, material, inventory)
             let old = foreground.host.command, new = value.commandHost.command
-            var wake = try map(new.presence.wake.canonicalBytes); wake[0] = .unsigned(1); wake.removeValue(forKey: 11)
+            var wake = try map(new.presence.wake.canonicalBytes); wake[0] = .unsigned(AuthorityWakeStartupConfiguration.formatVersion); wake.removeValue(forKey: 11)
             XCTAssertEqual(try encode(wake), old.presence.wake.canonicalBytes)
             var presence = try map(new.presence.canonicalBytes); presence[1] = .bytes(old.presence.wake.canonicalBytes)
             XCTAssertEqual(try encode(presence), old.presence.canonicalBytes)

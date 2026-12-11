@@ -30,7 +30,7 @@ final class AuthorityCommandStartupV2Tests: XCTestCase {
     func testVersionOneKeepsLegacyBytesAndDoesNotEnableExecution() throws {
         let current = try config()
         let legacyBytes = try XCTUnwrap(Data(base64Encoded: """
-            rQABAVkCGaoAAQFZAZamAAEBWQFVpQABAVjrsAACAVABAQEBAQEBAQEBAQEBAQEBAlACAgICAgICAgICAgICAgICA3gYL0xp
+            rQABAVkCGaoAAQFZAZamAAMBWQFVpQABAVjrsAACAVABAQEBAQEBAQEBAQEBAQEBAlACAgICAgICAgICAgICAgICA3gYL0xp
             YnJhcnkvUmVtb3ppby9qb3VybmFsBHgmZGV2LnNlYmFzdGlhbm8ucmVtb3ppby5tYWNvcy5hdXRob3JpdHkFalRFQU1JRDEy
             MzQGeCZkZXYuc2ViYXN0aWFuby5yZW1vemlvLm1hY29zLnRyYW5zcG9ydAeBVAMDAwMDAwMDAwMDAwMDAwMDAwMDCBkBkQka
             AAQAAAoBC4AMCA0ZE4gOCA94Gy9MaWJyYXJ5L1JlbW96aW8vY29udGludWl0eQJ4GS9MaWJyYXJ5L1JlbW96aW8va2V5LmNi
