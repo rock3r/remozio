@@ -127,4 +127,9 @@ final class TransportPushRelayRuntimeTests: XCTestCase, @unchecked Sendable {
         do { try await runtime.start(); XCTFail() } catch { XCTAssertTrue(error is Failed) }
         try await runtime.closeAndWait()
     }
+    func testIdlePollMatchesWhatEverySetupWroteForTheGateway() throws {
+        XCTAssertEqual(TransportPushRelayRuntime.idlePollMilliseconds, 1000)
+        XCTAssertNoThrow(try TransportPushRelayRuntime(intervalMilliseconds: TransportPushRelayRuntime.idlePollMilliseconds,
+            verifyCurrent: {}, makeAttempt: { _ in throw Failed() }))
+    }
 }

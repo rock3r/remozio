@@ -192,6 +192,13 @@ final class TransportHostControlTests: XCTestCase, @unchecked Sendable {
             challenge: Data(repeating: 3, count: 32))
         let refused = await control(connection, try request.encoded)
         XCTAssertNil(refused)
+        do {
+            _ = try await GatewaySettingsConsumerXPCEndpoint.refuseControl(request)
+            XCTFail("Transport has no control requests")
+        } catch {
+            XCTAssertEqual(error as? GatewaySettingsConsumerXPCEndpoint.TransportControlError, .refused,
+                "A control request is refused as unsupported, not as a changed scope")
+        }
         await listener.closeAndWait()
     }
     func testHelloListenerRefusesAPeerThatIsNotTheRootSetupController() async throws {

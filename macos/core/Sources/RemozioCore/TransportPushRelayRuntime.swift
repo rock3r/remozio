@@ -63,8 +63,14 @@ actor TransportPushRelayRuntime {
     private var started = false
     private var settled = false
 
+    /// How long the forwarder waits between Root work fetches while Root has nothing to send. While Root has work it
+    /// fetches again after 50 ms. The value is fixed on purpose. Before the gateway was removed, it came from the gateway's
+    /// Transport wake configuration, and every setup wrote 1000 ms there. Transport's own configuration has no poll field,
+    /// and Transport cannot read Root's configuration, so adding one would need a new Transport configuration format
+    /// for a value that no install changes.
+    static let idlePollMilliseconds: UInt64 = 1000
     /// Opens a fresh Root connection with Transport's own identity for each attempt.
-    static func native(transport: ApprovalTransportConfiguration, intervalMilliseconds: UInt64 = 1000,
+    static func native(transport: ApprovalTransportConfiguration, intervalMilliseconds: UInt64 = idlePollMilliseconds,
                        verifyCurrent: @escaping @Sendable () throws -> Void,
                        report: @escaping @Sendable (PushRelayForwardingStatus) -> Void = { _ in }) throws -> TransportPushRelayRuntime {
         try .init(intervalMilliseconds: intervalMilliseconds, verifyCurrent: verifyCurrent, makeAttempt: { verify in

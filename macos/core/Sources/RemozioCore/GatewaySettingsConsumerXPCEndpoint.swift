@@ -43,8 +43,10 @@ final class GatewaySettingsConsumerXPCEndpoint: NSObject, GatewaySettingsConsume
             requireNativeProcess: requireNativeProcess, verifyCurrent: verifyCurrent, acquireActivity: { nil },
             budget: budget, onHandshake: onHandshake, onClose: onClose, execute: Self.refuseControl)
     }
+    /// Transport answers only `hello`. A control request is refused with its own error, not as a changed scope.
+    enum TransportControlError: Error, Equatable { case refused }
     static let refuseControl: @Sendable (GatewaySettingsConsumerRequest) async throws -> GatewaySettingsConsumerObservation = { _ in
-        throw GatewayPreparationError.changedScope
+        throw TransportControlError.refused
     }
     private convenience init(setupConnection connection: NSXPCConnection, setupCode: AuthorityCodeEntry,
                              binding: GatewaySettingsConsumerBinding, requireNativeProcess: () throws -> Void,

@@ -106,7 +106,8 @@ public final class TransportHost: Sendable {
             let activity = try scope.acquireActivity(); controlActivity = activity
             let transport = bootstrap.base.transport
             let control = try TransportHostControl(listener: listener, activity: activity, makeForwarder: {
-                try .native(transport: transport, verifyCurrent: scope.validate, report: reportForwarding)
+                try .native(transport: transport, intervalMilliseconds: TransportPushRelayRuntime.idlePollMilliseconds,
+                    verifyCurrent: scope.validate, report: reportForwarding)
             })
             let connector = try RelayConnectorRuntime.native(scope: scope, bootstrap: bootstrap, release: release)
             let host = try TransportSettingsConsumerHost(control: control, lifetime: scope, connector: connector, makeForeground: {
