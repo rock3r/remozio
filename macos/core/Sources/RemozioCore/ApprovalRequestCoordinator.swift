@@ -99,6 +99,8 @@ public final class ApprovalRequestCoordinator {
     private var retainedBytes = 0
     private var deliveryBytes = 0
     private let wakePublication: RetainedWakePublication
+    /// The most wake deliveries the coordinator keeps at once. It was the old wake hint limit.
+    public static let maximumWakeDeliveryLimit = 1024
     private struct Entry {
         var state: ApprovalRequestState
         let contract: RequestContract
@@ -124,9 +126,9 @@ public final class ApprovalRequestCoordinator {
     public init(database: JournalDatabase, writer: AuditEpochWriter, clockEpoch: UUID,
                 maximumRequests: Int, maximumRetainedBytes: Int, requestLimits: CBORLimits, captureLimits: CBORLimits,
                 decisionLimits: CBORLimits, signingLimits: CBORLimits, auditLimits: CBORLimits,
-                maximumWakeDeliveries: Int = 1024) throws {
+                maximumWakeDeliveries: Int = ApprovalRequestCoordinator.maximumWakeDeliveryLimit) throws {
         guard (1...4096).contains(maximumRequests), (1...67_108_864).contains(maximumRetainedBytes),
-              (1...1024).contains(maximumWakeDeliveries),
+              (1...Self.maximumWakeDeliveryLimit).contains(maximumWakeDeliveries),
               requestLimits.maxBytes <= maximumRetainedBytes else { throw ApprovalCoordinatorError.invalidConfiguration }
         let scope = try database.read { tx -> ApprovalTrustSnapshot in
             let trust = try tx.approvalTrustSnapshot()
