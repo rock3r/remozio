@@ -30,6 +30,6 @@ final class AuthorityPhonePushStartupConfigurationTests: XCTestCase {
         let id = Data(repeating: 1, count: 16), key = P256.Signing.PrivateKey().publicKey.x963Representation
         let registration = try GatewayRegistrationIdentity(ownerID: id, macID: id, accountID: id, gatewayID: id,
             lifecycleEpoch: id, rootPublicKey: key)
-        XCTAssertThrowsError(try configuration(key: key).registrationPolicy(registration))
+        XCTAssertThrowsError(try configuration(key: key).requireDistinctReceiptKey(registration))
     }
 }

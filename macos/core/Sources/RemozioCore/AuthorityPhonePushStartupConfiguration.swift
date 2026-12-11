@@ -42,21 +42,10 @@ public struct AuthorityPhonePushStartupConfiguration: Sendable, CustomStringConv
             signingLimits: CBORLimits(maxBytes: 8192, maxDepth: 8, maxItems: 128), maximumControls: maximumControls,
             candidateLifetimeMillis: candidateLifetimeMilliseconds, clockEpoch: clockEpoch)
     }
-    func registrationPolicy(_ registration: GatewayRegistrationIdentity) throws -> AuthorityPhonePushPolicy {
+    /// The gateway receipt key must differ from the Root key that signs the registration.
+    func requireDistinctReceiptKey(_ registration: GatewayRegistrationIdentity) throws {
         guard gatewayReceiptPublicKey != registration.rootPublicKey else { throw AuthorityServiceConfigurationError.invalidConfiguration }
-        return try .init(registration: registration, projectID: projectID, senderID: senderID, packageName: packageName)
     }
     private static var limits: CBORLimits { get throws { try .init(maxBytes: 2048, maxDepth: 1, maxItems: 16) } }
 }
 
-/// Routing compatibility from protected setup. Constructing this value does not authenticate installation.
-public struct AuthorityPhonePushPolicy: Sendable {
-    public let registration: GatewayRegistrationIdentity
-    public let projectID: String
-    public let senderID: String
-    public let packageName: String
-    public init(registration: GatewayRegistrationIdentity, projectID: String, senderID: String, packageName: String) throws {
-        _ = try PhonePushTokenOffer(token: "validation", projectID: projectID, senderID: senderID, packageName: packageName)
-        self.registration = registration; self.projectID = projectID; self.senderID = senderID; self.packageName = packageName
-    }
-}

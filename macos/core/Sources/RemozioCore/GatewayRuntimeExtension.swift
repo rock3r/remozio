@@ -41,7 +41,7 @@ struct GatewayRuntimeExtension: Sendable, CustomStringConvertible, CustomDebugSt
               try base.command.presence.pairing?.transportPublicKey == material.runtime.transportPublicKeyX963,
               let transport = services.claims.first(where: { $0.role == .transport }),
               request.request.service.transportPolicy.expectedUserID == transport.number else { throw GatewayPreparationError.changedScope }
-        _ = try material.phonePush.registrationPolicy(material.runtime.gateway)
+        try material.phonePush.requireDistinctReceiptKey(material.runtime.gateway)
     }
     func validate(transport base: TransportPairingStartupConfiguration) throws {
         let services = material.runtime.services, configuration = base.transport
