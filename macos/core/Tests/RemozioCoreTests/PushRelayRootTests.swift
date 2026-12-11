@@ -75,12 +75,12 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
     private func relay(_ journal: AuthorityJournal) -> PushRelayRoot {
         let registration = try! GatewayRegistrationIdentity(ownerID: id(20), macID: id(1), accountID: id(2), gatewayID: id(21),
             lifecycleEpoch: id(22), rootPublicKey: signer.publicKey)
-        return PushRelayRoot(journal: journal, signer: signer, registration: PushRelayRegistration(registration: registration),
+        return PushRelayRoot(journal: journal, signer: signer, registration: PushRelayRegistration(registration: registration, relaySenderID: id(23)),
             clock: { [clock] in clock.now() }, wall: { [clock] in clock.wall() },
             routing: { _, _ in PresenceRouting(destination: .phones, reason: .manualAway, detectionLimited: false) })
     }
     private func candidate(phone: UInt8, enrollment: UInt8 = 9) throws -> Data {
-        let binding = try GatewayTokenBinding(ownerID: id(20), macID: id(1), accountID: id(2), gatewayID: id(21),
+        let binding = try GatewayTokenBinding(ownerID: id(20), macID: id(1), accountID: id(2), relaySenderID: id(23),
             lifecycleEpoch: id(22), phoneID: id(phone), enrollmentEpoch: id(enrollment), candidateID: id(phone &+ 100),
             tokenDigest: id(31, 32), challenge: id(32, 32), enrollmentTag: id(33, 32))
         return try GatewayTokenCandidate(binding: binding, revision: 1, operationID: id(34), issuedAtUnixMillis: 1,

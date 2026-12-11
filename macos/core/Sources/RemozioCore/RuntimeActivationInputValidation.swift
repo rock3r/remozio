@@ -28,7 +28,7 @@ enum RuntimeActivationInputValidation {
               let gateway = services.claims.first(where: { $0.role == .gateway }),
               host.jobPlacement == .systemAccount, host.installationID == services.installationID, host.releaseDigest == installedReleaseDigest,
               host.command.macID == services.macID, host.command.accountID == services.accountID, host.command.callerUID == services.ownerUID,
-              host.command.presence.wake.registration == reference.gateway,
+              host.command.presence.wake.registration == reference.gateway, host.command.presence.wake.relaySenderID == services.relaySenderID,
               host.command.presence.wake.request.authorityPublicKey == services.authorityPublicKey,
               host.command.presence.wake.gatewayPolicy.expectedUserID == gateway.number,
               host.command.presence.wake.gatewayServiceName == paths.gatewayService,

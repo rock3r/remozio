@@ -18,7 +18,7 @@ final class AuthorityPhonePushStartupConfigurationTests: XCTestCase {
             continuityDirectory: "/Library/Remozio/continuity")
         let request = try AuthorityRequestStartupConfiguration(service: service, keyRecordPath: "/Library/Remozio/root/key.cbor", authorityPublicKey: key)
         return try .init(request: request, registration: GatewayRegistrationIdentity(ownerID: id, macID: id, accountID: id,
-                gatewayID: id, lifecycleEpoch: id, rootPublicKey: key), gatewayServiceName: "dev.remozio.gateway.root", gatewayUID: 402,
+                gatewayID: id, lifecycleEpoch: id, rootPublicKey: key), relaySenderID: id, gatewayServiceName: "dev.remozio.gateway.root", gatewayUID: 402,
             teamID: "TEAMID1234", gatewayIdentifier: "dev.sebastiano.remozio.macos.gateway", gatewayHashes: [Data(repeating: 4, count: 20)], phonePush: push)
     }
     func testOptInRoundTripPreservesProviderAndClockPolicy() throws {
@@ -54,7 +54,7 @@ final class AuthorityPhonePushStartupConfigurationTests: XCTestCase {
         let original = try wake(), config = try configuration(key: original.registration.rootPublicKey)
         XCTAssertThrowsError(try config.registrationPolicy(original.registration))
         XCTAssertThrowsError(try AuthorityWakeStartupConfiguration(request: original.request, registration: original.registration,
-            gatewayServiceName: original.gatewayServiceName, gatewayUID: 402, teamID: "TEAMID1234",
+            relaySenderID: original.relaySenderID, gatewayServiceName: original.gatewayServiceName, gatewayUID: 402, teamID: "TEAMID1234",
             gatewayIdentifier: "dev.sebastiano.remozio.macos.gateway", gatewayHashes: [Data(repeating:4,count:20)], phonePush: config))
     }
 }
