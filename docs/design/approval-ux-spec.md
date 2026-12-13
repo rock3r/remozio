@@ -556,10 +556,10 @@ The Studio tool is for Android. For the Mac, reuse its colour and icon decisions
 
 ## 12. Proposed GitHub issues
 
-Thirteen issues: ten for Android and the time limit, three for the Mac. Each one is a complete behaviour. Existing issues are referenced and not repeated: #1184 (plan), #1198 (biometric check at pairing), #1199 (Pair sheet scroll), #1180 (Mac setup sheet), #1182 (uninstall), #1062 (device checks).
+Thirteen issues, filed on 2026-12-13 as #1202 to #1214: ten for Android and the time limit, three for the Mac. Each one is a complete behaviour. Existing issues are referenced and not repeated: #1184 (plan), #1198 (biometric check at pairing), #1199 (Pair sheet scroll), #1180 (Mac setup sheet), #1182 (uninstall), #1062 (device checks).
 
 
-### Issue 1: Android: show each approval request as a notification with the command and the Mac
+### Issue 1 (#1202): Android: show each approval request as a notification with the command and the Mac
 
 - **Milestone:** 1. First complete Mac–Pixel approval flow
 - **Labels:** enhancement
@@ -578,7 +578,7 @@ The request notification says only "Requests may be waiting". The user cannot se
 - [ ] No request ID, hash, or delay text appears in any notification.
 - [ ] Unit tests cover the text rules. A device check is added to #1062.
 
-### Issue 2: Android: replace the request inspector with a one-screen approval sheet
+### Issue 2 (#1203): Android: replace the request inspector with a one-screen approval sheet
 
 - **Milestone:** 1. First complete Mac–Pixel approval flow
 - **Labels:** enhancement, accessibility
@@ -598,7 +598,7 @@ The inspector shows timing text and more than ten sections before the Approve bu
 - [ ] TalkBack order, announcements, and 200 % font scale follow section 9.
 - [ ] The old inspector composables and their strings are removed.
 
-### Issue 3: Android: Approve and Deny actions on the approval notification
+### Issue 3 (#1204): Android: Approve and Deny actions on the approval notification
 
 - **Milestone:** 1. First complete Mac–Pixel approval flow
 - **Labels:** enhancement
@@ -613,7 +613,7 @@ The owner wants one tap to approve (plus biometrics) and one tap to deny. Add tw
 - [ ] Another app cannot trigger either action (test with an explicit intent from a test app).
 - [ ] The notification disappears as soon as the request is decided.
 
-### Issue 4: Android: connect to the Mac automatically after pairing and when the app opens
+### Issue 4 (#1205): Android: connect to the Mac automatically after pairing and when the app opens
 
 - **Milestone:** 1. First complete Mac–Pixel approval flow
 - **Labels:** bug
@@ -628,7 +628,7 @@ In the 2026-12-13 run the phone showed the new Mac as "Disconnected" until the u
 - [ ] No screen shows "Current host presence is unknown."
 - [ ] A decision is never resent by a reconnect.
 
-### Issue 5: Android: check notification permission after pairing and warn while notifications are off
+### Issue 5 (#1206): Android: check notification permission after pairing and warn while notifications are off
 
 - **Milestone:** 1. First complete Mac–Pixel approval flow
 - **Labels:** enhancement
@@ -642,7 +642,7 @@ Without the notification permission the user never sees a request. The last pair
 - [ ] The button opens the runtime dialog, or the system settings when the dialog cannot be shown.
 - [ ] The row disappears without a restart when the user turns notifications on.
 
-### Issue 6: Decide the approval time limit and apply it on the Mac and the phone
+### Issue 6 (#1207): Decide the approval time limit and apply it on the Mac and the phone
 
 - **Milestone:** 1. First complete Mac–Pixel approval flow
 - **Labels:** enhancement, accessibility
@@ -656,7 +656,7 @@ The Mac gives the user about 60 seconds, and the time runs while the user reads.
 - [ ] A request that was opened on the phone does not expire while the biometric prompt is open, if the chosen rule says so.
 - [ ] The decision is recorded in `docs/design-decisions.md`.
 
-### Issue 7: Android: keep a "Missed request" notification when a request expires unseen
+### Issue 7 (#1208): Android: keep a "Missed request" notification when a request expires unseen
 
 - **Milestone:** 1. First complete Mac–Pixel approval flow
 - **Labels:** enhancement
@@ -670,7 +670,7 @@ Today an expired request disappears with its notification, so the user learns no
 - [ ] It is not posted for approved, denied, or cancelled requests.
 - [ ] A stale "pending" notification never remains after the deadline.
 
-### Issue 8: Android: turn the Requests screen into a waiting queue with recent history
+### Issue 8 (#1209): Android: turn the Requests screen into a waiting queue with recent history
 
 - **Milestone:** 4. Updates and retained setup
 - **Labels:** enhancement
@@ -684,7 +684,7 @@ The Requests screen mixes request cards, filter chips, and a list of connections
 - [ ] The empty state has one sentence and, when no Mac is paired, one `Pair a Mac` button.
 - [ ] Navigation uses `NavigationSuiteScaffold`. No in-content "Back" text button remains.
 
-### Issue 9: Visual identity for the Android and Mac apps (UX Studio session with the owner)
+### Issue 9 (#1210): Visual identity for the Android and Mac apps (UX Studio session with the owner)
 
 - **Milestone:** Later
 - **Labels:** enhancement
@@ -699,7 +699,7 @@ Both apps use platform defaults and look unfinished. Run a UX Studio session wit
 - [ ] The notification icon, launcher icon, and Mac menu bar icon are designed.
 - [ ] `MOTION.md` records that the approval sheet is used many times a day.
 
-### Issue 10: Android: request Live Update promotion for a pending approval
+### Issue 10 (#1211): Android: request Live Update promotion for a pending approval
 
 - **Milestone:** Later
 - **Labels:** enhancement
@@ -713,7 +713,7 @@ The owner asked for a live activity. On Android this is a promoted ongoing notif
 - [ ] A swipe on the notification never denies the request.
 - [ ] The device findings are recorded in #1062: chip content, heads-up behaviour, lock-screen behaviour.
 
-### Issue 11: Mac: main window with one status line and one main action
+### Issue 11 (#1212): Mac: main window with one status line and one main action
 
 - **Milestone:** 1. First complete Mac–Pixel approval flow
 - **Labels:** enhancement
@@ -727,7 +727,7 @@ The main window is a scroll view with up to eight buttons of equal weight and in
 - [ ] The window does not scroll at its default size and has no full-screen mode.
 - [ ] No status text uses internal terms ("authority", "admission", hex IDs).
 
-### Issue 12: Mac: pairing ends with a confirmed connection and shows the phone by name
+### Issue 12 (#1213): Mac: pairing ends with a confirmed connection and shows the phone by name
 
 - **Milestone:** 1. First complete Mac–Pixel approval flow
 - **Labels:** enhancement
@@ -741,7 +741,7 @@ Today the last pairing step says "Check that the phone finishes setup before usi
 - [ ] Phones are shown by device name, not by an ID suffix, in the pairing sheet and the main window.
 - [ ] The sheet layout follows #1199 (no needless scrolling).
 
-### Issue 13: Mac: Settings with only real preferences and no scrolling
+### Issue 13 (#1214): Mac: Settings with only real preferences and no scrolling
 
 - **Milestone:** 4. Updates and retained setup (#1184 places non-path flows there)
 - **Labels:** enhancement
