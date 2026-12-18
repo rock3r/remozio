@@ -154,6 +154,89 @@ final class UninstallDrainTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: recordPath(f, .admissionClosed).path))
     }
 
+    func testWaitingDrainPollsReuseTheSignedReleaseFromBegin() throws {
+        // The capture stands in for previewUninstall: it checks the signature only when the reuse lookup misses.
+        let reuse = PackageBootstrap.SignedReleaseReuse(now: { 0 })
+        let app = try ReleaseComponent(role: .app, identifier: "dev.remozio.app", generation: 1,
+            relativePath: "Contents/MacOS/App", codeDirectoryHash: nil, build: "1", teamID: "ABCDEFGHIJ", formats: [])
+        let release = try SignedReleaseEvidence(manifest: .init(release: "0.1.0", build: "1", components: [app], dependencies: []),
+            codeDirectoryHashes: [.app: Data(repeating: 7, count: 20)])
+        let bundle = PreparationFileIdentity(device: 1, inode: 20)
+        var tree = ReleaseCopyCounts()
+        tree.entries = 4; tree.files = 3
+        var fullChecks = 0
+        let f = try UpdateAdmissionTestFixture(), peer = caller()
+        let host = try UninstallDrainCoordinator.openOwned(anchor: f.activity.root.path, relativeDirectory: "Machine",
+            expected: f.identity, releaseReuse: reuse, capture: {
+                if reuse.evidence(bundle: bundle, tree: .counts(tree)) == nil {
+                    fullChecks += 1
+                    reuse.store(release, bundle: bundle, tree: .counts(tree))
+                }
+                return self.preview()
+            })
+        let work = try f.activity.open().acquireShared()
+        let session = try host.beginOwned(observe: { peer }) {}
+        XCTAssertEqual(fullChecks, 1, "begin checks the signature once")
+        for _ in 0..<3 { XCTAssertEqual(try session.poll(), .waitingForActivity) }
+        XCTAssertEqual(fullChecks, 1, "waiting drain polls reuse the evidence from begin")
+        work.close()
+        XCTAssertEqual(try session.poll(), .activityQuiesced)
+        XCTAssertEqual(fullChecks, 2, "publishing the quiesced record checks in full once, then reuses that evidence")
+    }
+
+    func testFirstRemovalCommitUsesLocalProofOnlyForReadChecks() throws {
+        enum Check { case seed, read, full }
+        for retainFence in [true, false] {
+            let f = try UpdateAdmissionTestFixture(), peer = caller()
+            var checks: [Check] = []
+            var recording = false
+            var failPublication = false
+            var scopes: [PackageBootstrap.SignedReleaseReuse] = []
+            let expected: [Check] = retainFence
+                ? [.seed, .read, .read, .full, .read, .full]
+                : [.seed, .full, .full, .full, .full, .read, .full]
+            let host = try UninstallDrainCoordinator.openOwned(anchor: f.activity.root.path, relativeDirectory: "Machine",
+                expected: f.identity, captureWithReuse: { reuse in
+                    if recording {
+                        if let reuse {
+                            XCTAssertTrue(reuse.requiresSnapshot)
+                            if scopes.last === reuse { checks.append(.read) }
+                            else { checks.append(.seed); scopes.append(reuse) }
+                        } else {
+                            checks.append(.full)
+                            if failPublication, checks.count == expected.count { throw Fault.denied }
+                        }
+                    }
+                    return self.preview()
+                }, capture: { self.preview() })
+            let session = try host.beginOwned(observe: { peer }) {}
+            defer { session.close() }
+            XCTAssertEqual(try session.poll(), .activityQuiesced)
+            let fence = f.activity.directory.appendingPathComponent(UninstallDrainJournal.fenceLockName)
+            let planPath = f.activity.directory.appendingPathComponent(UninstallRemovalJournal.planName)
+            if !retainFence { try FileManager.default.removeItem(at: fence) }
+
+            recording = true
+            failPublication = retainFence
+            if failPublication {
+                XCTAssertThrowsError(try session.commitRemovalOwned(observe: { peer })) {
+                    XCTAssertEqual($0 as? Fault, .denied)
+                }
+                XCTAssertEqual(checks, expected)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: planPath.path))
+                checks.removeAll()
+                failPublication = false
+            }
+
+            let plan = try session.commitRemovalOwned(observe: { peer })
+            XCTAssertEqual(checks, expected)
+            XCTAssertEqual(scopes.count, retainFence ? 2 : 1)
+            checks.removeAll()
+            XCTAssertEqual(try session.commitRemovalOwned(observe: { peer }), plan)
+            XCTAssertTrue(checks.isEmpty)
+        }
+    }
+
     func testRetainedDrainClosesAdmissionAfterSessionLossAndRespectsExistingWork() throws {
         let f = try UpdateAdmissionTestFixture(), host = try coordinator(f) { self.preview() }, peer = caller()
         let work = try f.activity.open().acquireShared()
