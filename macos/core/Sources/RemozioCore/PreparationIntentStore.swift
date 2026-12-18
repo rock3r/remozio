@@ -2418,6 +2418,25 @@ public final class PreparationIntentStore {
         }
     }
 
+    /// Holds the machine writer until the exact precommit files have been removed.
+    func abortFirstUpdateAdmissionRegistration(directory: ReleaseDestinationLease,
+        intent: UpdateAdmissionFirstRegistrationIntent, inventory: InstallationInventory,
+        removeFiles: (_ verifyUncommitted: () throws -> Void) throws -> Void) throws {
+        try transaction(write: true) {
+            func verifyUncommitted() throws {
+                try identity(macID); try requireUpdateAdmissionDirectory(directory)
+                guard (6...14).contains(intent.sourceSchema), try scalar("PRAGMA user_version") == intent.sourceSchema,
+                      try loadInventoryRecord() == inventory,
+                      try scalar("SELECT count(*) FROM sqlite_master WHERE name IN ('update_scheduling_candidate_v1', 'update_admission_registration_v1')") == 0 else {
+                    throw PreparationStoreError.staleRevision
+                }
+            }
+            try verifyUncommitted()
+            try removeFiles(verifyUncommitted)
+            try verifyUncommitted()
+        }
+    }
+
     func updateAdmissionRegistration() throws -> UpdateAdmissionRegistrationRecord? {
         try transaction(write: false) {
             try identity(macID)
