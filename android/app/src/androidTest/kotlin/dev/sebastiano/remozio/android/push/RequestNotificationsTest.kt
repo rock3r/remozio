@@ -3,6 +3,7 @@ package dev.sebastiano.remozio.android.push
 import android.Manifest
 import android.app.Notification
 import android.app.NotificationManager
+import android.content.pm.PackageManager
 import android.os.SystemClock
 import android.service.notification.StatusBarNotification
 import androidx.test.platform.app.InstrumentationRegistry
@@ -78,6 +79,31 @@ class RequestNotificationsTest {
         // Neither version shows an identifier.
         val shown = listOf(value, public).flatMap { listOf(it.title(), it.text(), it.bigText()) }.joinToString()
         assertFalse(shown.contains("0707")); assertFalse(shown.contains("remozio:"))
+    }
+
+    /** Android checks the style, the title and the group before it accepts a Live Update. */
+    private fun assertProminent(value: Notification) {
+        assertTrue("Clear all keeps it", value.flags and Notification.FLAG_ONGOING_EVENT != 0)
+        assertTrue("Android can promote it", value.hasPromotableCharacteristics())
+        assertTrue(value.extras.getBoolean(Notification.EXTRA_REQUEST_PROMOTED_ONGOING))
+    }
+
+    @Test fun everythingThatWaitsForADecisionIsOngoingAndAsksForPromotion() {
+        assertEquals(PackageManager.PERMISSION_GRANTED,
+            context.checkSelfPermission(Manifest.permission.POST_PROMOTED_NOTIFICATIONS))
+        publisher.postGeneric(record, true)
+        assertProminent(await("generic") { it.size == 1 }.single().notification)
+        post(notice(7)); post(notice(8, Command.Shortened("/bin/echo", 1)))
+        val requests = await("requests") { rows ->
+            rows.size == 3 && rows.none { it.notification.title() == "A Mac needs your approval" }
+        }.map { it.notification }
+            .filter { it.flags and Notification.FLAG_GROUP_SUMMARY == 0 }
+        assertEquals(2, requests.size); requests.forEach(::assertProminent)
+        settle()
+        publisher.postMissed(missed(9), "Studio", expired = true)
+        val missed = await("missed") { rows -> rows.any { it.notification.title() == "Missed request from Studio" } }
+            .single { it.notification.title() == "Missed request from Studio" }.notification
+        assertEquals("Nothing waits any more", 0, missed.flags and Notification.FLAG_ONGOING_EVENT)
     }
 
     @Test fun theShortFormNamesTheArgumentCountAndAnUnnamedUserShowsItsNumber() {
@@ -187,10 +213,11 @@ class RequestNotificationsTest {
 
     @Test fun theNewChannelsReplaceTheOldOne() {
         manager.createNotificationChannel(
-            android.app.NotificationChannel("pending_requests_v1", "Old", NotificationManager.IMPORTANCE_HIGH))
+            android.app.NotificationChannel("approval_requests", "Old", NotificationManager.IMPORTANCE_HIGH))
         assertTrue(AndroidNotificationSetup(context).prepare())
-        assertNull(manager.getNotificationChannel("pending_requests_v1"))
-        assertEquals(NotificationManager.IMPORTANCE_HIGH, assertNotNullValue(manager.getNotificationChannel("approval_requests")).importance)
+        assertNull(manager.getNotificationChannel("approval_requests"))
+        assertEquals(NotificationManager.IMPORTANCE_HIGH, assertNotNullValue(manager.getNotificationChannel("urgent_approval_requests")).importance)
+        assertTrue(assertNotNullValue(manager.getNotificationChannel("urgent_approval_requests")).shouldVibrate())
         val results = assertNotNullValue(manager.getNotificationChannel("request_results"))
         assertEquals(NotificationManager.IMPORTANCE_LOW, results.importance)
     }

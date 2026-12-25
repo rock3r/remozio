@@ -15,6 +15,10 @@ All of it comes from the signed request and its signed status, except the Mac na
 - The countdown can only move earlier. An uncertain phone clock removes it.
 - One request alerts once while the app process lives. Later updates are silent, and they do not bring back a dismissed notification.
 - A new connection to the same Mac shows a pending request again without a sound. A request that the user dismissed stays away.
+- The notification is urgent. Its channel has high importance, sound and a long vibration.
+- The notification is ongoing, so "Clear all" does not remove it. The user can still remove it with a swipe when the phone is unlocked.
+- The app asks Android to show the notification as a Live Update: first in the shade, on the lock screen and as a chip in the status bar. The user can turn this off in the Android settings.
+- The notification does not turn on the screen by itself. Android's "Wake screen for notifications" setting controls that.
 - The notification stays on the phone. Android does not copy it to a watch.
 - The notification disappears when the signed time is over.
 - Two or more pending requests, from any Mac, have a group summary.

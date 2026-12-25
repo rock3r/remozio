@@ -14,10 +14,12 @@ import dev.sebastiano.remozio.android.R
 
 internal object RequestNotificationChannel {
     /** Requests that wait for a decision. */
-    const val ID = "approval_requests"
+    const val ID = "urgent_approval_requests"
     /** Silent notes: the app is loading a request, or a request ended. */
     const val RESULTS_ID = "request_results"
-    private const val RETIRED_ID = "pending_requests_v1"
+    /** Android never changes the vibration of a channel that exists, so the urgent channel needed a new ID. */
+    private const val RETIRED_ID = "approval_requests"
+    private val VIBRATION = longArrayOf(0, 400, 200, 400, 200, 800)
 
     fun ensure(context: Context, manager: NotificationManager) {
         manager.deleteNotificationChannel(RETIRED_ID)
@@ -27,7 +29,7 @@ internal object RequestNotificationChannel {
             }
         manager.createNotificationChannels(listOf(
             channel(ID, R.string.request_notification_channel, R.string.request_notification_channel_description,
-                NotificationManager.IMPORTANCE_HIGH),
+                NotificationManager.IMPORTANCE_HIGH).apply { vibrationPattern = VIBRATION; enableVibration(true) },
             channel(RESULTS_ID, R.string.request_results_channel, R.string.request_results_channel_description,
                 NotificationManager.IMPORTANCE_LOW)))
     }
