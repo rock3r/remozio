@@ -68,7 +68,8 @@ class AndroidWakeNotifications(context: Context) {
             .setContentTitle(context.getString(R.string.request_notification_generic_title))
             .setContentText(context.getString(R.string.request_notification_generic))
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setAutoCancel(true).setOnlyAlertOnce(!alert).setSilent(!alert).setTimeoutAfter(APPROVAL_TIME_LIMIT_MILLIS).build())
+            .setAutoCancel(true).setOnlyAlertOnce(!alert).setSilent(!alert).setTimeoutAfter(APPROVAL_TIME_LIMIT_MILLIS)
+            .prominent().build())
     }
 
     /** Request posts and removals are ordered, so removing an old summary cannot remove a newer request. */
@@ -152,7 +153,7 @@ class AndroidWakeNotifications(context: Context) {
                     setSortKey(deadline.toString().padStart(20, '0'))
                 } else setShowWhen(false)
             }
-            .setTimeoutAfter(notice.lifetimeMillis).build()
+            .setTimeoutAfter(notice.lifetimeMillis).prominent().build()
     }
 
     private fun showSummary(count: Int, lifetimeMillis: Long) {
@@ -164,6 +165,12 @@ class AndroidWakeNotifications(context: Context) {
                 .setOnlyAlertOnce(true).setSilent(true).setShowWhen(false).setTimeoutAfter(lifetimeMillis).build())
         }
     }
+
+    /**
+     * Something waits for the owner's decision. It is ongoing, so "Clear all" keeps it, and Android can show it as a
+     * Live Update: first in the shade, on the lock screen and as a chip in the status bar. The user can turn that off.
+     */
+    private fun NotificationCompat.Builder.prominent() = setOngoing(true).setRequestPromotedOngoing(true)
 
     /** Explicit immutable intents only. */
     private fun builder(channel: String, open: Intent) = NotificationCompat.Builder(context, channel)
