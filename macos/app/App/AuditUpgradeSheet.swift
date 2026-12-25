@@ -94,7 +94,8 @@ struct AuditUpgradeContent: View {
                 Button(progress?.stage == .ready ? "Upgrade audit history…" : "Resume audit upgrade…", action: onUpgrade)
                     .disabled(!canUpgrade || working).keyboardShortcut(.defaultAction)
             }
-        }.padding(24).frame(minWidth: 480, idealWidth: 560, maxWidth: 640, minHeight: 440, idealHeight: 560)
+        }.padding(24).frame(width: 560).frame(minHeight: 440, idealHeight: 560)
+            .fixedSize(horizontal: false, vertical: true)
     }
     private func identifier(_ bytes: Data) -> some View {
         Text(bytes.map { String(format: "%02x", $0) }.joined())

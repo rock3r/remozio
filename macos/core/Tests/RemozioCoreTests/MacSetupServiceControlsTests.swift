@@ -15,6 +15,7 @@ import XCTest
         registrations += 1
         return try await registration?() ?? value
     }
+    func waitsForApproval() async -> Bool { value == .requiresApproval }
 }
 
 final class MacSetupServiceControlsTests: XCTestCase {
@@ -64,6 +65,17 @@ final class MacSetupServiceControlsTests: XCTestCase {
         await subject.enable(); await subject.refresh()
         XCTAssertEqual(driver.registrations, 1)
         XCTAssertNil(subject.notice)
+    }
+    @MainActor func testApprovalInSystemSettingsIsNoticedWithOneInspection() async {
+        let driver = SetupRegistrationDriver(), subject = MacSetupServiceControls(driver: driver)
+        driver.value = .requiresApproval; await subject.refresh()
+        for _ in 0..<5 { await subject.refreshAfterApproval() }
+        XCTAssertEqual(driver.inspections, 1, "Waiting starts no full inspection")
+        driver.value = .enabled
+        await subject.refreshAfterApproval(); await subject.refreshAfterApproval()
+        XCTAssertEqual(subject.state, .enabled)
+        XCTAssertEqual(driver.inspections, 2)
+        XCTAssertEqual(driver.registrations, 0)
     }
     @MainActor func testAlreadyEnabledDoesNotRegisterAgain() async {
         let driver = SetupRegistrationDriver(); driver.value = .enabled

@@ -179,6 +179,7 @@ struct SetupFilePreview: View {
         }
         .padding(24).frame(width: 540)
         .frame(minHeight: preview == nil ? 280 : 480, idealHeight: preview == nil ? 330 : 640, maxHeight: 760)
+        .fixedSize(horizontal: false, vertical: true)
         .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.data]) { result in
             switch result {
             case let .success(url):

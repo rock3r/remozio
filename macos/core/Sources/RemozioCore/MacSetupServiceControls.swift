@@ -14,6 +14,8 @@ public enum MacSetupServiceNotice: Equatable, Sendable { case inspectionFailed, 
 protocol MacSetupServiceDriver: Sendable {
     func inspect() async throws -> MacSetupServiceState
     func register() async throws -> MacSetupServiceState
+    /// Reads only the approval status. It verifies nothing, so it can only start a full inspection.
+    func waitsForApproval() async -> Bool
 }
 
 enum MacSetupServiceLocation {
@@ -26,6 +28,9 @@ enum MacSetupServiceLocation {
 private actor NativeMacSetupServiceDriver: MacSetupServiceDriver {
     func inspect() throws -> MacSetupServiceState { try Self.perform(registering: false) }
     func register() throws -> MacSetupServiceState { try Self.perform(registering: true) }
+    func waitsForApproval() -> Bool {
+        SMAppService.daemon(plistName: AdministrativeSetupConfiguration.plistName).status == .requiresApproval
+    }
 
     func enrollmentChannel(serviceAccounts: Bool = false, runtime: Bool = false, activation: Bool = false, gateway: Bool = false, gatewayActivation: Bool = false, gatewaySettings: Bool = false, gatewayOperationTimeoutMilliseconds: UInt64 = 60_000) throws -> AdministrativeSetupChannel {
         var channel: AdministrativeSetupChannel?
@@ -219,6 +224,11 @@ public final class MacSetupServiceControls {
         }
         inspection = work
         await work.value
+    }
+    /// Inspects again only when macOS no longer waits for the user's approval. The check is cheap enough to repeat.
+    public func refreshAfterApproval() async {
+        guard state == .requiresApproval, !(await driver.waitsForApproval()) else { return }
+        await refresh()
     }
     /// Waits for a running inspection, so that a click during it is not lost.
     public func enable() async {

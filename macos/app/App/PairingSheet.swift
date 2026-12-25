@@ -648,6 +648,7 @@ struct PairedPhonesSheet: View {
         }
         .frame(width: 420, alignment: .leading)
         .padding(24)
+        .fixedSize(horizontal: false, vertical: true)
         .task {
             guard !busy else { return }
             busy = true

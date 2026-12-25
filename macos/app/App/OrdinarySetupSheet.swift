@@ -170,7 +170,8 @@ struct OrdinarySetupContent: View {
             }
             .padding(.horizontal, 24).padding(.vertical, 16)
         }
-        .frame(minWidth: 500, idealWidth: 560)
+        .frame(width: 560)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private var choices: some View {
