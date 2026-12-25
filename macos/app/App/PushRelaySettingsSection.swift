@@ -35,10 +35,8 @@ struct PushRelaySettingsSection: View {
             } else if failed {
                 Text("Remozio could not reach its background service. Try again in a moment.")
                     .foregroundStyle(.red)
-            } else if unanswered {
-                Text("The relay has not answered yet. Select Check to try again.").foregroundStyle(.orange)
             } else if let reply {
-                Text(Self.describe(reply)).foregroundStyle(reply.status == .ready ? Color.secondary : Color.orange)
+                Text(unanswered ? "The relay has not answered yet. Select Check to try again." : Self.describe(reply)).foregroundStyle(reply.status == .ready ? Color.secondary : Color.orange)
                 if reply.status == .macNotAllowed || reply.status == .checking || reply.status == .notConfigured {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("To allow this Mac, run this command where the `cf` tool is signed in to the relay's Cloudflare account, then select Check:")

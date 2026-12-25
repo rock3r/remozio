@@ -126,7 +126,11 @@ struct UninstallSheet: View {
         .frame(minWidth: 420, idealWidth: 480)
         .interactiveDismissDisabled(controls.removing)
         .task { await controls.refresh() }
-        .onAppActivation { Task { await controls.refresh() } }
+        .onAppActivation {
+            // Only Full Disk Access changes outside the app. Another failure stays until the user tries again.
+            guard controls.failure == nil || controls.failure == .fullDiskAccessDenied else { return }
+            Task { await controls.refresh() }
+        }
         .onDisappear { controls.close() }
     }
 
