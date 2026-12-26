@@ -226,6 +226,11 @@ public final class PairingSetupListener: @unchecked Sendable {
         }
     }
 
+    /// A phone may open one more connection per route when the first gets no TLS reply. A silent connection keeps its
+    /// slot until the handshake deadline, so it must not use the slot of its replacement. This limits connections only:
+    /// the setup owner still accepts at most `candidates` proposals.
+    static func connectionLimit(candidates: Int) -> Int { min(64, max(1, candidates) * 2) }
+
     static func serviceName(_ invitation: PairingInvitation, windowID: Data? = nil) throws -> String {
         if let windowID { return try PairingInvitationV2.bonjourInstanceName(windowID: windowID) }
         func id(_ data: Data) -> String {

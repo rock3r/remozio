@@ -38,7 +38,8 @@ private final class NativePairingIngress: TransportPairingIngress, @unchecked Se
     init(identity: SecIdentity, invitation: PairingInvitation, configuration: TransportPairingControlConfiguration,
          event: @escaping @Sendable (DirectListenerEvent) -> Void,
          handler: @escaping @Sendable (any TransportPairingPeer) async throws -> Void) throws {
-        listener = try .init(identity: identity, invitation: invitation, maximumConnections: configuration.maximumCandidates,
+        listener = try .init(identity: identity, invitation: invitation,
+            maximumConnections: PairingSetupListener.connectionLimit(candidates: configuration.maximumCandidates),
             handshakeTimeoutMilliseconds: configuration.timeoutMilliseconds,
             setupTimeoutMilliseconds: configuration.setupTimeoutMilliseconds, event: event, handler: { try await handler($0) })
     }

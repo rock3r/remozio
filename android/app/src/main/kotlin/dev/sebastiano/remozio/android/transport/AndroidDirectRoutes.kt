@@ -9,6 +9,7 @@ import android.net.nsd.NsdServiceInfo
 import android.os.PatternMatcher
 import dev.remozio.phone.transport.ApprovalCarrierRoute
 import dev.remozio.phone.transport.DirectTCPConnector
+import dev.remozio.phone.transport.openHedgedTransport
 import dev.remozio.protocol.PairingInvitation
 import dev.remozio.protocol.PairingInvitationV2
 import java.net.InetSocketAddress
@@ -74,7 +75,9 @@ private fun androidNamedRoutes(context: Context, type: String, name: String): Fl
                             val endpoint = InetSocketAddress(address, info.port)
                             if (!emitted.add(network to endpoint)) continue
                             trySend(ApprovalCarrierRoute { parent ->
-                                DirectTCPConnector { network.socketFactory.createSocket() }.connect(parent, endpoint)
+                                openHedgedTransport(parent) { owner ->
+                                    DirectTCPConnector { network.socketFactory.createSocket() }.connect(owner, endpoint)
+                                }
                             })
                         }
                     }
