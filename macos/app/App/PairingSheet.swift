@@ -338,12 +338,15 @@ struct PairingSheetContent: View {
     var rePairTitle: String? = nil
     @State private var copiedCredential: PairingPasteboardEntry? = nil
     @State private var enteredGroup = ""
+    @FocusState private var titleFocused: Bool
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             Group {
                 if let rePairTitle { Text("Re-pair \(rePairTitle)") }
                 else { Text("Pair a phone") }
             }.font(.title2).accessibilityAddTraits(.isHeader)
+                // The title takes the first focus, so a stray Space or Return does not press Cancel. Tab still reaches Cancel.
+                .focusable().focused($titleFocused).focusEffectDisabled()
             // Without a scroll view, the sheet takes the height of each step, so nothing is hidden.
             VStack(alignment: .leading, spacing: 16) {
                 content
@@ -362,8 +365,13 @@ struct PairingSheetContent: View {
             }
         }
         .padding(24).frame(width: 520).frame(minHeight: 240).fixedSize(horizontal: false, vertical: true)
+        .defaultFocus($titleFocused, true)
+        .onAppear { titleFocused = true }
+        // A focused control that is disabled or removed can pass its focus to Cancel.
+        .onChange(of: working) { _, working in if working { titleFocused = true } }
         .onChange(of: state.invitationText) { _, _ in clearCopiedCredential() }
         .onChange(of: state.phase) { _, phase in
+            titleFocused = true
             if phase != .waitingForPhone { clearCopiedCredential() }
             if phase != .comparing { enteredGroup = "" }
             if phase == .comparisonFailed {
