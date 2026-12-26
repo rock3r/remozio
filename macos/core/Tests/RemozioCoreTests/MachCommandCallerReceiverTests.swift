@@ -8352,9 +8352,13 @@ extension MachCommandCallerReceiverTests {
                 let fixture = try CommandRequestFixture(owned: true), authority = try XCTUnwrap(fixture.authority)
                 let launcher = try dispatchLauncher(fixture), admissionPort = try Endpoint(), terminal = try Endpoint()
                 let marker = fixture.root.appendingPathComponent("started")
+                // macOS can lose a stop signal that arrives during exec, so the target must not exec after the marker.
+                let blocked = fixture.root.appendingPathComponent("blocked")
+                XCTAssertEqual(mkfifo(blocked.path, 0o600), 0)
                 let (_, command, submission, profile) = try ownerIOCommand(admission: admissionPort, terminal: terminal,
                     executablePath: "/bin/sh", arguments: [Data("sh".utf8), Data("-c".utf8),
-                        Data("printf ready > \"$1\"; exec /bin/sleep 60".utf8), Data("sh".utf8), Data(marker.path.utf8)],
+                        Data("printf ready > \"$1\"; read line <> \"$2\"".utf8), Data("sh".utf8), Data(marker.path.utf8),
+                        Data(blocked.path.utf8)],
                     wire: wire, ioMode: wire == 6 ? .pty : .pipes)
                 let request = try admitOwnedCommand(command, fixture: fixture), admission = try ownerAdmission(admissionPort, submission: submission, profile: profile)
                 _ = try ownerDecision(request, fixture: fixture, decline: false); try beginDispatch(fixture, request: request, launcher: launcher)
