@@ -185,8 +185,9 @@ struct RenderSetupPreview {
                 onRefresh: {}, onStart: {}, onCancel: {}, onClose: {})
             let host = NSHostingView(rootView: view.background(.background).environment(\.colorScheme, .light))
             host.appearance = app.appearance
-            let height: CGFloat = working || name == "done" ? 330 : 630
-            host.frame = NSRect(x: 0, y: 0, width: 560, height: height)
+            // The sheet takes this size, whatever the size of the window behind it.
+            host.frame = NSRect(origin: .zero, size: host.fittingSize)
+            guard host.frame.width == 560, host.frame.height > 250 else { fatalError("\(name) is squeezed to \(host.frame.size)") }
             let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
             window.contentView = host
             host.layoutSubtreeIfNeeded()

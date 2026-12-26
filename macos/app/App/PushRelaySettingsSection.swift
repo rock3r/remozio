@@ -9,6 +9,10 @@ struct PushRelaySettingsSection: View {
     @State private var failed = false
     @State private var notSetUp = false
     @State private var working = false
+    @State private var checks = 0
+    @State private var unanswered = false
+
+    private struct Waiting: Equatable { let checking: Bool, checks: Int }
 
     var body: some View {
         Section("Push notifications") {
@@ -32,7 +36,7 @@ struct PushRelaySettingsSection: View {
                 Text("Remozio could not reach its background service. Try again in a moment.")
                     .foregroundStyle(.red)
             } else if let reply {
-                Text(Self.describe(reply)).foregroundStyle(reply.status == .ready ? Color.secondary : Color.orange)
+                Text(unanswered ? "The relay has not answered yet. Select Check to try again." : Self.describe(reply)).foregroundStyle(reply.status == .ready ? Color.secondary : Color.orange)
                 if reply.status == .macNotAllowed || reply.status == .checking || reply.status == .notConfigured {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("To allow this Mac, run this command where the `cf` tool is signed in to the relay's Cloudflare account, then select Check:")
@@ -49,9 +53,24 @@ struct PushRelaySettingsSection: View {
             }
         }
         .task { send(.read) }
+        .task(id: Waiting(checking: reply?.status == .checking, checks: checks)) { await waitForAnswer() }
+    }
+
+    /// Root answers a check before the relay does, so the view reads the status until it changes (#1306).
+    private func waitForAnswer() async {
+        guard reply?.status == .checking else { return }
+        for _ in 0..<30 {
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            guard !working, let next = try? await PushRelaySettingsClient.forCurrentAccount().call(.read) else { continue }
+            guard !Task.isCancelled, !working else { return }
+            if next.status != .checking { reply = next; return }
+        }
+        unanswered = true
     }
 
     private func send(_ request: PushRelayControlRequest) {
+        unanswered = false
+        if request != .read { checks += 1 }
         working = true
         Task {
             defer { working = false }

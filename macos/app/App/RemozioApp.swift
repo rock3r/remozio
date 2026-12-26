@@ -250,8 +250,13 @@ private struct MainWindow: View {
                 .menuIndicator(.hidden)
             }
             .task { await refreshSetup() }
-            .onChange(of: scenePhase) { _, next in
-                if next == .active { Task { await refreshSetup() } }
+            .onAppActivation { Task { await refreshSetup() } }
+            .task(id: setup.state) {
+                // System Settings can stay next to this window, so the app may not become active after the approval.
+                while setup.state == .requiresApproval {
+                    do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                    await setup.refreshAfterApproval()
+                }
             }
             .onChange(of: presence.status?.binding) {
                 phones = nil
@@ -362,7 +367,6 @@ private struct RemozioMenu: View {
 }
 
 private struct LoginItemSettingsSection: View {
-    @Environment(\.scenePhase) private var scenePhase
     let controls: MacLoginItemControls
     var body: some View {
         Section("Start at login") {
@@ -384,9 +388,7 @@ private struct LoginItemSettingsSection: View {
                 .disabled(controls.changing)
         }
         .task { controls.refresh() }
-        .onChange(of: scenePhase) { _, next in
-            if next == .active { controls.refresh() }
-        }
+        .onAppActivation { controls.refresh() }
     }
     private var statusText: Text {
         switch controls.state {
@@ -512,6 +514,7 @@ private struct AccountSetupSheet: View {
             }
         }
         .padding(24).frame(width: 540)
+        .fixedSize(horizontal: false, vertical: true)
         .task { await controls.refresh() }
         .onDisappear { work?.cancel() }
     }

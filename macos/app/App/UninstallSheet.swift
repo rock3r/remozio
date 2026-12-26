@@ -72,10 +72,17 @@ struct UninstallSettingsSection: View {
     }
 }
 
+extension View {
+    /// Runs when the user comes back to the app, for example from System Settings. On macOS `scenePhase` stays
+    /// `.active` while a window is visible, so it does not report this (#1299).
+    func onAppActivation(perform action: @escaping () -> Void) -> some View {
+        onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in action() }
+    }
+}
+
 struct UninstallSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
-    @Environment(\.scenePhase) private var scenePhase
     let controls: MacUninstallControls
 
     var body: some View {
@@ -119,8 +126,10 @@ struct UninstallSheet: View {
         .frame(minWidth: 420, idealWidth: 480)
         .interactiveDismissDisabled(controls.removing)
         .task { await controls.refresh() }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active { Task { await controls.refresh() } }
+        .onAppActivation {
+            // Only Full Disk Access changes outside the app. Another failure stays until the user tries again.
+            guard controls.failure == nil || controls.failure == .fullDiskAccessDenied else { return }
+            Task { await controls.refresh() }
         }
         .onDisappear { controls.close() }
     }
