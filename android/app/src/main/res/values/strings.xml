@@ -155,6 +155,7 @@
     <string name="status_authorization_expired">Remozio authorization expired</string>
     <string name="status_target_expired">Target timed out</string>
     <string name="status_age_lower_bound">First seen at least %1$s s ago</string>
+    <string name="status_first_seen">Your Mac first saw this request at %1$s or earlier.</string>
     <string name="status_clock_uncertain">Timing paused after a clock change. Waiting for a new host status.</string>
     <string name="status_delivery_unknown">Delivery delay is unknown. This request may be older.</string>
     <string name="status_authorization_elapsed">Authorization countdown elapsed · current host status needed</string>
@@ -424,6 +425,8 @@
     <string name="commands_paired_account">Paired host account</string>
     <string name="commands_request_number">Command request %1$d</string>
     <string name="commands_waiting_status">Waiting for the host to confirm the request status.</string>
+    <string name="commands_finished">%1$s · %2$s · %3$s</string>
+    <string name="commands_finished_without_time">%1$s · %2$s</string>
     <string name="commands_review">Review request</string>
     <string name="commands_capacity">Some requests did not fit. Existing requests still receive updates while connected. After requests finish, reconnect to try loading the missing requests.</string>
     <string name="pairing_biometric_title">Pair this Mac</string>
@@ -454,6 +457,8 @@
     <string name="pairing_setup_lan_denied">Allow local network access to find your Mac. You can also change this permission in Android settings.</string>
     <string name="pairing_setup_connect">Connect to Mac</string>
     <string name="pairing_setup_waiting">Choose this phone on your Mac and approve its setup prompt.</string>
+    <string name="pairing_setup_already_paired">This phone is already paired with this Mac. To pair again, open Paired phones on your Mac and revoke this phone. Then choose Re-pair on the Mac and scan the new code.</string>
+    <string name="pairing_setup_open_macs">Open Your Macs</string>
     <string name="pairing_repair_connect">Re-pair</string>
     <string name="pairing_repair_pending">Check the pending setup in Your Macs. To use a new phone ID, start a new pairing on the Mac. The pending setup stays available for recovery.</string>
     <string name="pairing_repair_unavailable">This invitation does not match an eligible pairing on this phone.</string>

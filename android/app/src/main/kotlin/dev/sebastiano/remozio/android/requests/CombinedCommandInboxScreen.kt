@@ -4,7 +4,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -96,9 +95,10 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
                         }
                     } else {
                         if (requests.isEmpty()) item { Text(stringResource(R.string.commands_empty)) }
-                        itemsIndexed(requests, key = { _, request -> request.key }) { index, request ->
-                            CommandRequestRow(request.session, index + 1, onOpen = { navigation.show(request) },
-                                macName = commandMacLabel(request.owner, owners),
+                        items(requests, key = { it.key }) { request ->
+                            val macName = commandMacLabel(request.owner, owners)
+                            CommandRequestRow(request.session, macName, macName, request.connection.record.enrollment.phoneID,
+                                onOpen = { navigation.show(request) },
                                 accountName = stringResource(R.string.commands_account_suffix, commandAccountSuffix(request.owner, owners)),
                                 denying = CommandNotificationTarget.from(request).encode() in denying)
                         }

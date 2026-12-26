@@ -130,7 +130,7 @@ private fun RemozioScreen(pairing: PairingViewModel, activity: ComponentActivity
             else -> CombinedCommandInboxScreen(pairing::open, navigation, pairing::openRecovery)
         }
     }
-    PairingSetupSheet(pairing, activity)
+    PairingSetupSheet(pairing, activity, onOpenMacs = { pairing.close(); destination = 1 })
 }
 
 /** The same adaptive navigation shell is used by the app and its debug display fixtures. */

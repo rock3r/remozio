@@ -9,6 +9,7 @@ import dev.sebastiano.remozio.android.RemozioApplication
 import dev.sebastiano.remozio.android.biometrics.AndroidPairingBiometrics
 import dev.sebastiano.remozio.android.biometrics.PairingBiometricResult
 import dev.remozio.protocol.CborValue
+import dev.remozio.protocol.PairingInvitation
 import dev.remozio.protocol.PairingInvitationV2
 import dev.remozio.protocol.PairingTranscript
 import dev.remozio.protocol.RePairInvitation
@@ -17,7 +18,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 internal enum class RePairAvailability { ELIGIBLE, PENDING, UNAVAILABLE }
-internal enum class PairingPhase { CLOSED, INPUT, CONNECTING, COMPARING, PREPARING, BIOMETRIC, SUBMITTING, COMPLETE, RECOVERY_PENDING, FAILED, RE_PAIR_FAILED, EXPIRED, CLOSING }
+internal enum class PairingPhase { CLOSED, INPUT, CONNECTING, COMPARING, PREPARING, BIOMETRIC, SUBMITTING, COMPLETE, RECOVERY_PENDING, ALREADY_PAIRED, FAILED, RE_PAIR_FAILED, EXPIRED, CLOSING }
 internal data class PairingScreenState(
     val phase: PairingPhase = PairingPhase.CLOSED,
     val phoneSuffix: String = "",
@@ -41,6 +42,7 @@ internal fun PairingScreenState.connectionFailed(
     val phase = when (failure) {
         is RePairAlreadyPending -> PairingPhase.RECOVERY_PENDING
         is PairingDeadlineExpired -> PairingPhase.EXPIRED
+        is MacAlreadyPaired -> if (cleanupSucceeded) PairingPhase.ALREADY_PAIRED else PairingPhase.FAILED
         else -> if (isRePair && cleanupSucceeded) PairingPhase.RE_PAIR_FAILED else PairingPhase.FAILED
     }
     val missingBiometric = biometricNotEnrolled && (phase == PairingPhase.FAILED || phase == PairingPhase.RE_PAIR_FAILED)
@@ -71,6 +73,15 @@ internal class PairingViewModel(private val app: RemozioApplication) : ViewModel
         foreground = value
         if (!value) foregroundRevision++
     }
+    /** When the phone cannot tell, the same check in the attempt still decides. */
+    suspend fun isAlreadyPaired(invitation: PairingInvitation): Boolean = try {
+        app.pairing.isAlreadyPaired(invitation)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        false
+    }
+
     suspend fun inspectRePair(input: String): RePairAvailability =
         inspectRePair { RePairInvitation.importText(input.trim()) }
 

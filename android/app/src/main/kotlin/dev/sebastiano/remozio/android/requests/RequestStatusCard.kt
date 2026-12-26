@@ -4,13 +4,22 @@ import dev.remozio.phone.requests.TrackedRequestStatus
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
@@ -20,6 +29,10 @@ import androidx.compose.ui.unit.dp
 import dev.sebastiano.remozio.android.R
 import dev.remozio.protocol.RequestPhase
 import dev.remozio.protocol.RequestStatusReason
+import java.text.DateFormat
+import java.time.Instant
+import java.time.ZoneId
+import java.util.Date
 
 internal enum class StatusHeadline {
     QUEUED, PRESENTED, AUTHORIZED, EXECUTING, SUCCEEDED, FAILED, UNKNOWN, DECLINED,
@@ -99,7 +112,76 @@ internal fun requestSummaryHeadline(snapshot: TrackedRequestStatus, denying: Boo
     if (denying && snapshot.status.phase in setOf(RequestPhase.QUEUED, RequestPhase.PRESENTED)) R.string.approval_denying
     else statusHeadlineResource(snapshot)
 
-/** List summary. Full inspection keeps the complete signed timing and outcome explanation. */
+/** Wall-clock times of a finished request. The real times are these or earlier, because the delivery delay is unknown. */
+internal class FinishedRequestTimes(val ended: Long, val firstSeen: Long)
+
+/** Null for a request that did not finish, or after a clock change, when the phone cannot place it in time. */
+internal fun finishedRequestTimes(snapshot: TrackedRequestStatus, nowMillis: Long): FinishedRequestTimes? {
+    val lifetime = snapshot.status.terminalAgeMs ?: return null
+    val age = snapshot.timing.ageLowerBoundMs
+    if (snapshot.timing.clockUncertain || nowMillis < 0 || age > nowMillis.toULong() || lifetime > age) return null
+    return FinishedRequestTimes(ended = nowMillis - (age - lifetime).toLong(), firstSeen = nowMillis - age.toLong())
+}
+
+/** Only the time for today. Another day adds its date. */
+internal fun requestTimeText(millis: Long, nowMillis: Long, zone: ZoneId, time: DateFormat, date: DateFormat): String {
+    fun day(value: Long) = Instant.ofEpochMilli(value).atZone(zone).toLocalDate()
+    val moment = Date(millis)
+    return if (day(millis) == day(nowMillis)) time.format(moment) else "${date.format(moment)} ${time.format(moment)}"
+}
+
+/** What the approval sheet said about a finished request, when the result line does not say it. */
+internal fun finishedRequestNotes(snapshot: TrackedRequestStatus, phoneID: ByteArray): List<Int> = buildList {
+    val decidedBy = snapshot.status.decisionPhoneID
+    if (decidedBy != null) add(if (decidedBy.contentEquals(phoneID)) R.string.status_phone_decided else R.string.approval_other_phone)
+    when (snapshot.status.phase) {
+        RequestPhase.DECLINED -> add(R.string.approval_denied)
+        RequestPhase.EXPIRED -> add(R.string.approval_expired_detail)
+        else -> Unit
+    }
+}
+
+/** One line with the result, the Mac and the time. [identity] and the other facts are behind Details. */
+@Composable
+internal fun FinishedRequestSummary(snapshot: TrackedRequestStatus, macName: String, phoneID: ByteArray, identity: List<String>) {
+    var details by rememberSaveable { mutableStateOf(false) }
+    val timing = snapshot.timing
+    // The age grows with the clock, so the times are taken once and do not move.
+    val times = remember(snapshot.status.revision, timing.clockUncertain) { finishedRequestTimes(snapshot, System.currentTimeMillis()) }
+    val result = stringResource(statusHeadlineResource(snapshot))
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(if (times == null) stringResource(R.string.commands_finished_without_time, result, macName)
+                else stringResource(R.string.commands_finished, result, macName, requestTime(times.ended)),
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite })
+            TextButton(onClick = { details = !details }) {
+                Text(stringResource(if (details) R.string.approval_hide_details else R.string.approval_details))
+            }
+        }
+        if (details) {
+            val facts = buildList {
+                addAll(identity)
+                finishedRequestNotes(snapshot, phoneID).forEach { add(stringResource(it)) }
+                add(if (times == null) stringResource(R.string.status_age_lower_bound, seconds(timing.ageLowerBoundMs))
+                    else stringResource(R.string.status_first_seen, requestTime(times.firstSeen)))
+                snapshot.status.terminalAgeMs?.let { add(stringResource(R.string.status_terminal_age, seconds(it))) }
+                if (timing.clockUncertain) add(stringResource(R.string.status_clock_uncertain))
+                if (timing.deliveryDelayUnknown) add(stringResource(R.string.status_delivery_unknown))
+            }
+            facts.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
+        }
+    }
+}
+
+@Composable
+private fun requestTime(millis: Long): String {
+    val context = LocalContext.current
+    return requestTimeText(millis, System.currentTimeMillis(), ZoneId.systemDefault(),
+        android.text.format.DateFormat.getTimeFormat(context), android.text.format.DateFormat.getMediumDateFormat(context))
+}
+
+/** List summary of a request that did not finish. The approval sheet keeps the complete signed timing. */
 @Composable
 internal fun RequestStatusSummary(snapshot: TrackedRequestStatus, denying: Boolean = false) {
     val status = snapshot.status
@@ -110,20 +192,16 @@ internal fun RequestStatusSummary(snapshot: TrackedRequestStatus, denying: Boole
         Text(stringResource(R.string.status_age_lower_bound, seconds(timing.ageLowerBoundMs)), style = MaterialTheme.typography.bodySmall)
         if (timing.clockUncertain) Text(stringResource(R.string.status_clock_uncertain), style = MaterialTheme.typography.bodySmall)
         if (timing.deliveryDelayUnknown) Text(stringResource(R.string.status_delivery_unknown), style = MaterialTheme.typography.bodySmall)
-        if (!status.phase.isTerminal) {
-            timing.authorizationRemainingUpperBoundMs?.let { remaining ->
-                Text(if (remaining == 0uL) stringResource(R.string.status_authorization_elapsed)
-                    else stringResource(R.string.status_authorization_remaining, secondsCeiling(remaining)), style = MaterialTheme.typography.bodySmall)
-            }
-            timing.estimatedTargetRemainingMs?.let { remaining ->
-                Text(if (remaining == 0uL) stringResource(R.string.status_estimate_elapsed)
-                    else stringResource(R.string.status_estimate_remaining, secondsCeiling(remaining)), style = MaterialTheme.typography.bodySmall)
-                Text(stringResource(R.string.status_estimate_explanation), style = MaterialTheme.typography.bodySmall)
-            }
-            if (status.lateObservation) Text(stringResource(R.string.status_late_observation), style = MaterialTheme.typography.bodySmall)
-        } else {
-            status.terminalAgeMs?.let { Text(stringResource(R.string.status_terminal_age, seconds(it)), style = MaterialTheme.typography.bodySmall) }
+        timing.authorizationRemainingUpperBoundMs?.let { remaining ->
+            Text(if (remaining == 0uL) stringResource(R.string.status_authorization_elapsed)
+                else stringResource(R.string.status_authorization_remaining, secondsCeiling(remaining)), style = MaterialTheme.typography.bodySmall)
         }
+        timing.estimatedTargetRemainingMs?.let { remaining ->
+            Text(if (remaining == 0uL) stringResource(R.string.status_estimate_elapsed)
+                else stringResource(R.string.status_estimate_remaining, secondsCeiling(remaining)), style = MaterialTheme.typography.bodySmall)
+            Text(stringResource(R.string.status_estimate_explanation), style = MaterialTheme.typography.bodySmall)
+        }
+        if (status.lateObservation) Text(stringResource(R.string.status_late_observation), style = MaterialTheme.typography.bodySmall)
         if (status.decisionPhoneID != null) Text(stringResource(R.string.status_phone_decided), style = MaterialTheme.typography.bodySmall)
     }
 }

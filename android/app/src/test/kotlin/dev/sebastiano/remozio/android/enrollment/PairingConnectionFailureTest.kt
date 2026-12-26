@@ -70,6 +70,15 @@ class PairingConnectionFailureTest {
         }
     }
 
+    @Test fun anActivePairingIsNotReportedAsANetworkProblem() {
+        val state = connecting.connectionFailed(MacAlreadyPaired(), isRePair = false, cleanupSucceeded = true)
+        assertEquals(PairingPhase.ALREADY_PAIRED, state.phase)
+        assertFalse(state.mayHaveSavedSetup)
+        val incomplete = connecting.connectionFailed(MacAlreadyPaired(), isRePair = false, cleanupSucceeded = false)
+        assertEquals(PairingPhase.FAILED, incomplete.phase)
+        assertTrue(incomplete.mayHaveSavedSetup)
+    }
+
     @Test fun pendingAndExpiredRePairKeepTheirOwnStates() {
         val pending = connecting.connectionFailed(RePairAlreadyPending(), isRePair = true, cleanupSucceeded = true)
         assertEquals(PairingPhase.RECOVERY_PENDING, pending.phase)

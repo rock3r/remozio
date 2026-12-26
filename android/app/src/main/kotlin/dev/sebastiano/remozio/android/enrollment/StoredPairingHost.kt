@@ -15,6 +15,7 @@ import dev.remozio.phone.transport.PairingRecoveryRelayLease
 import java.util.concurrent.atomic.AtomicBoolean
 import dev.remozio.protocol.CborValue
 import dev.remozio.protocol.PairingExpiryReceipt
+import dev.remozio.protocol.PairingInvitation
 import dev.remozio.protocol.PairingProofPurpose
 import dev.remozio.protocol.PairingTranscript
 import dev.remozio.protocol.RePairInvitation
@@ -25,6 +26,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+
+/** An ordinary invitation never replaces a pairing that works. The user revokes it on the Mac and pairs again from there. */
+internal class MacAlreadyPaired : IllegalStateException("This phone is already paired with this Mac")
+
+/** The working pairing with the Mac and account of an ordinary [invitation], if there is one. */
+internal fun EnrollmentSnapshot.activePairing(invitation: PairingInvitation): StoredPhoneEnrollment? = entries.firstOrNull {
+    it.phase == EnrollmentPhase.ACTIVE && it.enrollment.macID == invitation.macID && it.enrollment.accountID == invitation.accountID
+}
 
 /** Trusted setup entry point. The caller authenticates the Mac and verifies the human code before preparation. */
 internal class StoredPairingHost(
@@ -44,6 +53,11 @@ internal class StoredPairingHost(
     /** Explicit setup reads can initialize storage. Ordinary inventory reads keep using openExisting. */
     suspend fun setupSnapshot(): EnrollmentSnapshot = withContext(dispatcher) {
         enrollmentAccess.withLock { openForSetup().use { it.snapshot() } }
+    }
+
+    /** Lets the user know before the connection starts. It changes nothing. */
+    suspend fun isAlreadyPaired(invitation: PairingInvitation): Boolean = withContext(dispatcher) {
+        enrollmentAccess.withLock { openExisting()?.use { it.snapshot().activePairing(invitation) } != null }
     }
 
     suspend fun inspectRePair(invitation: RePairInvitation, recoveryRecordID: CborValue.Bytes? = null): StoredPhoneEnrollment =

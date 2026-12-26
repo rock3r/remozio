@@ -211,6 +211,36 @@ class StoredPairingHostTest {
         assertTrue(keys.allocated.isEmpty())
     }
 
+    @Test fun anOrdinaryInvitationFromAPairedMacIsRecognizedBeforeAnyKeyIsMade() = runBlocking<Unit> {
+        val h = host(); val old = record(1)
+        val invitation = envelope(old).invitation
+        assertFalse(h.isAlreadyPaired(invitation))
+        h.prepare(old, transcript(old), 0u, 1u)
+        assertFalse(h.isAlreadyPaired(invitation))
+        h.activate(old.recordID, receipt(transcript(old)))
+        assertTrue(h.isAlreadyPaired(invitation))
+        assertFalse(h.isAlreadyPaired(envelope(record(2, mac = 22)).invitation))
+        val stored = storage.replacements
+        val stopped = IllegalStateException("Stop before generating a hardware key")
+        var allocations = 0
+        val parent = CoroutineScope(checkNotNull(currentCoroutineContext()[Job]))
+        fun attempt() = AndroidPairingAttempt(parent, h, { error("Unexpected Android context access") }) { _, _ ->
+            allocations++
+            throw stopped
+        }
+        val blocked = attempt()
+        try { assertFailsWith<MacAlreadyPaired> { blocked.connect(invitation.exportText()) } } finally { blocked.closeAndJoin() }
+        assertEquals(0, allocations); assertEquals(stored, storage.replacements)
+
+        h.remove(old.recordID, 2u)
+        assertFalse(h.isAlreadyPaired(invitation))
+        val allowed = attempt()
+        try {
+            assertEquals(stopped.message, assertFailsWith<IllegalStateException> { allowed.connect(invitation.exportText()) }.message)
+        } finally { allowed.closeAndJoin() }
+        assertEquals(1, allocations)
+    }
+
     @Test fun androidAttemptReservesTheDurableSlotBeforeItsFirstHardwareKeyRequest() = runBlocking {
         val keys = RePairKeys()
         val h = rePairHost(keys)
