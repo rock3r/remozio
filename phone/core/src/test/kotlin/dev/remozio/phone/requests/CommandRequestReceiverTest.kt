@@ -843,6 +843,43 @@ class CommandRequestReceiverTest {
         assertEquals(RequestPhase.PRESENTED, exact.status?.phase)
         enrollment.close()
     }
+    @Test fun aLiveConnectionAnswersAboutARequestThatItNeverOfferedAndStaysOpen() = runBlocking<Unit> {
+        withTimeout(3000) {
+            val mac = Mac(); val enrollment = mac.enroll(); val wire = Wire(scope()); val receiver = bind(enrollment, wire)
+            val receiving = async { receiver.run() }
+            val query = mac.query()
+            receiver.queryStatus(query)
+            assertEquals(query.requestID, RequestStatusQuery.decode(wire.sent.receive()).requestID)
+            // The Mac repeats the status of an open request without another question.
+            repeat(2) { wire.queue.send(mac.status()) }
+            assertEquals(RequestPhase.PRESENTED, query.statuses.first { it != null }?.phase)
+            wire.queue.send(mac.status(terminal = true))
+            assertEquals(RequestPhase.EXPIRED, query.statuses.first { it?.phase != RequestPhase.PRESENTED }?.phase)
+            assertTrue(enrollment.sessions().isEmpty(), "An answer creates no request")
+            assertFalse(wire.closed)
+            receiver.close(); receiving.await(); enrollment.close()
+        }
+    }
+    @Test fun aLiveAnswerWithAnotherDigestIsIgnoredWithoutEndingTheConnection() = runBlocking<Unit> {
+        val mac = Mac(); val enrollment = mac.enroll(); val wire = Wire(scope()); val receiver = bind(enrollment, wire)
+        val stale = mac.query(id(9, 32))
+        receiver.queryStatus(stale)
+        repeat(2) { wire.queue.send(mac.status()) }; wire.queue.close()
+        receiver.run()
+        assertNull(stale.status); enrollment.close()
+    }
+    @Test fun aLiveAnswerNeedsAQuestionAndTheKeyOfTheMac() = runBlocking<Unit> {
+        withTimeout(3000) {
+            for (asked in listOf(false, true)) {
+                val mac = Mac(); val enrollment = mac.enroll(); val wire = Wire(scope()); val receiver = bind(enrollment, wire)
+                val query = mac.query()
+                if (asked) receiver.queryStatus(query)
+                wire.queue.send(if (asked) Mac().status(terminal = true) else mac.status(terminal = true))
+                assertFailsWith<IOException> { receiver.run() }
+                assertNull(query.status); enrollment.close()
+            }
+        }
+    }
     @Test fun aMacThatNoLongerKnowsTheRequestCompletesTheSnapshotWithoutAnAnswer() = runBlocking<Unit> {
         val mac = Mac(); val enrollment = mac.enroll(); val wire = Wire(scope()); val query = mac.query()
         wire.snapshotReply(emptyList())
