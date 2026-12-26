@@ -6,23 +6,31 @@ import dev.remozio.phone.requests.TrackedRequestStatus
 import dev.remozio.protocol.RequestPhase
 import dev.remozio.protocol.RequestStatusPayload
 import dev.remozio.protocol.RequestStatusReason
+import dev.sebastiano.remozio.android.R
+import java.text.SimpleDateFormat
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.util.Locale
+import java.util.TimeZone
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 
 class RequestStatusPresentationTest {
     private fun snapshot(phase: RequestPhase, reason: RequestStatusReason, estimateRemaining: ULong? = null,
-        clockUncertain: Boolean = false): TrackedRequestStatus {
+        clockUncertain: Boolean = false, age: ULong = 70_000u, decidedBy: ByteArray? = null): TrackedRequestStatus {
         val id = ByteArray(16)
         val pending = phase == RequestPhase.QUEUED || phase == RequestPhase.PRESENTED
         val status = RequestStatusPayload(id, id, id, ByteArray(32), ByteArray(32), 1u, phase, reason, id,
             70_000u, if (pending) 0u else null, if (estimateRemaining == null) null else 60_000u,
-            false, if (phase.isTerminal) 69_000u else null, null)
-        return TrackedRequestStatus(status, RequestTiming(70_000u, if (pending) 0u else null, estimateRemaining, clockUncertain))
+            false, if (phase.isTerminal) 69_000u else null, decidedBy)
+        return TrackedRequestStatus(status, RequestTiming(age, if (pending) 0u else null, estimateRemaining, clockUncertain))
     }
 
     @Test fun aDenialOnItsWayNeverReplacesASignedResult() {
         val pending = snapshot(RequestPhase.PRESENTED, RequestStatusReason.NONE)
-        assertEquals(dev.sebastiano.remozio.android.R.string.approval_denying, requestSummaryHeadline(pending, denying = true))
+        assertEquals(R.string.approval_denying, requestSummaryHeadline(pending, denying = true))
         assertEquals(statusHeadlineResource(pending), requestSummaryHeadline(pending, denying = false))
         for (result in listOf(snapshot(RequestPhase.SUCCEEDED, RequestStatusReason.VERIFIED_RESULT),
             snapshot(RequestPhase.DECLINED, RequestStatusReason.DECLINED))) {
@@ -57,6 +65,41 @@ class RequestStatusPresentationTest {
         assertEquals(StatusHeadline.CANCELLED, statusHeadline(snapshot(RequestPhase.CANCELLED, RequestStatusReason.USER_CANCELLED)))
         assertEquals(StatusHeadline.RESTART_CANCELLED, statusHeadline(snapshot(RequestPhase.CANCELLED, RequestStatusReason.AUTHORITY_RESTARTED)))
         assertEquals(StatusHeadline.NOT_DISPATCHED, statusHeadline(snapshot(RequestPhase.CANCELLED, RequestStatusReason.NO_DISPATCH_PROVED)))
+    }
+
+    @Test fun aFinishedRequestKeepsItsTimesWhileItsAgeGrows() {
+        val now = 1_000_000_000L
+        for (later in listOf(0L, 3_600_000L)) {
+            val times = assertNotNull(finishedRequestTimes(
+                snapshot(RequestPhase.SUCCEEDED, RequestStatusReason.VERIFIED_RESULT, age = 70_000u + later.toULong()), now + later))
+            assertEquals(now - 1_000L, times.ended)
+            assertEquals(now - 70_000L, times.firstSeen)
+        }
+    }
+
+    @Test fun noTimeIsClaimedWithoutAnEndOrAReliableClock() {
+        val now = 1_000_000_000L
+        assertNull(finishedRequestTimes(snapshot(RequestPhase.PRESENTED, RequestStatusReason.NONE), now))
+        assertNull(finishedRequestTimes(snapshot(RequestPhase.SUCCEEDED, RequestStatusReason.VERIFIED_RESULT, clockUncertain = true), now))
+        assertNull(finishedRequestTimes(snapshot(RequestPhase.SUCCEEDED, RequestStatusReason.VERIFIED_RESULT, age = ULong.MAX_VALUE), now))
+    }
+
+    @Test fun onlyAnotherDayShowsItsDate() {
+        val zone = ZoneId.of("Europe/Rome")
+        fun format(pattern: String) = SimpleDateFormat(pattern, Locale.ROOT).apply { timeZone = TimeZone.getTimeZone(zone) }
+        fun millis(text: String) = LocalDateTime.parse(text).atZone(zone).toInstant().toEpochMilli()
+        fun text(at: String) = requestTimeText(millis(at), millis("2026-12-26T00:30"), zone, format("HH:mm"), format("yyyy-MM-dd"))
+        assertEquals("00:10", text("2026-12-26T00:10"))
+        assertEquals("2026-12-25 23:50", text("2026-12-25T23:50"))
+    }
+
+    @Test fun detailsNameTheDecidingPhoneAndSayWhenNothingRan() {
+        val mine = ByteArray(16) { 1 }; val other = ByteArray(16) { 2 }
+        fun notes(phase: RequestPhase, reason: RequestStatusReason, by: ByteArray?) = finishedRequestNotes(snapshot(phase, reason, decidedBy = by), mine)
+        assertEquals(listOf(R.string.status_phone_decided), notes(RequestPhase.SUCCEEDED, RequestStatusReason.VERIFIED_RESULT, mine))
+        assertEquals(listOf(R.string.approval_other_phone, R.string.approval_denied), notes(RequestPhase.DECLINED, RequestStatusReason.DECLINED, other))
+        assertEquals(listOf(R.string.approval_expired_detail), notes(RequestPhase.EXPIRED, RequestStatusReason.AUTHORIZATION_EXPIRED, null))
+        assertEquals(emptyList(), notes(RequestPhase.UNKNOWN, RequestStatusReason.OUTCOME_UNAVAILABLE, null))
     }
 
     @Test fun roundsAgeDownAndRemainingTimeUpWithoutOverflow() {

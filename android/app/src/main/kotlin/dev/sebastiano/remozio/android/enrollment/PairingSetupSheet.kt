@@ -15,6 +15,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
@@ -31,8 +32,11 @@ import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import java.util.concurrent.atomic.AtomicBoolean
+import com.google.mlkit.common.MlKitException
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
@@ -264,6 +268,8 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
         }
     }
     var denied by remember { mutableStateOf(false) }
+    /** The invitation came from the scanner, and the phone did not act on it yet. */
+    var scanned by remember { mutableStateOf(false) }
     var scannerBusy by remember { mutableStateOf(false) }
     var scannerFailed by remember { mutableStateOf(false) }
     var wrongInvitationVersion by remember { mutableStateOf(false) }
@@ -273,6 +279,20 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
         denied = !granted
         if (granted && canConnect) connect()
     }
+    fun requestConnection() {
+        if (context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED) connect()
+        else permission.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+    }
+    val lifecycleState by lifecycleOwner.lifecycle.currentStateAsState()
+    // The scanner covers this window. Its return also reads the biometric enrollment again.
+    val checking = !lifecycleState.isAtLeast(Lifecycle.State.RESUMED) ||
+        (if (rePairInput) availability == null else ordinary != null && isAlreadyPaired != null && alreadyPaired == null)
+    val scanStep = scannedCodeStep(checking, canConnect && !preview && state.phase == PairingPhase.INPUT)
+    LaunchedEffect(scanned, scanStep) {
+        if (!scanned || scanStep == ScannedCodeStep.WAIT) return@LaunchedEffect
+        scanned = false
+        if (scanStep == ScannedCodeStep.CONNECT) requestConnection()
+    }
     Column(modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         if (preview) Text(stringResource(R.string.pairing_setup_preview), color = MaterialTheme.colorScheme.error)
         Text(stringResource(R.string.pairing_setup_title), style = MaterialTheme.typography.headlineMedium,
@@ -280,7 +300,7 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
         if (state.phase == PairingPhase.INPUT) {
             Text(stringResource(if (recovery) R.string.pairing_certificate_recovery_intro else R.string.pairing_setup_intro))
             OutlinedButton(onClick = {
-                scannerBusy = true; scannerFailed = false; wrongInvitationVersion = false
+                scannerBusy = true; scannerFailed = false; scanned = false; wrongInvitationVersion = false
                 try {
                     val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).enableAutoZoom().build()
                     GmsBarcodeScanning.getClient(context, options).startScan()
@@ -298,9 +318,12 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
                                 } else if (legacyInputEnabled && text != null && isLegacyPairingInvitation(text.trim())) {
                                     invitation = text.trim()
                                 } else scannerFailed = true
+                                scanned = invitationV2 != null || invitation.isNotEmpty()
                             }
                         }
-                        .addOnFailureListener { if (scannerLive.get()) scannerFailed = true }
+                        .addOnFailureListener { failure ->
+                            if (scannerLive.get()) scannerFailed = !isCancelledScan((failure as? MlKitException)?.errorCode)
+                        }
                         .addOnCompleteListener { if (scannerLive.get()) scannerBusy = false }
                 } catch (_: RuntimeException) { scannerBusy = false; scannerFailed = true }
             }, enabled = !preview && !scannerBusy, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.pairing_setup_scan)) }
@@ -310,14 +333,20 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
                 Text(stringResource(R.string.pairing_setup_v2_wrong_field), color = MaterialTheme.colorScheme.error)
             }
             if (onConnectV2 != null) {
+                val textColor = MaterialTheme.colorScheme.onSurface.toArgb()
+                val hintColor = invitationHintColor(MaterialTheme.colorScheme).toArgb()
                 AndroidView(factory = { viewContext ->
                     val acceptLegacy: ((String) -> Unit)? = if (legacyInputEnabled) {
-                        { text -> invitationV2 = null; invitation = text }
+                        { text -> scanned = false; invitationV2 = null; invitation = text }
                     } else null
                     PairingInvitationV2Editor(viewContext, onLegacyInvitation = acceptLegacy) { parsed ->
+                        scanned = false
                         invitation = ""
                         invitationV2 = parsed
                     }
+                }, update = { editor ->
+                    editor.setTextColor(textColor)
+                    editor.setHintTextColor(hintColor)
                 }, modifier = Modifier.fillMaxWidth())
                 if (hasInvitation && alreadyPaired != true) Text(stringResource(R.string.pairing_setup_invitation_ready))
             } else {
@@ -325,6 +354,7 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
                     val v2 = text.trimStart().startsWith("remozio-pairing:v2:")
                     wrongInvitationVersion = v2
                     scannerFailed = false
+                    scanned = false
                     if (v2) invitation = ""
                     else if (text.length <= 16_384) invitation = text
                 }, label = { Text(stringResource(R.string.pairing_setup_invitation)) },
@@ -338,10 +368,8 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
                 else -> Unit
             }
             if (alreadyPaired == true) AlreadyPairedHint(onOpenMacs)
-            else if (!rePairInput || availability == RePairAvailability.ELIGIBLE) Button(onClick = {
-                if (context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED) connect()
-                else permission.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
-            }, enabled = !preview && canConnect, modifier = Modifier.fillMaxWidth()) {
+            else if (!rePairInput || availability == RePairAvailability.ELIGIBLE) Button(onClick = ::requestConnection,
+                enabled = !preview && canConnect, modifier = Modifier.fillMaxWidth()) {
                 Text(stringResource(if (rePairInput) R.string.pairing_repair_connect else R.string.pairing_setup_connect))
             }
         } else if (state.phase == PairingPhase.ALREADY_PAIRED) {

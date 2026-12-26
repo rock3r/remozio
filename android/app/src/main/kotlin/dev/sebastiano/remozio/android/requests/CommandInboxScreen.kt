@@ -67,7 +67,8 @@ internal fun CommandInboxScreen(mac: StoredMac, onBack: () -> Unit, navigation: 
             if (requests.isEmpty()) Text(stringResource(R.string.commands_empty))
             LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 itemsIndexed(requests, key = { _, session -> session.identity.requestID.copyBytes().joinToString("") { "%02x".format(it) } }) { index, session ->
-                    CommandRequestRow(session, index + 1, onOpen = { navigation.show(ScopedCommandRequest(checkNotNull(selectedOwner), session)) },
+                    CommandRequestRow(session, stringResource(R.string.commands_request_number, index + 1), mac.label,
+                        connection.record.enrollment.phoneID, onOpen = { navigation.show(ScopedCommandRequest(checkNotNull(selectedOwner), session)) },
                         denying = CommandNotificationTarget.from(connection.record, session).encode() in denying)
                 }
             }
@@ -77,8 +78,8 @@ internal fun CommandInboxScreen(mac: StoredMac, onBack: () -> Unit, navigation: 
 }
 
 @Composable
-internal fun CommandRequestRow(session: CommandRequestSession, number: Int, onOpen: () -> Unit, macName: String? = null, accountName: String? = null,
-    denying: Boolean = false) {
+internal fun CommandRequestRow(session: CommandRequestSession, title: String, macName: String, phoneID: CborValue.Bytes, onOpen: () -> Unit,
+    accountName: String? = null, denying: Boolean = false) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var snapshot by remember(session) { mutableStateOf<CommandRequestSnapshot?>(null) }
     LaunchedEffect(session, lifecycle) {
@@ -91,14 +92,19 @@ internal fun CommandRequestRow(session: CommandRequestSession, number: Int, onOp
     snapshot?.takeUnless { it.closed }?.let { current ->
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(macName ?: stringResource(R.string.commands_request_number, number), style = MaterialTheme.typography.titleMedium)
-                        accountName?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                val status = current.status
+                if (status != null && status.status.phase.isTerminal) {
+                    FinishedRequestSummary(status, macName, phoneID.copyBytes(), listOfNotNull(title.takeIf { it != macName }, accountName))
+                } else {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(title, style = MaterialTheme.typography.titleMedium)
+                            accountName?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                        }
+                        TextButton(onClick = onOpen) { Text(stringResource(R.string.commands_review)) }
                     }
-                    TextButton(onClick = onOpen) { Text(stringResource(R.string.commands_review)) }
+                    if (status != null) RequestStatusSummary(status, denying) else Text(stringResource(R.string.commands_waiting_status))
                 }
-                current.status?.let { RequestStatusSummary(it, denying) } ?: Text(stringResource(R.string.commands_waiting_status))
             }
         }
     }
