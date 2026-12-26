@@ -47,7 +47,8 @@ import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun PairingSetupSheet(model: PairingViewModel, activity: ComponentActivity, testV2: Boolean = false) {
+internal fun PairingSetupSheet(model: PairingViewModel, activity: ComponentActivity, testV2: Boolean = false,
+    onOpenMacs: (() -> Unit)? = null) {
     val state by model.state.collectAsState()
     if (state.phase == PairingPhase.CLOSED) return
     val lifecycle = activity.lifecycle
@@ -63,7 +64,8 @@ internal fun PairingSetupSheet(model: PairingViewModel, activity: ComponentActiv
     PairingSetupSurface(state, model::connect, model::confirmComparison, model::expire, model::close,
         inspectRePair = model::inspectRePair, onConnectV2 = { model.connectV2(it, offerDecisionProof = !testV2) },
         inspectRePairV2 = model::inspectRePairV2, legacyInputEnabled = !testV2,
-        biometrics = PairingBiometricHost(activity, model::biometricResult))
+        biometrics = PairingBiometricHost(activity, model::biometricResult),
+        isAlreadyPaired = model::isAlreadyPaired, onOpenMacs = onOpenMacs)
 }
 
 internal class PairingBiometricHost(
@@ -81,6 +83,8 @@ internal fun PairingSetupSurface(state: PairingScreenState, onConnect: (String) 
     inspectRePairV2: (suspend (PairingInvitationV2) -> RePairAvailability)? = null,
     legacyInputEnabled: Boolean = true,
     biometrics: PairingBiometricHost? = null,
+    isAlreadyPaired: (suspend (PairingInvitation) -> Boolean)? = null,
+    onOpenMacs: (() -> Unit)? = null,
 ) {
     var seconds by remember(state.transcript) { mutableLongStateOf(0) }
     val expire by rememberUpdatedState(onExpire)
@@ -116,7 +120,7 @@ internal fun PairingSetupSurface(state: PairingScreenState, onConnect: (String) 
                         if (preview || protection?.canMatch(state.phase, hasCode) == true) onCompare()
                     }, canMatch = canMatch, seconds = seconds, onClose = onClose, preview = preview, modifier = modifier,
                         inspectRePair = inspectRePair, onConnectV2 = onConnectV2, inspectRePairV2 = inspectRePairV2,
-                        legacyInputEnabled = legacyInputEnabled)
+                        legacyInputEnabled = legacyInputEnabled, isAlreadyPaired = isAlreadyPaired, onOpenMacs = onOpenMacs)
                     if (protection != null && biometrics != null && state.phase == PairingPhase.BIOMETRIC) {
                         PairingBiometricEffect(state, protection, biometrics)
                     }
@@ -192,6 +196,8 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
     onConnectV2: ((PairingInvitationV2) -> Boolean)?,
     inspectRePairV2: (suspend (PairingInvitationV2) -> RePairAvailability)?,
     legacyInputEnabled: Boolean,
+    isAlreadyPaired: (suspend (PairingInvitation) -> Boolean)?,
+    onOpenMacs: (() -> Unit)?,
 ) {
     val context = LocalContext.current
     var invitation by remember { mutableStateOf("") }
@@ -209,6 +215,18 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
     var v1Availability by remember(input) { mutableStateOf<RePairAvailability?>(null) }
     var v2Availability by remember(invitationV2) { mutableStateOf<RePairAvailability?>(null) }
     val availability = if (usesV2) v2Availability else v1Availability
+    // Only an ordinary invitation. The checks above cover the invitations that replace a pairing.
+    val ordinary = remember(input, invitationV2, usesV2, rePairInput) {
+        if (rePairInput) null else if (usesV2) invitationV2?.invitation else runCatching { PairingInvitation.importText(input) }.getOrNull()
+    }
+    /** Null while the phone still checks. */
+    var alreadyPaired by remember(ordinary) { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(ordinary, state.phase, preview, isAlreadyPaired) {
+        if (ordinary != null && state.phase == PairingPhase.INPUT && !preview && isAlreadyPaired != null) {
+            alreadyPaired = isAlreadyPaired(ordinary)
+        }
+    }
+    val pairingChecked = ordinary == null || isAlreadyPaired == null || alreadyPaired == false
     val hasInvitation = usesV2 || (legacyInputEnabled && input.isNotBlank())
     val recovery = state.recoveryRecordID != null
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
@@ -221,7 +239,7 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     val canConnect = hasInvitation && (!recovery || rePairInput) &&
-        (!rePairInput || availability == RePairAvailability.ELIGIBLE) &&
+        (!rePairInput || availability == RePairAvailability.ELIGIBLE) && pairingChecked &&
         biometric != PairingBiometricReadiness.NOT_ENROLLED
 
     fun connect() {
@@ -301,7 +319,7 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
                         invitationV2 = parsed
                     }
                 }, modifier = Modifier.fillMaxWidth())
-                if (hasInvitation) Text(stringResource(R.string.pairing_setup_invitation_ready))
+                if (hasInvitation && alreadyPaired != true) Text(stringResource(R.string.pairing_setup_invitation_ready))
             } else {
                 OutlinedTextField(value = invitation, onValueChange = { text ->
                     val v2 = text.trimStart().startsWith("remozio-pairing:v2:")
@@ -319,12 +337,15 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
                 RePairAvailability.UNAVAILABLE -> Text(stringResource(R.string.pairing_repair_unavailable))
                 else -> Unit
             }
-            if (!rePairInput || availability == RePairAvailability.ELIGIBLE) Button(onClick = {
+            if (alreadyPaired == true) AlreadyPairedHint(onOpenMacs)
+            else if (!rePairInput || availability == RePairAvailability.ELIGIBLE) Button(onClick = {
                 if (context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED) connect()
                 else permission.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
             }, enabled = !preview && canConnect, modifier = Modifier.fillMaxWidth()) {
                 Text(stringResource(if (rePairInput) R.string.pairing_repair_connect else R.string.pairing_setup_connect))
             }
+        } else if (state.phase == PairingPhase.ALREADY_PAIRED) {
+            AlreadyPairedHint(onOpenMacs)
         } else {
             val status = when (state.phase) {
                 PairingPhase.CONNECTING -> R.string.pairing_setup_waiting
@@ -371,6 +392,15 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
             enabled = state.phase != PairingPhase.CLOSING) {
             Text(stringResource(if (state.phase == PairingPhase.COMPLETE) R.string.pairing_setup_done else R.string.pairing_biometric_cancel))
         }
+    }
+}
+
+/** Says why this invitation cannot work, and how to pair again. */
+@Composable
+private fun AlreadyPairedHint(onOpenMacs: (() -> Unit)?) {
+    Text(stringResource(R.string.pairing_setup_already_paired), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+    if (onOpenMacs != null) OutlinedButton(onClick = onOpenMacs, modifier = Modifier.fillMaxWidth()) {
+        Text(stringResource(R.string.pairing_setup_open_macs))
     }
 }
 

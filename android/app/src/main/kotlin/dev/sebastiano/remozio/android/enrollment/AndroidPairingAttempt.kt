@@ -120,12 +120,12 @@ internal class AndroidPairingAttempt(
         val keyIDs = EnrollmentKeyRole.entries.map { CborValue.Bytes(randomID()) }
         if (rePair == null) {
             val snapshot = store.setupSnapshot()
+            if (snapshot.activePairing(selected) != null) throw MacAlreadyPaired()
             require(snapshot.entries.size + snapshot.rePairReservations.size < 1024)
             require(snapshot.rePairReservations.none { it.macID == selected.macID })
             require(snapshot.entries.none {
                 it.phase != EnrollmentPhase.REMOVED && it.enrollment.macID == selected.macID &&
-                    it.enrollment.accountID == selected.accountID &&
-                    (it.phase == EnrollmentPhase.ACTIVE || it.rePair?.proofMayHaveBeenSent != true)
+                    it.enrollment.accountID == selected.accountID && it.rePair?.proofMayHaveBeenSent != true
             })
             expectedRevision = snapshot.revision
         } else {
