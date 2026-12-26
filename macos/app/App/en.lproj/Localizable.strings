@@ -289,7 +289,7 @@
 "Setup reported that Restore did not finish. Refresh for the current status." = "Setup reported that Restore did not finish. Refresh for the current status.";
 "Setup recovery…" = "Setup recovery…";
 "Re-pair %@" = "Re-pair %@";
-"Open Remozio on your phone. Go to Macs, choose Pair a Mac, scan this code, then choose Re-pair." = "Open Remozio on your phone. Go to Macs, choose Pair a Mac, scan this code, then choose Re-pair.";
+"Open Remozio on your phone. Go to Macs, choose Pair a Mac, then scan this code." = "Open Remozio on your phone. Go to Macs, choose Pair a Mac, then scan this code.";
 "Re-pair…" = "Re-pair…";
 "Revoked phones" = "Revoked phones";
 "Those characters do not match. Check your phone and try again." = "Those characters do not match. Check your phone and try again.";

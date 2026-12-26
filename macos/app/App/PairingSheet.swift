@@ -413,7 +413,7 @@ struct PairingSheetContent: View {
         case .waitingForPhone:
             if let text = state.invitationText {
                 Group {
-                    if rePairTitle != nil { Text("Open Remozio on your phone. Go to Macs, choose Pair a Mac, scan this code, then choose Re-pair.") }
+                    if rePairTitle != nil { Text("Open Remozio on your phone. Go to Macs, choose Pair a Mac, then scan this code.") }
                     else { Text("Open Remozio on your phone and choose Pair a Mac.") }
                 }.font(.headline)
                 Text("Keep the phone and Mac on the same network for this setup.").foregroundStyle(.primary)
