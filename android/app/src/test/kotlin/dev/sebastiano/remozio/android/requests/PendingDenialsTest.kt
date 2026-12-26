@@ -12,6 +12,7 @@ import java.security.Signature
 import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -64,8 +65,26 @@ class PendingDenialsTest {
         var online = true
         var answers = true
         var phase = RequestPhase.PRESENTED
+        /** False: a new connection does not get the request, like after another phone answered it. */
+        var offers = true
         val received = mutableListOf<ByteArray>()
+        var questions = 0
+        var connections = 0
         fun result(session: CommandRequestSession, clock: () -> ElapsedInstant) {
+            val (body, signature) = status()
+            session.observe(body, signature, clock(), clock)
+        }
+        fun issued(): ByteArray {
+            val body = request.encode(bound)
+            return frame(body, sign(body, authority, ApprovalMessageType.REQUEST, SigningPurpose.ISSUED_REQUEST),
+                ApprovalMessageType.REQUEST, SigningPurpose.ISSUED_REQUEST)
+        }
+        fun statusFrame(): ByteArray = status().let { (body, signature) ->
+            frame(body, signature, ApprovalMessageType.STATUS, SigningPurpose.STATUS)
+        }
+        private fun frame(body: ByteArray, signature: ByteArray, type: ApprovalMessageType, purpose: SigningPurpose) =
+            ApprovalMessage(1u, type, purpose, body, signature).encode(bound.maxBytes)
+        private fun status(): Pair<ByteArray, ByteArray> {
             val terminal = phase.isTerminal
             val pending = phase == RequestPhase.PRESENTED
             val reason = when (phase) {
@@ -76,7 +95,7 @@ class PendingDenialsTest {
             val body = RequestStatusPayload(id(2), id(3), id(7), request.requestDigest(bound, bound), request.challenge,
                 if (pending) 1u else 2u, phase, reason, id(20), 1000u, if (pending) 59_000u else null, null, false,
                 if (terminal) 1000u else null, if (phase == RequestPhase.AUTHORIZED) id(30) else null).encode(bound)
-            session.observe(body, sign(body, authority, ApprovalMessageType.STATUS, SigningPurpose.STATUS), clock(), clock)
+            return body to sign(body, authority, ApprovalMessageType.STATUS, SigningPurpose.STATUS)
         }
     }
 
@@ -92,6 +111,8 @@ class PendingDenialsTest {
         private var wire: CommandConnectionWire? = null
         private val connection: CommandConnection = CommandConnection(record, limits, { _, enrollment ->
             if (!mac.online) throw IOException("Offline")
+            mac.connections++
+            if (!mac.offers) return@CommandConnection liveWire(enrollment).also { wire = it }
             val body = request.encode(bound)
             session = enrollment.accept(body, sign(body, authority, ApprovalMessageType.REQUEST, SigningPurpose.ISSUED_REQUEST))
             mac.result(session, clock)
@@ -112,6 +133,29 @@ class PendingDenialsTest {
         val denials = PendingDenials(scope, store, { scheduled += it.encode() }, { connection }, { drop() },
             { _, session -> message(session) }, { target, name, result -> notices += Notice(target.encode(), name, result) },
             clock = clock, boot = { 1 }, wallClock = wall)
+        private var frames = Channel<ByteArray>(Channel.UNLIMITED)
+        /** The real receiver. The Mac answers questions and decisions, and it offers the request only when [offer] runs. */
+        private fun liveWire(enrollment: CommandRequestEnrollment): CommandConnectionWire {
+            val e = record.enrollment
+            val queue = Channel<ByteArray>(Channel.UNLIMITED).also { frames = it }
+            val receiver = syntheticCommandReceiver(enrollment,
+                ChannelScope(e.macID.copyBytes(), e.accountID.copyBytes(), e.phoneID.copyBytes(), e.epoch.copyBytes()), clock,
+                { queue.receiveCatching().getOrNull() }, { bytes ->
+                    if (runCatching { RequestStatusQuery.decode(bytes) }.isSuccess) mac.questions++
+                    else {
+                        mac.received += bytes.copyOf()
+                        if (mac.phase == RequestPhase.PRESENTED) mac.phase = RequestPhase.DECLINED
+                    }
+                    if (mac.answers) queue.send(mac.statusFrame())
+                }, { queue.close() })
+            return object : CommandConnectionWire {
+                override suspend fun receive() = receiver.run()
+                override suspend fun send(bytes: ByteArray) = receiver.sendDecision(bytes)
+                override suspend fun queryStatus(query: CommandStatusQuery) = receiver.queryStatus(query)
+                override fun close() = receiver.close()
+            }
+        }
+        fun offer() { frames.trySend(mac.issued()); frames.trySend(mac.statusFrame()) }
         private fun isDenied() = denials.isDenied(target)
         init {
             scope.launch { while (true) { try { connection.run() } catch (_: IOException) { }; delay(500) } }
@@ -180,6 +224,54 @@ class PendingDenialsTest {
             assertTrue(mac.received.isEmpty())
             phone.kill()
         }
+    }
+
+    @Test fun aRequestThatIsNotOfferedAnyMoreGetsItsSignedResultSoon() = runTest {
+        for ((signed, notices) in listOf(RequestPhase.AUTHORIZED to listOf(DenialResult.TOO_LATE), RequestPhase.DECLINED to emptyList(),
+            RequestPhase.EXPIRED to listOf(DenialResult.NOT_DELIVERED))) {
+            // The app was not running, so this process never held the request.
+            val mac = Mac().apply { offers = false; phase = signed }; val phone = Phone(this, mac, Store())
+            phone.denials.deny(target)
+            pass(1_000)
+            assertTrue(phone.busy); assertEquals(0, mac.questions)
+            pass(2_000)
+            assertFalse(phone.busy)
+            assertEquals(notices, phone.notices.map { it.result })
+            assertTrue(mac.received.isEmpty()); assertTrue(phone.denials.isDenied(target))
+            assertEquals(1, mac.questions); assertEquals(1, mac.connections)
+            phone.kill()
+        }
+    }
+
+    @Test fun anOpenRequestThatIsOfferedLaterGetsTheDenialOnTheSameConnection() = runTest {
+        val mac = Mac().apply { offers = false }; val phone = Phone(this, mac, Store())
+        phone.denials.deny(target)
+        pass(60_000)
+        assertTrue(phone.busy); assertTrue(mac.received.isEmpty())
+        assertEquals(1, mac.questions)
+        phone.offer()
+        pass(1_000)
+        assertEquals(1, mac.received.size); assertEquals(RequestPhase.DECLINED, mac.phase)
+        assertFalse(phone.busy); assertTrue(phone.notices.isEmpty())
+        assertEquals(1, mac.connections)
+    }
+
+    @Test fun anUnreachableMacGivesOneNoticeForARequestThatThisProcessNeverHeld() = runTest {
+        val mac = Mac().apply { online = false }; val phone = Phone(this, mac, Store()); pass(1)
+        phone.denials.deny(target)
+        pass(300_000)
+        assertTrue(phone.busy)
+        pass(20_000)
+        assertFalse(phone.busy)
+        assertEquals(listOf(DenialResult.NOT_DELIVERED), phone.notices.map { it.result })
+    }
+
+    @Test fun aSilentMacIsNotReportedAsUnreachable() = runTest {
+        val mac = Mac().apply { offers = false; answers = false }; val phone = Phone(this, mac, Store())
+        phone.denials.deny(target)
+        pass(350_000)
+        assertEquals(listOf(DenialResult.UNCONFIRMED), phone.notices.map { it.result })
+        assertEquals(2, mac.questions); assertEquals(1, mac.connections)
     }
 
     @Test fun aSilentMacGetsTheSameDenialAgainUntilTheTimeEnds() = runTest {

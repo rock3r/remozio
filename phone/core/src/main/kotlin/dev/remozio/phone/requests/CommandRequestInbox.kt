@@ -106,15 +106,17 @@ class CommandRequestInbox(private val maximumEnrollments: Int, private val maxim
 class CommandStatusQuery(requestID: ByteArray, requestDigest: ByteArray) {
     val requestID = CborValue.Bytes(requestID)
     val requestDigest = CborValue.Bytes(requestDigest)
-    @Volatile var status: RequestStatusPayload? = null
-        private set
+    private val newest = MutableStateFlow<RequestStatusPayload?>(null)
+    /** On a live connection, the Mac keeps sending the status of an open request after the first answer. */
+    val statuses = newest.asStateFlow()
+    val status: RequestStatusPayload? get() = newest.value
 
     init { require(requestID.size == 16 && requestDigest.size == 32) }
 
     internal fun answer(verified: RequestStatusPayload) {
         if (requestDigest != CborValue.Bytes(verified.requestDigest)) return
         val known = status
-        if (known == null || verified.revision > known.revision) status = verified
+        if (known == null || verified.revision > known.revision) newest.value = verified
     }
     override fun toString() = "CommandStatusQuery(redacted)"
 }
@@ -255,6 +257,7 @@ class CommandRequestEnrollment internal constructor(
     @Synchronized
     internal fun deliver(owner: AutoCloseable, message: ApprovalMessage, receivedAt: ElapsedInstant,
         schemas: Set<ULong>, rejected: RejectedCommandCaptures, clock: () -> ElapsedInstant,
+        liveQueries: Map<CborValue.Bytes, CommandStatusQuery> = emptyMap(),
     ): CommandDeliveryOutcome {
         if (closed || receiver !== owner) reject(InboxRejection.STALE_ENROLLMENT)
         val body = message.body.copyBytes()
@@ -292,12 +295,13 @@ class CommandRequestEnrollment internal constructor(
                     CborValue.Bytes(claim.requestID))
                 val session = requests[key]
                 val query = statusQuery?.takeIf { it.requestID == key.requestID }
+                val liveQuery = liveQueries[key.requestID]
                 if (session != null) session.observe(body, signature, receivedAt, clock)
                 else {
                     val digest = rejected[key.requestID]
                         ?: retired?.lookup(claim.requestID)?.let { CborValue.Bytes(it) }
                         ?: query?.requestDigest
-                    if (digest == null && !limited.value) reject(InboxRejection.UNKNOWN_REQUEST)
+                    if (digest == null && liveQuery == null && !limited.value) reject(InboxRejection.UNKNOWN_REQUEST)
                     require(key.macID == macID && key.accountID == accountID)
                     if (digest != null) require(digest == CborValue.Bytes(claim.requestDigest))
                     require(ApprovalSignature.verify(signature, authorityKey, 1u, ApprovalMessageType.STATUS, SigningPurpose.STATUS,
@@ -305,6 +309,7 @@ class CommandRequestEnrollment internal constructor(
                     // Unowned statuses are authenticated but cannot create a request or grant action authority.
                 }
                 query?.answer(claim)
+                liveQuery?.answer(claim)
             }
             ApprovalMessageType.DECISION -> throw IllegalArgumentException("Unexpected inbound decision")
         }

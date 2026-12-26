@@ -73,7 +73,7 @@ internal enum class DenialResult {
     CONFIRMED,
     /** The pairing is gone, so nobody waits for this answer. */
     OBSOLETE,
-    /** The denial did not reach the Mac in time. */
+    /** The request expired, or this phone could not reach the Mac at all. */
     NOT_DELIVERED,
     /** The Mac had accepted an approval first. */
     TOO_LATE,
@@ -214,7 +214,7 @@ internal class PendingDenials(
         val answer = try {
             if (limit == 0L) null else withTimeoutOrNull(limit + ANSWER_GRACE_MILLIS) { send(target, progress) }
         } finally { mutablePending.update { it - target.encode() } }
-        val result = answer ?: if (fresh && !progress.mayHaveReachedMac) DenialResult.NOT_DELIVERED else ask(target)
+        val result = answer ?: ask(target, sent = !fresh || progress.mayHaveReachedMac)
         if (result != DenialResult.CONFIRMED && result != DenialResult.OBSOLETE) report(target, result)
         synchronized(monitor) { records.computeIfPresent(target.encode()) { _, current -> current.finish() } }
         persist(target)
@@ -235,9 +235,8 @@ internal class PendingDenials(
                 catch (_: CommandEnrollmentUnavailable) { return DenialResult.OBSOLETE }
                 catch (_: Exception) { delay(RETRY_MILLIS); continue }
             if (connection.record.enrollment.epoch != target.epoch) return DenialResult.OBSOLETE
-            val session = combine(connection.requests, connection.connectionState) { requests, state ->
-                requests.firstOrNull { it.identity.requestID == target.requestID && it.issuedRequestDigest == target.digest } to state
-            }.first { (session, state) -> session != null || state == CommandConnectionState.CLOSED }.first
+            val (session, known) = find(connection, target)
+            if (known != null) return known
             if (session != null) {
                 val left = session.snapshot(clock).status?.timing?.authorizationRemainingUpperBoundMs
                     ?.coerceAtMost(APPROVAL_TIME_LIMIT_MILLIS.toULong())?.toLong() ?: APPROVAL_TIME_LIMIT_MILLIS
@@ -247,6 +246,29 @@ internal class PendingDenials(
             // The connection was replaced. Its successor receives the request again.
             delay(RETRY_MILLIS)
         }
+    }
+
+    /** Both are null when the connection was replaced. */
+    private data class Found(val session: CommandRequestSession?, val result: DenialResult?)
+
+    /**
+     * Waits until the Mac offers the request, or signs that it needs no answer any more. A Mac offers only open requests,
+     * so a request that ended before this process started appears only when the phone asks for it.
+     */
+    private suspend fun find(connection: CommandConnection, target: CommandNotificationTarget): Found = coroutineScope {
+        val found = CompletableDeferred<Found>()
+        val offered = launch {
+            val session = combine(connection.requests, connection.connectionState) { requests, state ->
+                requests.firstOrNull { it.identity.requestID == target.requestID && it.issuedRequestDigest == target.digest } to state
+            }.first { (session, state) -> session != null || state == CommandConnectionState.CLOSED }.first
+            found.complete(Found(session, null))
+        }
+        val asked = launch {
+            connection.watchPhase(target.requestID, target.digest, OFFER_WAIT_MILLIS) { phase ->
+                denialResult(phase)?.let { found.complete(Found(null, it)) }
+            }
+        }
+        try { found.await() } finally { offered.cancel(); asked.cancel() }
     }
 
     /** A null [result] means that the session ended without one. */
@@ -292,24 +314,23 @@ internal class PendingDenials(
         }
     }
 
-    /** The time is over. The Mac may still know what happened. */
-    private suspend fun ask(target: CommandNotificationTarget): DenialResult {
-        repeat(ASK_ATTEMPTS) {
+    /** The time is over. The Mac may still know what happened. [sent]: a denial may have reached it. */
+    private suspend fun ask(target: CommandNotificationTarget, sent: Boolean): DenialResult {
+        repeat(ASK_ATTEMPTS) { attempt ->
+            // The live connection may still be closing.
+            if (attempt > 0) delay(RETRY_MILLIS)
             try {
                 val connection = connect(target.recordID)
                 if (connection.record.enrollment.epoch != target.epoch) return DenialResult.OBSOLETE
-                connection.askPhase(target.requestID, target.digest, askTimeoutMillis())
-                    ?.let { return denialResult(it) ?: DenialResult.UNCONFIRMED }
+                return connection.askPhase(target.requestID, target.digest, askTimeoutMillis())?.let(::denialResult)
+                    ?: DenialResult.UNCONFIRMED
             } catch (_: CancellationException) {
-                // The question can time out by itself.
+                // The question can time out by itself, and a new live connection can replace it.
                 currentCoroutineContext().ensureActive()
-                return DenialResult.UNCONFIRMED
             } catch (_: CommandEnrollmentUnavailable) { return DenialResult.OBSOLETE }
-            catch (_: Exception) { return DenialResult.UNCONFIRMED }
-            // The live connection may still be closing.
-            delay(RETRY_MILLIS)
+            catch (_: Exception) { /* The Mac was not reachable. */ }
         }
-        return DenialResult.UNCONFIRMED
+        return if (sent) DenialResult.UNCONFIRMED else DenialResult.NOT_DELIVERED
     }
 
     private suspend fun report(target: CommandNotificationTarget, result: DenialResult) {
@@ -324,6 +345,8 @@ internal class PendingDenials(
         /** The Mac's last status can arrive just after the deadline. */
         const val ANSWER_GRACE_MILLIS = 5_000L
         const val RETRY_MILLIS = 1_000L
+        /** A new connection offers its open requests first. */
+        const val OFFER_WAIT_MILLIS = 2_000L
         const val FIRST_ANSWER_WAIT_MILLIS = 5_000L
         const val MAXIMUM_ANSWER_WAIT_MILLIS = 30_000L
         const val ASK_ATTEMPTS = 3

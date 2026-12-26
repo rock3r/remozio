@@ -15,6 +15,7 @@ import dev.remozio.phone.requests.CommandRequestEnrollment
 import dev.remozio.phone.requests.CommandSnapshotReceiver
 import dev.remozio.phone.requests.CommandRequestReceiver
 import dev.remozio.phone.requests.CommandRequestSession
+import dev.remozio.phone.requests.CommandStatusQuery
 import dev.remozio.phone.requests.RequestLimits
 import dev.remozio.phone.transport.*
 import dev.remozio.protocol.ApprovalMessage
@@ -96,6 +97,7 @@ private class NativeCommandWire(
     override suspend fun send(bytes: ByteArray) = receiver.sendDecision(bytes)
     override suspend fun sendWithRefusal(bytes: ByteArray, onRefusal: (DecisionRefusalFrame.Reason) -> Unit) =
         receiver.sendDecision(bytes, onRefusal)
+    override suspend fun queryStatus(query: CommandStatusQuery) = receiver.queryStatus(query)
     override val supportsPhoneRepairNotices get() = receiver.supportsPhoneRepairNotices
     override suspend fun sendPhoneRepairNotice(notice: PhoneRepairNoticeFrame) = receiver.sendPhoneRepairNotice(notice)
     override fun close() {
