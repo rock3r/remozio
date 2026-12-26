@@ -52,6 +52,37 @@ final class UninstallFinalizerJobAbsenceTests: XCTestCase {
         }
     }
 
+    func testStatusMarkersAreAcceptedAndDoNotHideAJob() throws {
+        for status in ["(pe)", "(jt)", "-9", "78"] {
+            let marked = { (label: String) in
+                self.snapshot([label]).replacingOccurrences(of: "\t\t0\t-\t", with: "\t\t       0   \(status) \t")
+            }
+            try verify(marked("com.apple.fixture"))
+            XCTAssertThrowsError(try verify(marked(gateway))) {
+                XCTAssertEqual($0 as? JournalLeaseError, .busy)
+            }
+        }
+    }
+
+    func testUnknownStatusTextCannotProveAbsence() throws {
+        for status in ["pe", "(pe", "(p)", "(PE)", "(p1)", "()", "(pending)"] {
+            let output = snapshot(["com.apple.fixture"]).replacingOccurrences(of: "\t-\t", with: "\t\(status)\t")
+            XCTAssertThrowsError(try verify(output), status)
+        }
+    }
+
+    /// The fixtures above are invented. This reads the list that the current macOS version prints.
+    func testTheListFromThisMacIsReadable() throws {
+        do {
+            try UninstallFinalizerJobAbsence.requireAbsent(sealedLabels: [], system: {
+                try BoundedNativeCommand.run(executable: "/bin/launchctl", arguments: ["print", "system"],
+                    maximumOutputBytes: BoundedNativeCommand.maximumLaunchdSystemBytes)
+            }, directoryEntries: { [] })
+        } catch JournalLeaseError.busy {
+            // Remozio is installed on this Mac. The list was read.
+        }
+    }
+
     func testCommandAndDirectoryObservationFailuresCannotProveAbsence() throws {
         XCTAssertThrowsError(try verify(snapshot([]), exitCode: 1))
         XCTAssertThrowsError(try verify(snapshot([]), stderr: "unexpected output\n"))
