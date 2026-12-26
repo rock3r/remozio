@@ -123,7 +123,7 @@ final class MacPairingControls {
             session = next
             launch { [weak self] in
                 do {
-                    let value = try await next.start(label: String(localized: "This Mac"))
+                    let value = try await next.start(label: MacPairingName.current())
                     self?.accept(value, id: id)
                     while !Task.isCancelled, self?.generation == id {
                         if self?.working == true {
