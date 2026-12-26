@@ -27,7 +27,9 @@ import kotlinx.coroutines.isActive
 @Composable
 internal fun CommandInboxScreen(mac: StoredMac, onBack: () -> Unit, navigation: CommandInboxNavigation,
     onRepair: (CborValue.Bytes) -> Unit) {
-    val runtime = (LocalContext.current.applicationContext as RemozioApplication).foregroundCommands
+    val app = LocalContext.current.applicationContext as RemozioApplication
+    val runtime = app.foregroundCommands
+    val denying by app.denials.pending.collectAsState()
     val runtimeState by runtime.state.collectAsState()
     val manualRetry by runtime.manualRetry.collectAsState()
     val selectedOwner = (runtimeState as? ForegroundCommandState.Ready)?.owners?.singleOrNull { it.recordID == mac.recordID }
@@ -65,7 +67,8 @@ internal fun CommandInboxScreen(mac: StoredMac, onBack: () -> Unit, navigation: 
             if (requests.isEmpty()) Text(stringResource(R.string.commands_empty))
             LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 itemsIndexed(requests, key = { _, session -> session.identity.requestID.copyBytes().joinToString("") { "%02x".format(it) } }) { index, session ->
-                    CommandRequestRow(session, index + 1, onOpen = { navigation.show(ScopedCommandRequest(checkNotNull(selectedOwner), session)) })
+                    CommandRequestRow(session, index + 1, onOpen = { navigation.show(ScopedCommandRequest(checkNotNull(selectedOwner), session)) },
+                        denying = CommandNotificationTarget.from(connection.record, session).encode() in denying)
                 }
             }
 
@@ -74,7 +77,8 @@ internal fun CommandInboxScreen(mac: StoredMac, onBack: () -> Unit, navigation: 
 }
 
 @Composable
-internal fun CommandRequestRow(session: CommandRequestSession, number: Int, onOpen: () -> Unit, macName: String? = null, accountName: String? = null) {
+internal fun CommandRequestRow(session: CommandRequestSession, number: Int, onOpen: () -> Unit, macName: String? = null, accountName: String? = null,
+    denying: Boolean = false) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var snapshot by remember(session) { mutableStateOf<CommandRequestSnapshot?>(null) }
     LaunchedEffect(session, lifecycle) {
@@ -94,7 +98,7 @@ internal fun CommandRequestRow(session: CommandRequestSession, number: Int, onOp
                     }
                     TextButton(onClick = onOpen) { Text(stringResource(R.string.commands_review)) }
                 }
-                current.status?.let { RequestStatusSummary(it) } ?: Text(stringResource(R.string.commands_waiting_status))
+                current.status?.let { RequestStatusSummary(it, denying) } ?: Text(stringResource(R.string.commands_waiting_status))
             }
         }
     }

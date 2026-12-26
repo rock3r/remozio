@@ -4,7 +4,6 @@ import android.app.Application
 import android.os.SystemClock
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ProcessLifecycleOwner
-import androidx.lifecycle.repeatOnLifecycle
 import dev.sebastiano.remozio.android.routing.*
 import dev.sebastiano.remozio.android.decisions.AndroidDecisionIdentities
 import dev.remozio.phone.transport.PhoneRoutingChallenge
@@ -41,6 +40,8 @@ import dev.remozio.protocol.UpdateSchedulingAction
 import dev.sebastiano.remozio.android.requests.CommandNotificationTarget
 import dev.sebastiano.remozio.android.requests.CommandRequestNotifications
 import dev.sebastiano.remozio.android.requests.MissedRequests
+import dev.sebastiano.remozio.android.requests.PendingDenials
+import dev.sebastiano.remozio.android.requests.runWhileNeeded
 import dev.sebastiano.remozio.android.requests.RequestElapsedClock
 import dev.sebastiano.remozio.android.requests.ForegroundCommandConnections
 import dev.sebastiano.remozio.android.requests.StoredCommandConnections
@@ -52,6 +53,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 class RemozioApplication : Application() {
@@ -95,7 +98,7 @@ class RemozioApplication : Application() {
             notificationPublisher.postRequest(notice).also {
                 if (notice.alert && it == WakeNotificationResult.POSTED) wakeHints.requestAlerted(notice.target.recordID)
             }
-        }, notificationPublisher::cancelRequest, missedRequests::expect, missedRequests::settle)
+        }, notificationPublisher::cancelRequest, missedRequests::expect, missedRequests::settle, denied = { denials.isDenied(it) })
     }
     internal val missedRequests: MissedRequests by lazy {
         MissedRequests(
@@ -108,6 +111,23 @@ class RemozioApplication : Application() {
             jobs = AndroidMissedRequestWork(this, scope),
             notices = AndroidMissedNotices(this, notificationPublisher),
         )
+    }
+    internal val denials: PendingDenials by lazy {
+        PendingDenials(CoroutineScope(scope.coroutineContext + Dispatchers.IO), AndroidDenialStore(this),
+            schedule = { AndroidDenialWork.schedule(this, it) },
+            connect = { commands.acquire(it) },
+            reconnect = { foregroundCommands.reconnect(it) },
+            sign = { connection, session ->
+                AndroidDecisionIdentities.load(connection.record).use {
+                    it.declineSession(session, RequestElapsedClock::now, connection.limits)
+                }
+            },
+            notifyFailure = { target, mac, result -> notificationPublisher.postDenialFailed(target, mac, result) },
+            onDenied = { target ->
+                try { missedRequests.settle(target) } finally { notificationPublisher.cancelRequest(target) }
+            },
+            askTimeoutMillis = { wakeWorkSettings.read().snapshotSeconds * 1000L },
+            clock = RequestElapsedClock::now, boot = { AndroidMissedRequestWork.bootCount(this) })
     }
     internal val wakeHints by lazy {
         WakeHints(SystemClock::elapsedRealtime, notificationPublisher::postChecking, notificationPublisher::postGeneric,
@@ -135,10 +155,14 @@ class RemozioApplication : Application() {
         wakeWork.start(scope)
         pushRegistrationWork.start(scope)
         scope.launch { pairing.reconcileRePairOnStartup() }
+        scope.launch(Dispatchers.IO) { denials.resume() }
         scope.launch(Dispatchers.Main.immediate) {
-            ProcessLifecycleOwner.get().lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                launch { networkArrivals(this@RemozioApplication).collect { foregroundCommands.networkAvailable() } }
-                foregroundCommands.runForeground()
+            val visible = ProcessLifecycleOwner.get().lifecycle.currentStateFlow.map { it.isAtLeast(Lifecycle.State.STARTED) }
+            runWhileNeeded(visible, denials.pending.map { it.isNotEmpty() }) {
+                coroutineScope {
+                    launch { networkArrivals(this@RemozioApplication).collect { foregroundCommands.networkAvailable() } }
+                    foregroundCommands.runForeground()
+                }
             }
         }
     }
@@ -151,7 +175,8 @@ class RemozioApplication : Application() {
         StoredCommandConnections(
             { AndroidEnrollmentStore.openExisting(this, maximumRecords = 1024, maximumPlaintextBytes = 16_777_216) },
             { androidCommandConnection(this, it, commandRequestLimits(), commandMemory,
-                onDecision = { session -> missedRequests.settle(CommandNotificationTarget.from(it, session)) }).also { owner ->
+                onDecision = { session -> missedRequests.settle(CommandNotificationTarget.from(it, session)) },
+                isDenied = { session -> denials.isDenied(CommandNotificationTarget.from(it, session)) }).also { owner ->
                 commandNotifications.observe(CoroutineScope(scope.coroutineContext + Dispatchers.IO), owner)
             } }, enrollmentAccess,
         )

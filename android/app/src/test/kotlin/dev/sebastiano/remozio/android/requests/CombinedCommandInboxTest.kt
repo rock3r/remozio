@@ -399,6 +399,22 @@ class CombinedCommandInboxTest {
         } finally { peer.close();observing.cancelAndJoin();job.cancelAndJoin() }
     }
 
+    @Test fun aRequestDeniedHereIsNotOfferedAgain() = runBlocking<Unit> {
+        val peer=Peer(1,20,100);val job=launch(start=CoroutineStart.UNDISPATCHED) { peer.connection.run() }
+        val posted=mutableListOf<CommandRequestNotice>();var deniedHere:String?=null
+        val alerts=CommandRequestNotifications({ ElapsedInstant(0,100u) }, { posted+=it;WakeNotificationResult.POSTED }, { true },
+            denied={ it.encode()==deniedHere })
+        val denied=peer.issue(7);val other=peer.issue(9)
+        deniedHere=CommandNotificationTarget.from(ScopedCommandRequest(peer.owner,denied)).encode()
+        val observing=alerts.observe(this,peer.connection)
+        try {
+            peer.status(denied);peer.status(other)
+            withTimeout(5000) { while(posted.isEmpty()) yield() }
+            repeat(10) { yield() }
+            assertEquals(setOf(CommandNotificationTarget.from(ScopedCommandRequest(peer.owner,other)).encode()),posted.map { it.target.encode() }.toSet())
+        } finally { peer.close();observing.cancelAndJoin();job.cancelAndJoin() }
+    }
+
     @Test fun aShownRequestExpectsItsDeadlineAndASignedCancellationEndsIt() = runBlocking<Unit> {
         val peer=Peer(1,20,100);val job=launch(start=CoroutineStart.UNDISPATCHED) { peer.connection.run() }
         val expected=mutableListOf<Pair<String,ULong>>();val ended=mutableListOf<String>()

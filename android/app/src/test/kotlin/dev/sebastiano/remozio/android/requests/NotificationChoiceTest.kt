@@ -7,9 +7,9 @@ import org.junit.Test
 class NotificationChoiceTest {
     private val both = CommandActionAvailability(execute = true, decline = true)
     private fun step(choice: NotificationChoice, stage: CommandActionStage = CommandActionStage.IDLE, answered: Boolean = false,
-                     mayChoose: Boolean = true, availability: CommandActionAvailability = both, requiresReview: Boolean = false,
+                     mayChoose: Boolean = true, connected: Boolean = true, availability: CommandActionAvailability = both, requiresReview: Boolean = false,
                      commandWasWhole: Boolean = true) =
-        notificationChoiceStep(choice, stage, answered, mayChoose, availability, requiresReview, commandWasWhole)
+        notificationChoiceStep(choice, stage, answered, mayChoose, connected, availability, requiresReview, commandWasWhole)
 
     @Test fun onlyTheTwoActionsCarryAChoiceAndAnOldIntentCarriesNone() {
         assertEquals(NotificationChoice.APPROVE, CommandNotificationIntents.approvalChoice(CommandNotificationIntents.APPROVE_REQUEST, 0))
@@ -29,6 +29,11 @@ class NotificationChoiceTest {
             assertEquals(ChoiceStep.RUN, step(choice))
         }
         assertEquals(ChoiceStep.RUN, step(NotificationChoice.DENY, availability = CommandActionAvailability(execute = false, decline = true)))
+    }
+
+    @Test fun onlyApproveWaitsForTheConnection() {
+        assertEquals(ChoiceStep.WAIT, step(NotificationChoice.APPROVE, connected = false))
+        assertEquals(ChoiceStep.RUN, step(NotificationChoice.DENY, connected = false))
     }
 
     @Test fun approveNeedsTheWholeCommandOnTheSheetAndDenyDoesNot() {

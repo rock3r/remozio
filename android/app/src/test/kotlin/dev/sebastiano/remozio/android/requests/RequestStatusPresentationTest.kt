@@ -20,6 +20,16 @@ class RequestStatusPresentationTest {
         return TrackedRequestStatus(status, RequestTiming(70_000u, if (pending) 0u else null, estimateRemaining, clockUncertain))
     }
 
+    @Test fun aDenialOnItsWayNeverReplacesASignedResult() {
+        val pending = snapshot(RequestPhase.PRESENTED, RequestStatusReason.NONE)
+        assertEquals(dev.sebastiano.remozio.android.R.string.approval_denying, requestSummaryHeadline(pending, denying = true))
+        assertEquals(statusHeadlineResource(pending), requestSummaryHeadline(pending, denying = false))
+        for (result in listOf(snapshot(RequestPhase.SUCCEEDED, RequestStatusReason.VERIFIED_RESULT),
+            snapshot(RequestPhase.DECLINED, RequestStatusReason.DECLINED))) {
+            assertEquals(statusHeadlineResource(result), requestSummaryHeadline(result, denying = true))
+        }
+    }
+
     @Test fun elapsedEstimatesAndClockUncertaintyCannotChangeTheHeadline() {
         assertEquals(StatusHeadline.PRESENTED,
             statusHeadline(snapshot(RequestPhase.PRESENTED, RequestStatusReason.NONE, estimateRemaining = 0u)))

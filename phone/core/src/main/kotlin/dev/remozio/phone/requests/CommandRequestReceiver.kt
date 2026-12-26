@@ -5,6 +5,7 @@ import dev.remozio.phone.transport.NegotiatedTLSChannel
 import dev.remozio.protocol.*
 import java.io.IOException
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
@@ -82,6 +83,8 @@ class CommandRequestReceiver private constructor(
     private val started = AtomicBoolean(false)
     private val writing = Mutex()
     private val rejectedCaptures = RejectedCommandCaptures()
+    /** Kept until this connection ends, because the Mac repeats the status of an open request. */
+    private val statusQueries = ConcurrentHashMap<CborValue.Bytes, CommandStatusQuery>()
     private val refusalAttempts = mutableMapOf<CborValue.Bytes, RefusalAttempt>()
 
     private data class RefusalAttempt(
@@ -115,7 +118,8 @@ class CommandRequestReceiver private constructor(
                         }
                         val message = ApprovalMessage.decode(bytes, maximumBodyBytes)
                         require(message.type != ApprovalMessageType.DECISION)
-                        when (val outcome = enrollment.deliver(this@CommandRequestReceiver, message, clock(), commandSchemas, rejectedCaptures, clock)) {
+                        when (val outcome = enrollment.deliver(this@CommandRequestReceiver, message, clock(), commandSchemas, rejectedCaptures, clock,
+                            statusQueries)) {
                             CommandDeliveryOutcome.Delivered -> Unit
                             CommandDeliveryOutcome.CapacityOmitted -> capacityOmitted = true
                             is CommandDeliveryOutcome.CaptureOmitted -> {
@@ -131,6 +135,12 @@ class CommandRequestReceiver private constructor(
             if (!closed.get()) throw cancelled
         } catch (_: Exception) { if (!closed.get()) throw IOException("Request delivery stopped") }
         finally { close() }
+    }
+
+    /** Asks about one request, also when this process never held it. No answer comes when the Mac does not know the request. */
+    suspend fun queryStatus(query: CommandStatusQuery) {
+        statusQueries[query.requestID] = query
+        send(RequestStatusQuery(query.requestID.copyBytes()).encode())
     }
 
     /** Shares the writer with reconnect queries. This does not retry or authenticate a decision. */

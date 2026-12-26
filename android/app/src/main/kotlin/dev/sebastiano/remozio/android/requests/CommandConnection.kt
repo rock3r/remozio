@@ -10,6 +10,8 @@ import java.io.IOException
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -23,6 +25,7 @@ internal interface CommandConnectionWire : AutoCloseable {
     suspend fun receive()
     suspend fun send(bytes: ByteArray)
     suspend fun sendWithRefusal(bytes: ByteArray, onRefusal: (DecisionRefusalFrame.Reason) -> Unit) = send(bytes)
+    suspend fun queryStatus(query: CommandStatusQuery) { throw IOException("Status queries are unsupported") }
     val supportsPhoneRepairNotices: Boolean get() = false
     suspend fun sendPhoneRepairNotice(notice: PhoneRepairNoticeFrame) {
         throw IOException("Phone repair notices are unsupported")
@@ -52,6 +55,8 @@ internal class CommandConnection(
     private val signRepairNotice: ((PhoneRepairNoticeFrame.Reason) -> PhoneRepairNoticeFrame)? = null,
     /** The user decided on this phone. The Mac may still never receive or accept the decision. */
     private val onDecision: (CommandRequestSession) -> Unit = {},
+    /** The user denied this request on this phone, so this phone must not approve it any more. */
+    private val isDenied: (CommandRequestSession) -> Boolean = { false },
     /** For diagnostics only. The flag tells whether the connection was open before it failed. */
     private val onFailure: (Boolean, Exception) -> Unit = { _, _ -> },
 ) : AutoCloseable {
@@ -100,13 +105,72 @@ internal class CommandConnection(
     suspend fun fetchSnapshot(timeoutMillis: Long = 30_000): Boolean = fetchSnapshot(timeoutMillis, null)
 
     /** Reads what the Mac signed about one request, also after a restart of this process. Throws when the Mac is not reachable. */
-    suspend fun askStatus(requestID: CborValue.Bytes, digest: CborValue.Bytes, timeoutMillis: Long): RequestAnswer {
-        fun known() = enrollment.sessions().singleOrNull { it.identity.requestID == requestID && it.issuedRequestDigest == digest }
-            ?.snapshot(clock)?.status?.status?.phase?.let(::requestAnswer)
-        known()?.takeIf { it != RequestAnswer.PENDING }?.let { return it }
+    suspend fun askStatus(requestID: CborValue.Bytes, digest: CborValue.Bytes, timeoutMillis: Long): RequestAnswer =
+        ask(requestID, digest, timeoutMillis).let { (answered, phase) ->
+            if (!answered) RequestAnswer.BUSY else phase?.let(::requestAnswer) ?: RequestAnswer.UNKNOWN
+        }
+
+    /**
+     * Like [askStatus], with the signed phase. A live connection stays open and carries the question itself.
+     * Null when the Mac did not say anything about the request. Throws when the Mac is not reachable.
+     */
+    suspend fun askPhase(requestID: CborValue.Bytes, digest: CborValue.Bytes, timeoutMillis: Long): RequestPhase? {
+        knownResult(requestID, digest)?.let { return it }
+        if (live.value == null) {
+            val (answered, phase) = ask(requestID, digest, timeoutMillis)
+            if (answered) return phase
+        }
         val query = CommandStatusQuery(requestID.copyBytes(), digest.copyBytes())
-        if (!fetchSnapshot(timeoutMillis, query)) return RequestAnswer.BUSY
-        return query.status?.phase?.let(::requestAnswer) ?: RequestAnswer.UNKNOWN
+        var asked = false
+        val status = withTimeoutOrNull(timeoutMillis) {
+            val owner = checkNotNull(live.first { it != null })
+            writeQuery(owner, query)
+            asked = true
+            combine(query.statuses, live) { status, current -> status to (current === owner) }
+                .first { (status, connected) -> status != null || !connected }.first
+                ?: throw IOException("Command connection ended before an answer")
+        }
+        if (!asked) throw IOException("Command connection unavailable")
+        return status?.phase
+    }
+
+    /**
+     * Asks once on each live connection, [graceMillis] after it opened, and reports every signed phase until the caller cancels.
+     * It neither opens nor closes a connection.
+     */
+    suspend fun watchPhase(requestID: CborValue.Bytes, digest: CborValue.Bytes, graceMillis: Long, onPhase: (RequestPhase) -> Unit) {
+        live.collectLatest { owner ->
+            if (owner == null) return@collectLatest
+            delay(graceMillis)
+            val query = CommandStatusQuery(requestID.copyBytes(), digest.copyBytes())
+            writeQuery(owner, query)
+            query.statuses.collect { status -> status?.let { onPhase(it.phase) } }
+        }
+    }
+
+    /** The connection owns this write. A caller that stops waiting must not cut a frame, because that would close the connection. */
+    private fun writeQuery(owner: Attempt, query: CommandStatusQuery) {
+        CoroutineScope(dispatcher + owner.job).launch {
+            try { synchronized(monitor) { owner.wire }?.queryStatus(query) }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { /* The receiver reports a lost connection. */ }
+        }
+    }
+
+    /** A signed result that this process already holds. */
+    private fun knownResult(requestID: CborValue.Bytes, digest: CborValue.Bytes): RequestPhase? =
+        enrollment.sessions().singleOrNull { it.identity.requestID == requestID && it.issuedRequestDigest == digest }
+            ?.snapshot(clock)?.status?.status?.phase?.takeIf { requestAnswer(it) != RequestAnswer.PENDING }
+
+    private suspend fun ask(requestID: CborValue.Bytes, digest: CborValue.Bytes, timeoutMillis: Long): Pair<Boolean, RequestPhase?> {
+        knownResult(requestID, digest)?.let { return true to it }
+        val query = CommandStatusQuery(requestID.copyBytes(), digest.copyBytes())
+        try { if (!fetchSnapshot(timeoutMillis, query)) return false to null }
+        catch (failure: IOException) {
+            // Another request can spoil the snapshot after the Mac signed this answer.
+            if (query.status == null) throw failure
+        }
+        return true to query.status?.phase
     }
 
     private suspend fun fetchSnapshot(timeoutMillis: Long, query: CommandStatusQuery?): Boolean {
@@ -184,9 +248,9 @@ internal class CommandConnection(
         }
     }
 
-    fun approval(session: CommandRequestSession, onRepair: (() -> Unit)? = null, reconnect: () -> Unit = {}) =
+    fun approval(session: CommandRequestSession, onRepair: (() -> Unit)? = null, denials: DenialQueue? = null, reconnect: () -> Unit = {}) =
         CommandApprovalContext(record, limits, connectionState, reconnect, onRepair,
-            reportRepair = { reportPhoneRepair(session, it) }) { message, again, onRefusal ->
+            reportRepair = { reportPhoneRepair(session, it) }, denials = denials) { message, again, onRefusal ->
             if (again) sendAgain(session, message, reconnect, onRefusal = onRefusal)
             else send(session, message, onRefusal)
         }
@@ -253,6 +317,7 @@ internal class CommandConnection(
                 val key = when (claim.action.choice) {
                     ActionChoice.EXECUTE -> e.biometricKey.also {
                         check(it.hasBiometricEnrollmentInvalidationPolicy && message.purpose == SigningPurpose.BIOMETRIC_AUTHORIZATION)
+                        check(!isDenied(session))
                     }
                     ActionChoice.DECLINE -> e.decisionKey.also { check(message.purpose == SigningPurpose.CANCELLATION) }
                     else -> throw IOException("Unsupported command decision")

@@ -15,6 +15,7 @@ import dev.remozio.phone.requests.CommandRequestEnrollment
 import dev.remozio.phone.requests.CommandSnapshotReceiver
 import dev.remozio.phone.requests.CommandRequestReceiver
 import dev.remozio.phone.requests.CommandRequestSession
+import dev.remozio.phone.requests.CommandStatusQuery
 import dev.remozio.phone.requests.RequestLimits
 import dev.remozio.phone.transport.*
 import dev.remozio.protocol.ApprovalMessage
@@ -31,7 +32,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 /** Direct-first routing uses the same enrolled TLS pin and protocol scope on every path. */
 @WorkerThread
 internal fun androidCommandConnection(context: Context, record: StoredPhoneEnrollment, limits: RequestLimits, memoryBudget: CommandMemoryBudget? = null,
-                                      onDecision: (CommandRequestSession) -> Unit = {}): CommandConnection {
+                                      onDecision: (CommandRequestSession) -> Unit = {},
+                                      isDenied: (CommandRequestSession) -> Boolean = { false }): CommandConnection {
     require(record.phase == EnrollmentPhase.ACTIVE)
     val retired = AndroidRetiredCommandRequests.open(context, record.enrollment)
     try {
@@ -68,7 +70,7 @@ internal fun androidCommandConnection(context: Context, record: StoredPhoneEnrol
             clock = RequestElapsedClock::now, retired = retired, memoryBudget = memoryBudget,
             openSnapshot = { scope, enrollment -> openWire(scope, enrollment, true) },
             signRepairNotice = { reason -> AndroidDecisionIdentities.load(record).use { it.phoneRepairNotice(reason) } },
-            onDecision = onDecision,
+            onDecision = onDecision, isDenied = isDenied,
             onFailure = { wasOpen, failure ->
                 Log.w("RemozioRequests", "Mac connection ${if (wasOpen) "ended" else "not opened"}: ${failureTypes(failure)}")
             })
@@ -95,6 +97,7 @@ private class NativeCommandWire(
     override suspend fun send(bytes: ByteArray) = receiver.sendDecision(bytes)
     override suspend fun sendWithRefusal(bytes: ByteArray, onRefusal: (DecisionRefusalFrame.Reason) -> Unit) =
         receiver.sendDecision(bytes, onRefusal)
+    override suspend fun queryStatus(query: CommandStatusQuery) = receiver.queryStatus(query)
     override val supportsPhoneRepairNotices get() = receiver.supportsPhoneRepairNotices
     override suspend fun sendPhoneRepairNotice(notice: PhoneRepairNoticeFrame) = receiver.sendPhoneRepairNotice(notice)
     override fun close() {

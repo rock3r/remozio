@@ -7,8 +7,12 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.joinAll
@@ -32,10 +36,14 @@ internal fun commandReconnectDelayMillis(failures: Int): Long = (1000L shl (fail
 /** A manual retry is offered only after automatic attempts failed for this long. */
 internal const val COMMAND_MANUAL_RETRY_AFTER_MILLIS = 5_000L
 
+/** Keeps one [run] while the app is visible or a denial is on its way. A change between the two does not restart it. */
+internal suspend fun runWhileNeeded(visible: Flow<Boolean>, denying: Flow<Boolean>, run: suspend () -> Unit) =
+    combine(visible, denying) { seen, sending -> seen || sending }.distinctUntilChanged().collectLatest { if (it) run() }
+
 /**
  * Navigation shares these jobs. A replacement foreground host waits for the previous host's cleanup.
  * While foreground, a peer whose transport fails or closes reconnects by itself with a short backoff.
- * Reconnecting never resends a decision: decisions are sent only by explicit user actions.
+ * Reconnecting never resends a decision. The user's tap sends an approval, and [PendingDenials] sends a denial.
  */
 internal class ForegroundCommandConnections(
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },

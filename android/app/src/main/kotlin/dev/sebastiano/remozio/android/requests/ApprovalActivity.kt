@@ -13,9 +13,11 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import androidx.lifecycle.withResumed
 import dev.remozio.phone.requests.ElapsedInstant
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.RemozioApplication
@@ -62,7 +64,7 @@ class ApprovalActivity : ComponentActivity() {
                     val selected = model.target
                     if (repair.phase == PairingPhase.CLOSED && selected != null) {
                         key(selected) {
-                            ApprovalRequest(app.foregroundCommands, selected, model, {
+                            ApprovalRequest(app.foregroundCommands, app.denials, selected, model, {
                                 if (model.target === selected && !model.openWaiting()) finish()
                             }) { request ->
                                 if (model.target === selected) {
@@ -236,6 +238,7 @@ internal class ApprovalActivityModel(
 @Composable
 private fun ApprovalRequest(
     runtime: ForegroundCommandConnections,
+    denials: DenialQueue,
     target: CommandNotificationTarget,
     model: ApprovalActivityModel,
     onClose: () -> Unit,
@@ -255,7 +258,19 @@ private fun ApprovalRequest(
 
     val request = model.request
     val reviewState = rememberSaveableStateHolder()
-    if (request == null) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val denyNow = request == null && model.choice == NotificationChoice.DENY
+    if (denyNow) {
+        // The user read the request in the notification. The denial needs nothing that this sheet could still load.
+        LaunchedEffect(lifecycle) {
+            lifecycle.withResumed {
+                if (model.takeChoice(NotificationChoice.DENY)) {
+                    denials.deny(target)
+                    onClose()
+                }
+            }
+        }
+    } else if (request == null) {
         var attempt by remember { mutableIntStateOf(0) }
         var loading by remember { mutableStateOf(false) }
         var timedOut by remember { mutableStateOf(false) }
@@ -278,7 +293,7 @@ private fun ApprovalRequest(
     } else {
         val current = request.isCurrent(owners)
         val approval = remember(request, runtime, onRepair) {
-            request.connection.approval(request.session, onRepair = { onRepair(request) }) {
+            request.connection.approval(request.session, onRepair = { onRepair(request) }, denials = denials) {
                 runtime.reconnect(request.connection)
             }
         }

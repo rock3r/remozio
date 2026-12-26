@@ -5,6 +5,7 @@ import androidx.activity.compose.setContent
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import dev.remozio.phone.enrollment.*
 import dev.remozio.phone.requests.*
 import dev.remozio.protocol.*
@@ -12,10 +13,7 @@ import dev.sebastiano.remozio.android.MainActivity
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.RemozioTheme
 import dev.sebastiano.remozio.android.biometrics.CommandBiometricFailure
-import dev.sebastiano.remozio.android.decisions.AndroidDecisionKeyCreation
-import dev.sebastiano.remozio.android.decisions.DecisionIdentityUnavailable
 import java.security.KeyPairGenerator
-import java.security.KeyStore
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 import java.util.concurrent.CopyOnWriteArrayList
@@ -29,7 +27,7 @@ import org.junit.Test
 
 /**
  * The real sheet with a signed synthetic request. The answer goes to a list, not to a Mac.
- * An emulator has no secure hardware, so the app accepts no decision key there. The decline then starts but cannot be signed.
+ * The denial goes to a list too, because the application delivers it without the sheet.
  */
 class NotificationChoiceFlowTest {
     @get:Rule val ui = createAndroidComposeRule<MainActivity>()
@@ -40,29 +38,41 @@ class NotificationChoiceFlowTest {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val sent = CopyOnWriteArrayList<ApprovalMessage>()
     private val state = MutableStateFlow(CommandConnectionState.CONNECTED)
-    private var decision: EnrollmentKeyReference? = null
+    private val denied = CopyOnWriteArrayList<CommandNotificationTarget>()
+    private val denials = object : DenialQueue {
+        override val denied = MutableStateFlow<Set<String>>(emptySet())
+        override val pending = MutableStateFlow<Set<String>>(emptySet())
+        override fun deny(target: CommandNotificationTarget) {
+            this@NotificationChoiceFlowTest.denied += target
+            pending.value += target.encode(); denied.value += target.encode()
+        }
+    }
+    @Volatile private var closes = 0
     private var connection: CommandConnection? = null
 
     @After fun clear() {
         connection?.close(); scope.cancel()
-        decision?.let { KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(it.alias) }
     }
 
-    @Test fun denyWaitsForTheConnectionThenRunsOnceWithoutAnotherTap() {
+    @Test fun denyFromTheNotificationNeedsNoConnectionAndClosesTheSheet() {
         state.value = CommandConnectionState.CONNECTING
         val model = show(NotificationChoice.DENY)
-        ui.waitForIdle(); Thread.sleep(500); ui.waitForIdle()
-        assertTrue(sent.isEmpty())
-        assertEquals(NotificationChoice.DENY, model.choice)
-        state.value = CommandConnectionState.CONNECTED
-        ui.waitUntil(10_000) { if (decision != null) sent.isNotEmpty() else model.actions.stage == CommandActionStage.UNAVAILABLE }
-        Thread.sleep(1_500); ui.waitForIdle()
-        if (decision != null) assertEquals(listOf(SigningPurpose.CANCELLATION), sent.map { it.purpose })
-        else {
-            assertTrue(sent.isEmpty())
-            ui.onNodeWithText(ui.activity.getString(R.string.approval_not_sent)).assertExists()
-        }
+        ui.waitUntil(10_000) { closes == 1 }
+        assertEquals(1, denied.size)
         assertNull(model.choice)
+        assertTrue(sent.isEmpty())
+        ui.onNodeWithText(ui.activity.getString(R.string.approval_denying)).assertExists()
+        ui.onNodeWithText(ui.activity.getString(R.string.approval_deny)).assertDoesNotExist()
+    }
+
+    @Test fun theDenyButtonNeedsNoConnectionAndRemovesApprove() {
+        state.value = CommandConnectionState.DISCONNECTED
+        show(null)
+        ui.onNodeWithText(ui.activity.getString(R.string.approval_deny)).performClick()
+        ui.waitUntil(10_000) { closes == 1 }
+        assertEquals(1, denied.size)
+        assertTrue(sent.isEmpty())
+        ui.onNodeWithText(ui.activity.getString(R.string.command_action_approve)).assertDoesNotExist()
     }
 
     @Test fun approveStartsTheBiometricStepWithoutAnotherTapAndSendsNothingByItself() {
@@ -104,12 +114,12 @@ class NotificationChoiceFlowTest {
             record.enrollment.accountID, record.enrollment.label, connection), session)
         val target = CommandNotificationTarget.from(request)
         val model = ApprovalActivityModel {}
-        val approval = CommandApprovalContext(record, limits, state, {}, null, {}) { message, _, _ -> sent += message }
+        val approval = CommandApprovalContext(record, limits, state, {}, null, {}, denials) { message, _, _ -> sent += message }
         ui.runOnUiThread {
             assertTrue(model.open(target, choice))
             model.bind(target, request)
             ui.activity.setContent {
-                RemozioTheme { CommandRequestApproval(session, "Studio", approval, model, rememberSaveableStateHolder()) {} }
+                RemozioTheme { CommandRequestApproval(session, "Studio", approval, model, rememberSaveableStateHolder()) { closes++ } }
             }
         }
         return model
@@ -123,10 +133,8 @@ class NotificationChoiceFlowTest {
             if (role == EnrollmentKeyRole.TRANSPORT) key.encoded else point(key))
     }
     private fun record(): StoredPhoneEnrollment {
-        val key = try { AndroidDecisionKeyCreation.create(ui.activity).also { decision = it } }
-            catch (_: DecisionIdentityUnavailable) { reference(EnrollmentKeyRole.DECISION) }
         return StoredPhoneEnrollment(PhoneEnrollment(id(1), mac, account, id(101), id(102), "Studio", point(authority.public),
-            pair().public.encoded, reference(EnrollmentKeyRole.TRANSPORT), key, reference(EnrollmentKeyRole.BIOMETRIC), id(6, 32), null),
+            pair().public.encoded, reference(EnrollmentKeyRole.TRANSPORT), reference(EnrollmentKeyRole.DECISION), reference(EnrollmentKeyRole.BIOMETRIC), id(6, 32), null),
             EnrollmentPhase.ACTIVE)
     }
 
