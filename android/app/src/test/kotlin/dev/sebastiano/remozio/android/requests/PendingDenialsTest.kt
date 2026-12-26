@@ -139,7 +139,7 @@ class PendingDenialsTest {
             val e = record.enrollment
             val queue = Channel<ByteArray>(Channel.UNLIMITED).also { frames = it }
             val receiver = syntheticCommandReceiver(enrollment,
-                ChannelScope(e.macID.copyBytes(), e.accountID.copyBytes(), e.phoneID.copyBytes(), e.epoch.copyBytes()), clock,
+                e.phoneID.copyBytes(), e.epoch.copyBytes(), clock,
                 { queue.receiveCatching().getOrNull() }, { bytes ->
                     if (runCatching { RequestStatusQuery.decode(bytes) }.isSuccess) mac.questions++
                     else {
