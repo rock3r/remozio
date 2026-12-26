@@ -287,6 +287,7 @@ public actor AuthorityPairingChannel {
     }
 
     func negotiateExpiredRePairList() async throws {
+        usesCommitResult = false
         guard case .version(2) = try await perform(.versionedPhoneManagementHello(2)) else {
             throw AuthorityPairingChannelError.unsupportedVersion
         }
