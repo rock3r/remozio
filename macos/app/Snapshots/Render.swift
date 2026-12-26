@@ -471,6 +471,7 @@ struct RenderSetupPreview {
         }
         for (name, phase, dark) in [
             ("pairing-waiting-light", MacPairingSessionPhase.waitingForPhone, false),
+            ("pairing-re-pair-light", MacPairingSessionPhase.waitingForPhone, false),
             ("pairing-two-phones-light", MacPairingSessionPhase.waitingForPhone, false),
             ("pairing-code-light", MacPairingSessionPhase.comparing, false),
             ("pairing-code-dark", MacPairingSessionPhase.comparing, true),
@@ -502,7 +503,8 @@ struct RenderSetupPreview {
             state.firstConnection = name.contains("late") ? .late : name.contains("connected") ? .connected : .waiting
             state.phones = [.init(id: Data(repeating: 1, count: 16), title: "Pixel 11 Pro")]
             if name.contains("two-phones") { state.phones.append(.init(id: Data(repeating: 2, count: 16), title: "Ada’s phone")) }
-            let view = PairingSheetContent(state: state, working: false, onSelect: { _ in }, onConfirm: { _ in }, onClose: {})
+            let view = PairingSheetContent(state: state, working: false, onSelect: { _ in }, onConfirm: { _ in }, onClose: {},
+                rePairTitle: name == "pairing-re-pair-light" ? "Pixel 11 Pro" : nil)
             app.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
             let host = NSHostingView(rootView: view.background(.background).environment(\.colorScheme, dark ? .dark : .light))
             host.appearance = app.appearance
