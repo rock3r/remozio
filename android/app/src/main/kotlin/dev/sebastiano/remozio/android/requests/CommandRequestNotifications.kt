@@ -36,6 +36,8 @@ internal class CommandRequestNotifications(
     private val expect: (CommandNotificationTarget, ULong) -> Unit = { _, _ -> },
     /** The Mac signed a result that is not an expiry. */
     private val ended: (CommandNotificationTarget) -> Unit = {},
+    /** The user already denied it here, so the notification must not offer the choice again. */
+    private val denied: (CommandNotificationTarget) -> Boolean = { false },
 ) {
     private class Pending(val target: CommandNotificationTarget, val text: CommandNotificationText,
                           val now: ULong, val deadline: ULong?, val certain: Boolean)
@@ -162,7 +164,9 @@ internal class CommandRequestNotifications(
         val remaining = status.timing.authorizationRemainingUpperBoundMs
         if (remaining == 0uL) return null
         val deadline = remaining?.let { if (ULong.MAX_VALUE - now < it) ULong.MAX_VALUE else now + it }
-        return Pending(CommandNotificationTarget.from(ScopedCommandRequest(owner, session)),
+        val target = CommandNotificationTarget.from(ScopedCommandRequest(owner, session))
+        if (denied(target)) return null
+        return Pending(target,
             CommandNotificationText.create(capture, owner.label), now, deadline, !status.timing.clockUncertain)
     }
 

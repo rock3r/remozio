@@ -14,6 +14,7 @@ import dev.sebastiano.remozio.android.requests.CommandNotificationIntents
 import dev.sebastiano.remozio.android.requests.CommandNotificationTarget
 import dev.sebastiano.remozio.android.requests.CommandNotificationText
 import dev.sebastiano.remozio.android.requests.CommandRequestNotice
+import dev.sebastiano.remozio.android.requests.DenialResult
 import dev.sebastiano.remozio.android.requests.NotificationChoice
 import dev.sebastiano.remozio.android.R
 import dev.remozio.phone.push.PhoneWakeScheduler
@@ -107,6 +108,24 @@ class AndroidWakeNotifications(context: Context) {
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC).build())
             .setAutoCancel(true).setOnlyAlertOnce(true).setSilent(true).setTimeoutAfter(MISSED_LIFETIME_MILLIS).build())
     } == WakeNotificationResult.POSTED
+
+    /** A denial that the Mac did not confirm. Silent, and without the command. */
+    internal fun postDenialFailed(target: CommandNotificationTarget, mac: String?, result: DenialResult): WakeNotificationResult = publish {
+        val text = context.getString(when (result) {
+            DenialResult.TOO_LATE -> R.string.request_denial_too_late
+            DenialResult.NOT_DELIVERED -> R.string.request_denial_not_delivered
+            else -> R.string.request_denial_unconfirmed
+        })
+        val publicTitle = context.getString(R.string.request_denial_public_title)
+        manager.notify(denialTag(target), NOTIFICATION_ID, builder(RequestNotificationChannel.RESULTS_ID, inbox())
+            .setContentTitle(mac?.let { context.getString(R.string.request_denial_title, it) } ?: publicTitle)
+            .setContentText(text).setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(builder(RequestNotificationChannel.RESULTS_ID, inbox())
+                .setContentTitle(publicTitle).setContentText(context.getString(R.string.request_missed_public))
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC).build())
+            .setAutoCancel(true).setOnlyAlertOnce(true).setTimeoutAfter(MISSED_LIFETIME_MILLIS).build())
+    }
 
     /** An unknown state counts as removed, so a dismissed notification never comes back. */
     internal fun isMissedShown(target: CommandNotificationTarget): Boolean = try {
@@ -229,6 +248,7 @@ class AndroidWakeNotifications(context: Context) {
     }
     private fun requestTag(target: CommandNotificationTarget) = recordTag(target.recordID) + ".request." + target.encode()
     private fun missedTag(target: CommandNotificationTarget) = recordTag(target.recordID) + ".missed." + target.encode()
+    private fun denialTag(target: CommandNotificationTarget) = recordTag(target.recordID) + ".denial." + target.encode()
     private fun checkingTag(recordID: CborValue.Bytes) = recordTag(recordID) + ".checking"
     private fun recordTag(recordID: CborValue.Bytes): String {
         val bytes = recordID.copyBytes(); require(bytes.size == 16)

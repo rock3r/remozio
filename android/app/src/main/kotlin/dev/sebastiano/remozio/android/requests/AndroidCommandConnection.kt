@@ -31,7 +31,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 /** Direct-first routing uses the same enrolled TLS pin and protocol scope on every path. */
 @WorkerThread
 internal fun androidCommandConnection(context: Context, record: StoredPhoneEnrollment, limits: RequestLimits, memoryBudget: CommandMemoryBudget? = null,
-                                      onDecision: (CommandRequestSession) -> Unit = {}): CommandConnection {
+                                      onDecision: (CommandRequestSession) -> Unit = {},
+                                      isDenied: (CommandRequestSession) -> Boolean = { false }): CommandConnection {
     require(record.phase == EnrollmentPhase.ACTIVE)
     val retired = AndroidRetiredCommandRequests.open(context, record.enrollment)
     try {
@@ -68,7 +69,7 @@ internal fun androidCommandConnection(context: Context, record: StoredPhoneEnrol
             clock = RequestElapsedClock::now, retired = retired, memoryBudget = memoryBudget,
             openSnapshot = { scope, enrollment -> openWire(scope, enrollment, true) },
             signRepairNotice = { reason -> AndroidDecisionIdentities.load(record).use { it.phoneRepairNotice(reason) } },
-            onDecision = onDecision,
+            onDecision = onDecision, isDenied = isDenied,
             onFailure = { wasOpen, failure ->
                 Log.w("RemozioRequests", "Mac connection ${if (wasOpen) "ended" else "not opened"}: ${failureTypes(failure)}")
             })

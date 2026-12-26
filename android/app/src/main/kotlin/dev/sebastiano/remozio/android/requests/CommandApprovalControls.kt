@@ -27,7 +27,6 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.biometrics.*
-import dev.sebastiano.remozio.android.decisions.AndroidDecisionIdentities
 import dev.remozio.phone.enrollment.*
 import dev.remozio.phone.requests.CommandRequestSession
 import dev.remozio.phone.requests.ElapsedInstant
@@ -51,6 +50,8 @@ internal class CommandApprovalContext(
     val reconnect: () -> Unit,
     val onRepair: (() -> Unit)?,
     val reportRepair: suspend (BiometricRecoveryReason) -> Unit,
+    /** The application delivers a denial. Without it, the sheet offers no Deny. */
+    val denials: DenialQueue? = null,
     /** With `again`, an earlier send of this message may be lost, so its connection is replaced first. */
     val sendWithRefusal: suspend (ApprovalMessage, again: Boolean, ((DecisionRefusalFrame.Reason, () -> Boolean) -> Unit)?) -> Unit,
 ) {
@@ -84,7 +85,10 @@ internal fun notificationChoiceStep(
     choice: NotificationChoice,
     stage: CommandActionStage,
     answered: Boolean,
+    /** The user can answer on this sheet now. */
     mayChoose: Boolean,
+    /** Only an approval waits for the connection. */
+    connected: Boolean,
     availability: CommandActionAvailability,
     requiresReview: Boolean,
     /** The notification had room for the whole command. Otherwise its user approved something that they did not see. */
@@ -97,7 +101,7 @@ internal fun notificationChoiceStep(
         if (choice == NotificationChoice.DENY) ChoiceStep.STOP_PROMPT else ChoiceStep.DROP
     !mayChoose -> ChoiceStep.WAIT
     choice == NotificationChoice.DENY -> if (availability.decline) ChoiceStep.RUN else ChoiceStep.WAIT
-    availability.execute && !requiresReview -> ChoiceStep.RUN
+    connected && availability.execute && !requiresReview -> ChoiceStep.RUN
     else -> ChoiceStep.WAIT
 }
 
@@ -228,6 +232,22 @@ internal fun CommandApprovalControls(
     content: @Composable (controls: @Composable () -> Unit) -> Unit,
 ) {
     if (status?.status?.phase !in setOf(RequestPhase.QUEUED, RequestPhase.PRESENTED)) return
+    val target = remember(session, context.record) { CommandNotificationTarget.from(context.record, session) }
+    if (context.denials != null) {
+        val denied by context.denials.denied.collectAsStateWithLifecycle()
+        val pending by context.denials.pending.collectAsStateWithLifecycle()
+        if (target.encode() in denied) {
+            // Leaving the controls below closes an open biometric prompt.
+            if (choice != null) LaunchedEffect(choice) { takeChoice(choice) }
+            content {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ApprovalAnnouncement(if (target.encode() in pending) R.string.approval_denying else R.string.approval_denial_unconfirmed)
+                    ApprovalCloseButton(onClose)
+                }
+            }
+            return
+        }
+    }
     val activity = LocalActivity.current as? ComponentActivity
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val scope = rememberCoroutineScope()
@@ -295,76 +315,74 @@ internal fun CommandApprovalControls(
 
         fun unlocked() = activity?.getSystemService(KeyguardManager::class.java)?.isDeviceLocked == false
 
-        fun decide(execute: Boolean) {
-            if (!foreground || activity == null || !unlocked() || state.retained != null ||
-                (execute && (state.biometricRecovery != null || requiresReview ||
-                    state.lockedOutUntil > android.os.SystemClock.elapsedRealtime())) ||
-                context.connectionState.value != CommandConnectionState.CONNECTED ||
-                state.stage !in setOf(CommandActionStage.IDLE, CommandActionStage.UNAVAILABLE, CommandActionStage.REFUSED)) return
-            if (execute && biometricsMissing()) {
+        fun mayDecide() = foreground && activity != null && unlocked() && state.retained == null &&
+            state.stage in setOf(CommandActionStage.IDLE, CommandActionStage.UNAVAILABLE, CommandActionStage.REFUSED)
+
+        /** The application sends it. The sheet has nothing more to show. */
+        fun deny() {
+            val denials = context.denials ?: return
+            if (!mayDecide() || !commandActionAvailability(session, context.record, RequestElapsedClock::now).decline) return
+            denials.deny(target)
+            onClose()
+        }
+
+        fun approve() {
+            if (!mayDecide() || activity == null || state.biometricRecovery != null || requiresReview ||
+                state.lockedOutUntil > android.os.SystemClock.elapsedRealtime() ||
+                context.denials?.denied?.value?.contains(target.encode()) == true ||
+                context.connectionState.value != CommandConnectionState.CONNECTED) return
+            if (biometricsMissing()) {
                 state.biometricFailed(CommandBiometricFailure.NOT_ENROLLED)
                 return
             }
-            if (execute) state.biometricFailure = null
+            state.biometricFailure = null
             val ticket = attempts.begin()
             state.stage = CommandActionStage.PREPARING
             job = scope.launch {
                 try {
-                    if (execute) {
-                        var loaded: AndroidCommandBiometrics? = null
-                        try {
-                            withContext(Dispatchers.IO) {
-                                loaded = AndroidCommandBiometrics.load(context.record, session, context.limits, RequestElapsedClock::now)
-                            }
-                            if (!attempts.owns(ticket)) return@launch
-                            if (context.connectionState.value != CommandConnectionState.CONNECTED) {
-                                state.stage = CommandActionStage.UNAVAILABLE
-                                return@launch
-                            }
-                            val native = CommandBiometricPrompt(activity, checkNotNull(loaded), promptContext)
-                            loaded = null
-                            prompt = native
-                            state.stage = CommandActionStage.BIOMETRIC
-                            native.authenticate { result ->
-                                native.close()
-                                if (!attempts.owns(ticket)) return@authenticate
-                                prompt = null
-                                when (result) {
-                                    is CommandBiometricResult.Signed -> deliver(ticket, result.message)
-                                    CommandBiometricResult.Cancelled -> state.stage = CommandActionStage.IDLE
-                                    CommandBiometricResult.Unavailable -> state.biometricFailed(CommandBiometricFailure.UNAVAILABLE)
-                                    is CommandBiometricResult.Failed -> state.biometricFailed(result.failure)
-                                    is CommandBiometricResult.RecoveryRequired -> requireRecovery(ticket, result.reason)
-                                }
-                            }
-                        } finally { loaded?.close() }
-                    } else {
-                        val message = withContext(Dispatchers.IO) {
-                            AndroidDecisionIdentities.load(context.record).use {
-                                it.declineSession(session, RequestElapsedClock::now, context.limits)
+                    var loaded: AndroidCommandBiometrics? = null
+                    try {
+                        withContext(Dispatchers.IO) {
+                            loaded = AndroidCommandBiometrics.load(context.record, session, context.limits, RequestElapsedClock::now)
+                        }
+                        if (!attempts.owns(ticket)) return@launch
+                        if (context.connectionState.value != CommandConnectionState.CONNECTED) {
+                            state.stage = CommandActionStage.UNAVAILABLE
+                            return@launch
+                        }
+                        val native = CommandBiometricPrompt(activity, checkNotNull(loaded), promptContext)
+                        loaded = null
+                        prompt = native
+                        state.stage = CommandActionStage.BIOMETRIC
+                        native.authenticate { result ->
+                            native.close()
+                            if (!attempts.owns(ticket)) return@authenticate
+                            prompt = null
+                            when (result) {
+                                is CommandBiometricResult.Signed -> deliver(ticket, result.message)
+                                CommandBiometricResult.Cancelled -> state.stage = CommandActionStage.IDLE
+                                CommandBiometricResult.Unavailable -> state.biometricFailed(CommandBiometricFailure.UNAVAILABLE)
+                                is CommandBiometricResult.Failed -> state.biometricFailed(result.failure)
+                                is CommandBiometricResult.RecoveryRequired -> requireRecovery(ticket, result.reason)
                             }
                         }
-                        deliver(ticket, message)
-                    }
+                    } finally { loaded?.close() }
                 } catch (cancelled: CancellationException) {
                     if (attempts.owns(ticket)) state.stage = CommandActionStage.UNAVAILABLE
                     throw cancelled
                 } catch (failure: BiometricRecoveryRequired) {
                     requireRecovery(ticket, failure.reason)
                 } catch (_: Exception) {
-                    if (attempts.owns(ticket)) {
-                        if (execute) state.biometricFailed(CommandBiometricFailure.UNAVAILABLE)
-                        else state.stage = CommandActionStage.UNAVAILABLE
-                    }
+                    if (attempts.owns(ticket)) state.biometricFailed(CommandBiometricFailure.UNAVAILABLE)
                 }
             }
         }
 
         val busy = state.stage in setOf(CommandActionStage.PREPARING, CommandActionStage.BIOMETRIC,
             CommandActionStage.SENDING, CommandActionStage.AWAITING)
-        val mayChoose = !busy && state.retained == null && foreground && unlocked() && connected
+        val mayChoose = !busy && state.retained == null && foreground && unlocked()
         val step = choice?.let {
-            notificationChoiceStep(it, state.stage, state.retained != null, mayChoose, availability, requiresReview, commandWasWhole)
+            notificationChoiceStep(it, state.stage, state.retained != null, mayChoose, connected, availability, requiresReview, commandWasWhole)
         }
         // A newer choice restarts this effect with its own step.
         if (choice != null && step != null) LaunchedEffect(choice, step) {
@@ -372,7 +390,7 @@ internal fun CommandApprovalControls(
                 // The prompt closes first. The next step then runs the Deny.
                 ChoiceStep.STOP_PROMPT -> stop()
                 ChoiceStep.DROP -> takeChoice(choice)
-                ChoiceStep.RUN -> if (takeChoice(choice)) decide(choice == NotificationChoice.APPROVE)
+                ChoiceStep.RUN -> if (takeChoice(choice)) { if (choice == NotificationChoice.APPROVE) approve() else deny() }
                 ChoiceStep.WAIT -> Unit
             }
         }
@@ -397,7 +415,6 @@ internal fun CommandApprovalControls(
                     busy -> {
                         val signing = stage == CommandActionStage.PREPARING || stage == CommandActionStage.BIOMETRIC
                         val text = if (signing) R.string.command_action_preparing
-                            else if (state.retained?.purpose == SigningPurpose.CANCELLATION) R.string.approval_denying
                             else R.string.approval_approving
                         if (stage == CommandActionStage.SENDING || stage == CommandActionStage.AWAITING) {
                             androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -448,10 +465,11 @@ internal fun CommandApprovalControls(
                             failure == CommandBiometricFailure.PERMANENT_LOCKOUT || failure == CommandBiometricFailure.UNAVAILABLE -> R.string.approval_try_again
                             else -> R.string.command_action_approve
                         }
-                        ApprovalDecisionButtons(availability.decline, mayChoose && availability.decline,
-                            approve, mayChoose && !lockout && (requiresReview || availability.execute),
-                            onDeny = { decide(false) },
-                            onApprove = { if (requiresReview) onReview() else decide(true) })
+                        val offersDeny = context.denials != null && availability.decline
+                        ApprovalDecisionButtons(offersDeny, mayChoose && offersDeny,
+                            approve, mayChoose && connected && !lockout && (requiresReview || availability.execute),
+                            onDeny = ::deny,
+                            onApprove = { if (requiresReview) onReview() else approve() })
                     }
                 }
             }

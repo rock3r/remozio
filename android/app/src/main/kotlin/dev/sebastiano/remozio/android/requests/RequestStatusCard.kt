@@ -94,13 +94,18 @@ internal fun RequestStatusCard(snapshot: TrackedRequestStatus) {
     }
 }
 
+/** A denial on its way replaces only the wait for a decision. Every signed result wins. */
+internal fun requestSummaryHeadline(snapshot: TrackedRequestStatus, denying: Boolean): Int =
+    if (denying && snapshot.status.phase in setOf(RequestPhase.QUEUED, RequestPhase.PRESENTED)) R.string.approval_denying
+    else statusHeadlineResource(snapshot)
+
 /** List summary. Full inspection keeps the complete signed timing and outcome explanation. */
 @Composable
-internal fun RequestStatusSummary(snapshot: TrackedRequestStatus) {
+internal fun RequestStatusSummary(snapshot: TrackedRequestStatus, denying: Boolean = false) {
     val status = snapshot.status
     val timing = snapshot.timing
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(stringResource(statusHeadlineResource(snapshot)), style = MaterialTheme.typography.labelLarge,
+        Text(stringResource(requestSummaryHeadline(snapshot, denying)), style = MaterialTheme.typography.labelLarge,
             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
         Text(stringResource(R.string.status_age_lower_bound, seconds(timing.ageLowerBoundMs)), style = MaterialTheme.typography.bodySmall)
         if (timing.clockUncertain) Text(stringResource(R.string.status_clock_uncertain), style = MaterialTheme.typography.bodySmall)

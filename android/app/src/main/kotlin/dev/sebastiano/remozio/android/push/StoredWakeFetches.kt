@@ -14,7 +14,7 @@ import kotlinx.coroutines.sync.withLock
 
 internal enum class WakeFetchResult { COMPLETE, RETRY, OBSOLETE }
 
-/** Shares the foreground connection owner. No background decision transport exists. */
+/** Shares the foreground connection owner. It never sends a decision. */
 internal class StoredWakeFetches(
     private val open: () -> EncryptedEnrollmentStore?,
     private val enrollmentAccess: Mutex,

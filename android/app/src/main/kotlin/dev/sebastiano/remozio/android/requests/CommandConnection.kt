@@ -52,6 +52,8 @@ internal class CommandConnection(
     private val signRepairNotice: ((PhoneRepairNoticeFrame.Reason) -> PhoneRepairNoticeFrame)? = null,
     /** The user decided on this phone. The Mac may still never receive or accept the decision. */
     private val onDecision: (CommandRequestSession) -> Unit = {},
+    /** The user denied this request on this phone, so this phone must not approve it any more. */
+    private val isDenied: (CommandRequestSession) -> Boolean = { false },
     /** For diagnostics only. The flag tells whether the connection was open before it failed. */
     private val onFailure: (Boolean, Exception) -> Unit = { _, _ -> },
 ) : AutoCloseable {
@@ -100,13 +102,22 @@ internal class CommandConnection(
     suspend fun fetchSnapshot(timeoutMillis: Long = 30_000): Boolean = fetchSnapshot(timeoutMillis, null)
 
     /** Reads what the Mac signed about one request, also after a restart of this process. Throws when the Mac is not reachable. */
-    suspend fun askStatus(requestID: CborValue.Bytes, digest: CborValue.Bytes, timeoutMillis: Long): RequestAnswer {
-        fun known() = enrollment.sessions().singleOrNull { it.identity.requestID == requestID && it.issuedRequestDigest == digest }
-            ?.snapshot(clock)?.status?.status?.phase?.let(::requestAnswer)
-        known()?.takeIf { it != RequestAnswer.PENDING }?.let { return it }
+    suspend fun askStatus(requestID: CborValue.Bytes, digest: CborValue.Bytes, timeoutMillis: Long): RequestAnswer =
+        ask(requestID, digest, timeoutMillis).let { (answered, phase) ->
+            if (!answered) RequestAnswer.BUSY else phase?.let(::requestAnswer) ?: RequestAnswer.UNKNOWN
+        }
+
+    /** Like [askStatus], with the signed phase. Null when the Mac no longer knows the request, or when foreground work is busy. */
+    suspend fun askPhase(requestID: CborValue.Bytes, digest: CborValue.Bytes, timeoutMillis: Long): RequestPhase? =
+        ask(requestID, digest, timeoutMillis).second
+
+    private suspend fun ask(requestID: CborValue.Bytes, digest: CborValue.Bytes, timeoutMillis: Long): Pair<Boolean, RequestPhase?> {
+        val known = enrollment.sessions().singleOrNull { it.identity.requestID == requestID && it.issuedRequestDigest == digest }
+            ?.snapshot(clock)?.status?.status?.phase
+        if (known != null && requestAnswer(known) != RequestAnswer.PENDING) return true to known
         val query = CommandStatusQuery(requestID.copyBytes(), digest.copyBytes())
-        if (!fetchSnapshot(timeoutMillis, query)) return RequestAnswer.BUSY
-        return query.status?.phase?.let(::requestAnswer) ?: RequestAnswer.UNKNOWN
+        if (!fetchSnapshot(timeoutMillis, query)) return false to null
+        return true to query.status?.phase
     }
 
     private suspend fun fetchSnapshot(timeoutMillis: Long, query: CommandStatusQuery?): Boolean {
@@ -184,9 +195,9 @@ internal class CommandConnection(
         }
     }
 
-    fun approval(session: CommandRequestSession, onRepair: (() -> Unit)? = null, reconnect: () -> Unit = {}) =
+    fun approval(session: CommandRequestSession, onRepair: (() -> Unit)? = null, denials: DenialQueue? = null, reconnect: () -> Unit = {}) =
         CommandApprovalContext(record, limits, connectionState, reconnect, onRepair,
-            reportRepair = { reportPhoneRepair(session, it) }) { message, again, onRefusal ->
+            reportRepair = { reportPhoneRepair(session, it) }, denials = denials) { message, again, onRefusal ->
             if (again) sendAgain(session, message, reconnect, onRefusal = onRefusal)
             else send(session, message, onRefusal)
         }
@@ -253,6 +264,7 @@ internal class CommandConnection(
                 val key = when (claim.action.choice) {
                     ActionChoice.EXECUTE -> e.biometricKey.also {
                         check(it.hasBiometricEnrollmentInvalidationPolicy && message.purpose == SigningPurpose.BIOMETRIC_AUTHORIZATION)
+                        check(!isDenied(session))
                     }
                     ActionChoice.DECLINE -> e.decisionKey.also { check(message.purpose == SigningPurpose.CANCELLATION) }
                     else -> throw IOException("Unsupported command decision")

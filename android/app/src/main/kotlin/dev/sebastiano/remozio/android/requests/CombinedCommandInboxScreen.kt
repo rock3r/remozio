@@ -23,11 +23,13 @@ import dev.sebastiano.remozio.android.RemozioApplication
 @Composable
 internal fun CombinedCommandInboxScreen(onPair: () -> Unit, navigation: CommandInboxNavigation,
     onRepair: (CborValue.Bytes) -> Unit) {
-    val runtime = (LocalContext.current.applicationContext as RemozioApplication).foregroundCommands
+    val app = LocalContext.current.applicationContext as RemozioApplication
+    val runtime = app.foregroundCommands
+    val denying by app.denials.pending.collectAsStateWithLifecycle()
     val state by runtime.state.collectAsStateWithLifecycle()
     val manualRetry by runtime.manualRetry.collectAsStateWithLifecycle()
     CombinedCommandInboxSurface(state, onPair, runtime::refresh, navigation, onReconnect = runtime::reconnect,
-        onRepair = onRepair, manualRetry = manualRetry,
+        onRepair = onRepair, manualRetry = manualRetry, denying = denying,
         notificationWarning = { dev.sebastiano.remozio.android.push.NotificationWarningRow() })
 }
 
@@ -37,6 +39,7 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
     navigation: CommandInboxNavigation = remember { CommandInboxNavigation() },
     onReconnect: (CommandConnection) -> Unit = { onRetry() },
     onRepair: ((CborValue.Bytes) -> Unit)? = null, manualRetry: Set<CborValue.Bytes> = emptySet(),
+    denying: Set<String> = emptySet(),
     notificationWarning: @Composable () -> Unit = {}) {
     val owners = (state as? ForegroundCommandState.Ready)?.owners.orEmpty()
     var filter by rememberSaveable { mutableStateOf<String?>(null) }
@@ -96,7 +99,8 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
                         itemsIndexed(requests, key = { _, request -> request.key }) { index, request ->
                             CommandRequestRow(request.session, index + 1, onOpen = { navigation.show(request) },
                                 macName = commandMacLabel(request.owner, owners),
-                                accountName = stringResource(R.string.commands_account_suffix, commandAccountSuffix(request.owner, owners)))
+                                accountName = stringResource(R.string.commands_account_suffix, commandAccountSuffix(request.owner, owners)),
+                                denying = CommandNotificationTarget.from(request).encode() in denying)
                         }
                         item { Text(stringResource(R.string.commands_connections), style = MaterialTheme.typography.titleLarge,
                             modifier = Modifier.padding(top = 12.dp).semantics { heading() }) }

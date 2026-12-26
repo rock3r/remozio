@@ -7,6 +7,7 @@ import dev.remozio.protocol.CborLimits
 import java.security.KeyPairGenerator
 import java.security.spec.ECGenParameterSpec
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import dev.sebastiano.remozio.android.R
 import org.junit.Test
@@ -44,6 +45,23 @@ class ForegroundCommandConnectionsTest {
         state.first { it is ForegroundCommandState.Ready } as ForegroundCommandState.Ready
     }
     private suspend fun waitUntil(predicate: () -> Boolean) = withTimeout(5000) { while (!predicate()) yield() }
+
+    @Test fun aDenialKeepsTheConnectionsAfterTheAppIsLeft() = runBlocking<Unit> {
+        val visible = MutableStateFlow(true); val denying = MutableStateFlow(false)
+        var starts = 0; var active = 0
+        val job = launch(Dispatchers.Unconfined) {
+            runWhileNeeded(visible, denying) { starts++; active++; try { awaitCancellation() } finally { active-- } }
+        }
+        try {
+            assertEquals(1, active)
+            denying.value = true; visible.value = false
+            assertEquals(1 to 1, starts to active)
+            denying.value = false
+            assertEquals(0, active)
+            denying.value = true
+            assertEquals(2 to 1, starts to active)
+        } finally { job.cancelAndJoin() }
+    }
 
     @Test fun failedPeerReconnectsByItselfAndOffersRetryOnlyAfterFiveSeconds() = runBlocking<Unit> {
         var attempts = 0; var fail = true; var now = 0L
