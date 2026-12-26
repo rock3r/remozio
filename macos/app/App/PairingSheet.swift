@@ -339,6 +339,7 @@ struct PairingSheetContent: View {
     @State private var copiedCredential: PairingPasteboardEntry? = nil
     @State private var enteredGroup = ""
     @FocusState private var titleFocused: Bool
+    @FocusState private var codeFocused: Bool
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             Group {
@@ -369,9 +370,11 @@ struct PairingSheetContent: View {
         .onAppear { titleFocused = true }
         // A focused control that is disabled or removed can pass its focus to Cancel.
         .onChange(of: working) { _, working in if working { titleFocused = true } }
+        // The user types the characters at once, also after a wrong code.
+        .onChange(of: canEnterCode) { _, ready in if ready { codeFocused = true } }
         .onChange(of: state.invitationText) { _, _ in clearCopiedCredential() }
         .onChange(of: state.phase) { _, phase in
-            titleFocused = true
+            if !canEnterCode { titleFocused = true }
             if phase != .waitingForPhone { clearCopiedCredential() }
             if phase != .comparing { enteredGroup = "" }
             if phase == .comparisonFailed {
@@ -387,9 +390,8 @@ struct PairingSheetContent: View {
         }
     }
 
-    private var canConfirmComparison: Bool {
-        state.phase == .comparing && state.comparisonCodePrefix != nil && !working && enteredGroup.utf8.count == 5
-    }
+    private var canEnterCode: Bool { state.phase == .comparing && state.comparisonCodePrefix != nil && !working }
+    private var canConfirmComparison: Bool { canEnterCode && enteredGroup.utf8.count == 5 }
 
     private func submitComparison() {
         guard canConfirmComparison else { return }
@@ -452,6 +454,7 @@ struct PairingSheetContent: View {
             if let code = state.comparisonCodePrefix {
                 Text(verbatim: code).font(.title.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 SecureField("Last five characters from your phone", text: $enteredGroup)
+                    .focused($codeFocused)
                     .disabled(working)
                     .onSubmit(submitComparison)
                 if state.comparisonMismatch {
