@@ -27,7 +27,7 @@ final class MachineBootstrapTests: XCTestCase {
                     minimumGeneration: 1, codeDirectoryHash: Data(repeating: 2, count: 20), active: true)])
             let config = try AdministrativeSetupConfiguration(machineDirectory: directory.path + "/Machine",
                 macID: Data(repeating: 1, count: 16), installationID: Data(repeating: 2, count: 16),
-                releaseDigest: Data(repeating: 4, count: 32), codePolicy: policy)
+                releaseDigest: Data(repeating: 4, count: 32), codePolicy: policy, pairingPolicy: .installed)
             seed = try .init(configuration: config, inventory: .machineBootstrap(macID: config.macID,
                 installationID: config.installationID, revision: Data(repeating: 3, count: 16),
                 bundlePath: "/Library/Remozio/Remozio.app", releaseDigest: config.releaseDigest))
@@ -76,6 +76,8 @@ final class MachineBootstrapTests: XCTestCase {
             XCTAssertEqual(retained.macID, f.seed.configuration.macID)
             XCTAssertEqual(retained.installationID, f.seed.configuration.installationID)
             XCTAssertTrue(retained.accounts.isEmpty)
+            let startup = try AdministrativeSetupConfiguration.decode(Data(contentsOf: f.file(.startup)))
+            XCTAssertEqual(startup.pairingPolicy, .v2WithDecisionProof(usesLAN: true))
             var before = stat(), after = stat()
             XCTAssertEqual(lstat(f.file(.bootstrapIntent).path, &before), 0)
             XCTAssertEqual(try f.run(), .retained)
