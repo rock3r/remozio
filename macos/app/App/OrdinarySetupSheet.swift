@@ -46,6 +46,8 @@ struct OrdinarySetupSheet<Legacy: View>: View {
             return "Allow private-file storage for the transport TLS key to continue."
         case .validTargetUIDs:
             return "Enter valid target UIDs to continue."
+        case .recovery:
+            return "This setup needs recovery. Choose Setup recovery… in the Setup menu."
         case nil:
             return nil
         }
@@ -229,6 +231,7 @@ struct OrdinarySetupContent: View {
     }
     private func detail(_ row: MacOrdinarySetupControls.Row) -> LocalizedStringKey {
         switch row.state {
+        case .unknown: return "Not checked"
         case .pending: return "Pending"
         case .running:
             if let elapsed = row.elapsedMilliseconds {
@@ -244,6 +247,7 @@ struct OrdinarySetupContent: View {
     }
     private func icon(_ state: MacOrdinarySetupControls.State) -> String {
         switch state {
+        case .unknown: "questionmark.circle"
         case .pending, .running: "circle"
         case .done: "checkmark.circle.fill"
         case .failed, .interrupted: "exclamationmark.circle"
@@ -259,8 +263,8 @@ struct OrdinarySetupContent: View {
         case .authorizationFailed: "macOS did not grant administrator approval."
         case .interrupted: "Setup was interrupted. Continue resumes from saved progress."
         case .incomplete: "This step needs more work. Continue resumes from saved progress."
-        case .retained: "This setup needs recovery. Choose Setup recovery… in the Setup menu."
-        // Until setup completes, the footer shows this next to the disabled button.
+        // Until setup completes, the footer shows these next to the disabled button.
+        case .retained: nil
         case .unavailable: completed ? "Setup progress is unavailable. Refresh to try again." : nil
         case nil: nil
         }

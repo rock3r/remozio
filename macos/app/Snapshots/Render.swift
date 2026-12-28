@@ -140,14 +140,16 @@ struct RenderSetupPreview {
         host.appearance = app.appearance; host.frame = NSRect(origin: .zero, size: host.fittingSize)
         let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = host; host.layoutSubtreeIfNeeded()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.2)); host.displayIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        // The first size can count lines that wrap only before layout, and would leave an empty band.
+        window.setContentSize(host.fittingSize); host.layoutSubtreeIfNeeded(); host.displayIfNeeded()
         guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { fatalError("No bitmap") }
         host.cacheDisplay(in: host.bounds, to: bitmap)
         guard let png = bitmap.representation(using: .png, properties: [:]) else { fatalError("No PNG") }
         try png.write(to: output.appendingPathComponent(name + ".png")); window.contentView = nil
-        print(name + ": inert settings; fitting=\(host.fittingSize)")
+        print(name + ": inert state; fitting=\(host.fittingSize)")
     }
-    @MainActor static func renderRecovery(output: URL) throws {
+    @MainActor static func renderRecovery(output: URL, app: NSApplication) throws {
         typealias Status = MacSetupRecoveryControls.StatusSummary
         typealias Attempt = MacSetupRecoveryControls.AttemptSummary
         let cases: [(String, Status, Attempt)] = [
@@ -156,33 +158,12 @@ struct RenderSetupPreview {
         ]
         for (name, status, attempt) in cases {
             for dark in [false, true] {
-                let view = SetupRecoveryContent(status: status, attempt: attempt, canRestore: name == "restore",
-                    canCheckProgress: attempt == .pending || attempt == .unconfirmed,
-                    canStopTracking: attempt == .unconfirmed,
-                    onRefresh: {}, onRestore: {}, onProgress: {}, onStopTracking: {}, onClose: {})
                 // The panel's native group box requires an AppKit view hierarchy for capture.
-                let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-                let host = NSHostingView(rootView: view.background(.background)
-                    .environment(\.colorScheme, dark ? .dark : .light))
-                host.appearance = appearance
-                host.frame = NSRect(x: 0, y: 0, width: 500, height: 320)
-                let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-                window.appearance = appearance
-                window.contentView = host
-                defer { window.contentView = nil }
-                host.layoutSubtreeIfNeeded()
-                RunLoop.current.run(until: Date().addingTimeInterval(0.2))
-                host.displayIfNeeded()
-                guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
-                    throw CocoaError(.fileWriteUnknown)
-                }
-                host.cacheDisplay(in: host.bounds, to: bitmap)
-                guard let png = bitmap.representation(using: .png, properties: [:]) else {
-                    throw CocoaError(.fileWriteUnknown)
-                }
-                let filename = "recovery-" + name + (dark ? "-dark.png" : "-light.png")
-                try png.write(to: output.appendingPathComponent(filename))
-                print(filename + " rendered from an inert recovery state")
+                try render("recovery-" + name, dark: dark, output: output, app: app,
+                    SetupRecoveryContent(status: status, attempt: attempt, canRestore: name == "restore",
+                        canCheckProgress: attempt == .pending || attempt == .unconfirmed,
+                        canStopTracking: attempt == .unconfirmed,
+                        onRefresh: {}, onRestore: {}, onProgress: {}, onStopTracking: {}, onClose: {}))
             }
         }
     }
@@ -192,11 +173,12 @@ struct RenderSetupPreview {
         typealias Notice = MacOrdinarySetupControls.Notice
         let states: [(String, [State], Notice?, Bool)] = [
             ("choices", [.pending, .pending, .pending, .pending], nil, false),
-            ("retrying", [.pending, .pending, .pending, .pending], .unavailable, false),
-            ("unavailable", [.pending, .pending, .pending, .pending], .unavailable, false),
+            ("retrying", [.unknown, .unknown, .unknown, .unknown], .unavailable, false),
+            ("unavailable", [.unknown, .unknown, .unknown, .unknown], .unavailable, false),
             ("running", [.done, .done, .running, .pending], .running, true),
             ("incomplete", [.done, .done, .incomplete, .pending], .incomplete, false),
             ("interrupted", [.done, .done, .interrupted, .pending], .interrupted, false),
+            ("recovery", [.done, .done, .pending, .pending], .retained, false),
             ("done", [.done, .done, .done, .done], nil, false),
         ]
         app.appearance = NSAppearance(named: .aqua)
@@ -209,9 +191,10 @@ struct RenderSetupPreview {
             let view = OrdinarySetupContent(ownerName: "Taylor", ownerUID: 501,
                 savedTargets: firstRun ? nil : [0], rows: rows,
                 notice: notice, working: working, retrying: retrying, completed: name == "done", continuing: !firstRun,
-                canStart: !working && notice != .unavailable,
+                canStart: !working && notice != .unavailable && notice != .retained,
                 startBlockedReason: retrying ? "Setup progress is not available yet. Remozio is trying again."
-                    : notice == .unavailable ? "Setup progress is unavailable. Refresh to try again." : nil,
+                    : notice == .unavailable ? "Setup progress is unavailable. Refresh to try again."
+                    : notice == .retained ? "This setup needs recovery. Choose Setup recovery… in the Setup menu." : nil,
                 canCancel: working, canClose: !working, targets: .constant("0"),
                 policyAccepted: .constant(true), custodyAccepted: .constant(true),
                 onRefresh: {}, onStart: {}, onCancel: {}, onClose: {})
@@ -268,7 +251,7 @@ struct RenderSetupPreview {
             return
         }
         if mode.isEmpty { try renderMainWindow(output: output, app: app) }
-        try renderRecovery(output: output)
+        try renderRecovery(output: output, app: app)
         if mode.first == "--recovery-only" { return }
         try renderOrdinarySetup(output: output, app: app)
         let defaults = try SharedSetupDefaults(
@@ -402,104 +385,6 @@ struct RenderSetupPreview {
                 try png.write(to: output.appendingPathComponent(name + ".png")); window.contentView = nil
                 print(name + ": rendered inert import state")
             }
-        }
-        func gatewayProgress(stage: Int) throws -> SetupGatewayActivationProgress {
-            let id = Data(repeating: 1, count: 16), digest = Data(repeating: 2, count: 32)
-            let setup = try DeterministicCBOR.encode(.map([0: .unsigned(1), 1: .text("remozio-gateway-setup-progress"),
-                2: .bytes(id), 3: .bytes(id), 4: .bytes(id), 5: .bytes(id), 6: .unsigned(501), 7: .bytes(id),
-                8: .bytes(digest), 9: stage > 0 ? .bytes(id) : .null,
-                10: stage > 0 ? .bytes(digest) : .null, 11: .boolean(stage > 1)]), limits: .init(maxBytes: 640, maxDepth: 1, maxItems: 25))
-            let settings = try GatewayRuntimeActivationSettings()
-            let bytes = try DeterministicCBOR.encode(.map([0: .unsigned(1), 1: .text("remozio-gateway-activation-progress"),
-                2: .bytes(setup), 3: stage > 2 ? .bytes(digest) : .null,
-                4: stage > 2 ? .bytes(settings.bytes) : .null, 5: .boolean(stage > 2), 6: .boolean(stage > 2)]), limits: .init(maxBytes: 1280, maxDepth: 1, maxItems: 15))
-            return try .decode(bytes)
-        }
-        for (name, stage, loaded, notice) in [
-            ("push-empty-light", -1, true, Optional<MacGatewaySetupNotice>.none),
-            ("push-provider-light", 0, true, nil),
-            ("push-advanced-light", 0, true, nil),
-            ("push-journal-light", 1, true, nil),
-            ("push-activate-light", 2, true, nil),
-            ("push-registered-light", 3, true, nil),
-            ("push-registered-dark", 3, true, nil),
-            ("push-uncertain-light", 1, false, .operationFailed),
-        ] {
-            let dark = name.hasSuffix("dark"), progress = stage < 0 ? nil : try gatewayProgress(stage: stage)
-            let view = GatewaySetupContent(progress: progress, loaded: loaded, operation: nil, notice: notice,
-                cleanupComplete: nil, form: .constant(GatewaySetupForm()), project: nil, importFailed: false, canPrepare: false,
-                onImport: {}, onRefresh: {}, onPrepare: {}, onJournal: {}, onActivate: {}, onClose: {}, advanced: name == "push-advanced-light")
-            app.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-            let host = NSHostingView(rootView: view.background(.background).environment(\.colorScheme, dark ? .dark : .light))
-            host.appearance = app.appearance; host.frame = NSRect(x: 0, y: 0, width: 560, height: stage == 0 ? 640 : 520)
-            let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-            window.contentView = host; host.layoutSubtreeIfNeeded()
-            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
-            host.displayIfNeeded()
-            guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { fatalError("No bitmap") }
-            host.cacheDisplay(in: host.bounds, to: bitmap)
-            guard let png = bitmap.representation(using: .png, properties: [:]) else { fatalError("No PNG") }
-            try png.write(to: output.appendingPathComponent(name + ".png")); window.contentView = nil
-            print(name + ": rendered synthetic push setup state; frame=\(host.frame); fitting=\(host.fittingSize); layout=\(window.contentLayoutRect)")
-        }
-        let originalSelection = try GatewayRuntimeSettingsSelection(service: .init(delivery: defaults.delivery,
-            probe: .init(maximumAttempts: 2, minimumRetryDelayMillis: 1000, maximumTTLSeconds: 30), wake: defaults.wake),
-            activation: .init())
-        let changedSelection = try GatewayRuntimeSettingsSelection(service: originalSelection.service,
-            activation: .init(wakePollMilliseconds: 2500, wakeTimeoutMilliseconds: 5000))
-        let savedActivation = try gatewayProgress(stage: 3)
-        func settingsProgress(pending: Bool, supported: Bool = true) throws -> SetupGatewaySettingsProgress {
-            let id = Data(repeating: 1, count: 16), digest = Data(repeating: 2, count: 32)
-            let revision = try DeterministicCBOR.encode(.map([0: .unsigned(1), 1: .text("remozio-gateway-settings-revision"),
-                2: .bytes(Data(repeating: 3, count: 16)), 3: .bytes(id), 4: .bytes(digest), 5: .unsigned(1),
-                6: .bytes(digest), 7: .bytes(changedSelection.bytes), 8: .bytes(digest), 9: .bytes(digest)]),
-                limits: .init(maxBytes: 32768, maxDepth: 1, maxItems: 21))
-            return try .decode(DeterministicCBOR.encode(.map([0: .unsigned(1), 1: .text("remozio-gateway-settings-progress"),
-                2: .bytes(savedActivation.bytes), 3: .null, 4: pending ? .bytes(revision) : .null,
-                5: pending ? .unsigned(0) : .null, 6: .bytes(originalSelection.bytes), 7: .boolean(supported)]),
-                limits: .init(maxBytes: SetupGatewaySettingsProgress.maximumByteCount, maxDepth: 1, maxItems: 17)))
-        }
-        for (name, pending, changed, width, height) in [
-            ("push-settings-saved-light", false, false, 560.0, 680.0),
-            ("push-settings-saved-dark", false, false, 560.0, 680.0),
-            ("push-settings-changed-light", false, true, 560.0, 680.0),
-            ("push-settings-pending-light", true, true, 560.0, 680.0),
-            ("push-settings-limits-light", false, false, 560.0, 760.0),
-            ("push-settings-narrow-light", true, true, 500.0, 680.0),
-            ("push-settings-legacy-light", false, false, 560.0, 740.0),
-            ("push-settings-legacy-limits-light", false, false, 560.0, 760.0),
-        ] {
-            var form = GatewaySetupForm(); form.selectRetained(changed ? changedSelection : originalSelection)
-            let dark = name.hasSuffix("dark"), progress = try settingsProgress(pending: pending, supported: !name.contains("legacy"))
-            let view = GatewaySetupContent(progress: savedActivation, loaded: true, operation: nil, notice: nil,
-                cleanupComplete: nil, form: .constant(form), project: nil, importFailed: false, canPrepare: false,
-                onImport: {}, onRefresh: {}, onPrepare: {}, onJournal: {}, onActivate: {}, onClose: {},
-                settingsProgress: progress, advanced: name.contains("limits"), wakeLimitsExpanded: name.contains("limits"))
-            app.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-            let host = NSHostingView(rootView: view.background(.background).environment(\.colorScheme, dark ? .dark : .light))
-            host.appearance = app.appearance; host.frame = NSRect(x: 0, y: 0, width: width, height: height)
-            let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-            window.contentView = host; host.layoutSubtreeIfNeeded()
-            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
-            if name.contains("limits") {
-                func findScroll(_ view: NSView) -> NSScrollView? {
-                    if let scroll = view as? NSScrollView { return scroll }
-                    for child in view.subviews { if let scroll = findScroll(child) { return scroll } }
-                    return nil
-                }
-                if let scroll = findScroll(host), let document = scroll.documentView {
-                    let bottom = max(0, document.bounds.height - scroll.contentView.bounds.height)
-                    scroll.contentView.scroll(to: NSPoint(x: 0, y: bottom)); scroll.reflectScrolledClipView(scroll.contentView)
-                    RunLoop.current.run(until: Date().addingTimeInterval(0.2))
-                    print(name + ": scrolled actual native content to the wake limits")
-                }
-            }
-            host.displayIfNeeded()
-            guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { fatalError("No bitmap") }
-            host.cacheDisplay(in: host.bounds, to: bitmap)
-            guard let png = bitmap.representation(using: .png, properties: [:]) else { fatalError("No PNG") }
-            try png.write(to: output.appendingPathComponent(name + ".png")); window.contentView = nil
-            print(name + ": rendered synthetic settings state; frame=\(host.frame); fitting=\(host.fittingSize)")
         }
         for (name, phase, dark) in [
             ("pairing-waiting-light", MacPairingSessionPhase.waitingForPhone, false),
