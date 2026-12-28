@@ -259,7 +259,11 @@ final class AuthorityPairingXPCEndpoint: NSObject, AuthorityPairingXPCProtocol, 
                 }
                 let version: UInt64 = if access.requiresDecisionProof { access.usesLAN ? 5 : 4 }
                     else { access.usesLAN ? 3 : 2 }
-                guard maximumVersion >= version, rendezvous == nil, v2Window == nil, attempt == nil else { return (0, nil) }
+                guard maximumVersion >= version else {
+                    Self.logger.notice("pairing_refused operation=hello reason=app_too_old required=\(version, privacy: .public)")
+                    return (0, nil)
+                }
+                guard rendezvous == nil, v2Window == nil, attempt == nil else { return (0, nil) }
                 let scope = access.usesLAN ? access.chooseLANScope() : nil
                 guard !access.usesLAN || scope != nil else {
                     Self.logger.notice("pairing_refused operation=hello reason=no_local_network")

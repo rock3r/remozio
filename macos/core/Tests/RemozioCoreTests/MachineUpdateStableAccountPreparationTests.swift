@@ -50,7 +50,7 @@ final class MachineUpdateStableAccountPreparationTests: XCTestCase {
     }
     private func fixture(existingInitialization: Bool = true, _ body: (Fixture) throws -> Void) throws {
         try MachineUpdateReplacementTests.withStableAccountReservationWriterFixture { base in
-            _ = try base.machine().beginStableAccountPreparation(owner: base.owner, allowedTargetUIDs: [0], disclosureAccepted: true,
+            _ = try base.machine().beginStableAccountPreparation(owner: base.owner, allowedTargetUIDs: [0], disclosureAccepted: true, pairingPolicy: .disabled,
                 expected: base.machine().stableAccountSetupSnapshot(owner: base.owner, candidate: base.candidate),
                 candidate: base.candidate, directory: base.directory, admission: base.admission,
                 makeInitial: base.initial, verifyScoped: { _, _ in })

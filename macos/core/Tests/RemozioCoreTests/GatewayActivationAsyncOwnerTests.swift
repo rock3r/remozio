@@ -65,7 +65,7 @@ final class GatewayActivationAsyncOwnerTests: XCTestCase {
             let a = try ReleaseActivityFixture(); activity = a
             let backend = Backend(f); self.backend = backend; let identity = f.runtime.f.identity
             owner = try .init(openMachine: { try f.runtime.f.open() }, expectedReleaseDigest: f.runtime.f.release,
-                resume: { _, _ in throw Interrupted() }, accountCodePolicy: f.runtime.f.policy,
+                resume: { _, _ in throw Interrupted() }, accountCodePolicy: f.runtime.f.policy, pairingPolicy: .disabled,
                 lookupAccount: { uid in guard uid == identity.uid else { throw AdministrativeSetupError.wrongAccount }; return identity },
                 releaseActivity: a.open(), gatewayJournalOperation: backend.journalOperation,
                 gatewayActivationOperation: hasBackend ? backend.operation : nil, inspectService: inspectService)

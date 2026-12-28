@@ -22,7 +22,7 @@ final class SetupAuditUpgradeScopeTests: XCTestCase {
         func owner() throws -> SetupAccountOwner {
             try .init(openMachine: { try self.base.runtime.f.open() }, expectedReleaseDigest: base.runtime.f.release,
                 resume: { _, _ in throw Failure.host }, verifyHost: { _ in if !self.hostValid { throw Failure.host } },
-                accountCodePolicy: base.policy, lookupAccount: { uid in
+                accountCodePolicy: base.policy, pairingPolicy: .disabled, lookupAccount: { uid in
                     guard self.accountValid, uid == self.base.runtime.f.identity.uid else { throw Failure.account }
                     return self.base.runtime.f.identity
                 }, releaseActivity: activity.open(), verifyAccountStartup: { mac, account in

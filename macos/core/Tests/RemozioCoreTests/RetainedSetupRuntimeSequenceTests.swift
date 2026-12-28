@@ -577,7 +577,7 @@ final class RetainedSetupRuntimeSequenceTests: XCTestCase {
             let changedPreparation = try AccountPreparationIntent(setupID: prep.setupID, revision: AccountPreparationIntent.randomID(),
                 macID: prep.macID, installationID: prep.installationID, releaseDigest: prep.releaseDigest, accountID: prep.accountID,
                 ownerUID: prep.ownerUID, directoryID: prep.directoryID, policyBytes: prep.policyBytes, initializationBytes: prep.initializationBytes,
-                authorityPublicKey: prep.authorityPublicKey, storagePrepared: prep.storagePrepared)
+                authorityPublicKey: prep.authorityPublicKey, storagePrepared: prep.storagePrepared, pairingPolicy: prep.pairingPolicy)
             let changedPlan = try ServiceAccountPlan(account: prep, planID: AccountPreparationIntent.randomID(), claims: before.entry.runtime.plan.claims)
             for operation in [try stableOperation(before, preparation: changedPreparation.bytes), try stableOperation(before, plan: changedPlan.encoded)] {
                 XCTAssertNotEqual(operation, selected.scope.operationDigest)

@@ -54,7 +54,7 @@ final class StableAccountStorageValueTests: XCTestCase {
                 releaseDigest: preparation.releaseDigest, accountID: preparation.accountID,
                 ownerUID: preparation.ownerUID, directoryID: preparation.directoryID,
                 policyBytes: policy ?? preparation.policyBytes, initializationBytes: preparation.initializationBytes,
-                authorityPublicKey: key, storagePrepared: prepared)
+                authorityPublicKey: key, storagePrepared: prepared, pairingPolicy: preparation.pairingPolicy)
         }
 
         func copy(_ initial: AuthorityInitializationIntent, revision: Data? = nil, setupID: Data? = nil,

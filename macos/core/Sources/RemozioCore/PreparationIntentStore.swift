@@ -1865,7 +1865,7 @@ public final class PreparationIntentStore {
     }
     // Account reservation precedes any key, journal or service creation. Only the authenticated setup owner calls this.
     func beginAccountPreparation(owner: LocalAccountIdentity, allowedTargetUIDs: Set<UInt32>,
-                                 disclosureAccepted: Bool, expectedInventoryRevision: Data, pairingPolicy: SetupPairingPolicy = .disabled,
+                                 disclosureAccepted: Bool, expectedInventoryRevision: Data, pairingPolicy: SetupPairingPolicy,
                                  makeInitial: (Data, Data) throws -> AuthorityJournalInitialization) throws -> AccountPreparationIntent {
         return try transaction(write: true) {
             try requireInventorySchema()
@@ -5148,6 +5148,7 @@ public final class PreparationIntentStore {
 
     /// Reserves inputs before key creation. The authenticated owner separately verifies the current account and installed code.
     func beginStableAccountPreparation(owner: LocalAccountIdentity, allowedTargetUIDs: Set<UInt32>, disclosureAccepted: Bool,
+        pairingPolicy: SetupPairingPolicy,
         expected: MachineUpdateStableAccountSetupSnapshot, candidate: SignedReleaseEvidence,
         directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
         makeInitial: (Data, Data) throws -> AuthorityJournalInitialization,
@@ -5202,7 +5203,7 @@ public final class PreparationIntentStore {
                 let value = try AccountPreparationIntent(setupID: AccountPreparationIntent.randomID(), revision: AccountPreparationIntent.randomID(),
                     macID: macID, installationID: inventory.installationID, releaseDigest: inventory.releaseDigest, accountID: accountID,
                     ownerUID: owner.uid, directoryID: owner.directoryID, policyBytes: policy.canonicalBytes,
-                    initializationBytes: initial.initializationBytes)
+                    initializationBytes: initial.initializationBytes, pairingPolicy: pairingPolicy)
                 try statement("INSERT INTO account_preparation_v1 VALUES(?,?,?,?)") { row in
                     try bind(Int64(owner.uid), column: 1, row: row); try bind(accountID, column: 2, row: row)
                     try bind(value.revision, column: 3, row: row); try bind(value.bytes, column: 4, row: row)

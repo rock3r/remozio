@@ -25,7 +25,7 @@ final class MachineUpdateProvisioningHistoryTests: XCTestCase {
             installationID: value.installationID, releaseDigest: release ?? value.releaseDigest,
             accountID: value.accountID, ownerUID: value.ownerUID, directoryID: directoryID ?? value.directoryID,
             policyBytes: value.policyBytes, initializationBytes: value.initializationBytes,
-            authorityPublicKey: value.authorityPublicKey, storagePrepared: value.storagePrepared)
+            authorityPublicKey: value.authorityPublicKey, storagePrepared: value.storagePrepared, pairingPolicy: value.pairingPolicy)
     }
     private var limits: CBORLimits { get throws {
         try .init(maxBytes: MachineUpdateProvisioningHistory.maximumBytes + 1024, maxDepth: 3, maxItems: 2048)

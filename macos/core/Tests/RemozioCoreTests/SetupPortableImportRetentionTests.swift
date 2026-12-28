@@ -23,7 +23,7 @@ final class SetupPortableImportRetentionTests: XCTestCase {
             inventory = try XCTUnwrap(machine.inventory()); try machine.close()
             let fixture = f, identity = f.identity
             owner = try .init(openMachine: { try fixture.open() }, expectedReleaseDigest: f.release,
-                resume: { _, _ in throw Interrupted() }, accountCodePolicy: f.policy,
+                resume: { _, _ in throw Interrupted() }, accountCodePolicy: f.policy, pairingPolicy: .disabled,
                 lookupAccount: { uid in guard uid == identity.uid else { throw AdministrativeSetupError.wrongAccount }; return identity })
         }
         deinit { try? owner.close() }

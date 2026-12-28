@@ -36,11 +36,12 @@ final class StableAccountReservationWriterTests: XCTestCase {
     }
     private func begin(_ f: StableAccountReservationWriterFixture, owner: LocalAccountIdentity? = nil,
         expected: MachineUpdateStableAccountSetupSnapshot? = nil, targets: Set<UInt32> = [0], accepted: Bool = true,
-        admission: UpdateOrdinaryAdmissionLease? = nil,
+        pairingPolicy: SetupPairingPolicy = .installed, admission: UpdateOrdinaryAdmissionLease? = nil,
         initial: ((Data, Data) throws -> AuthorityJournalInitialization)? = nil,
         verify: (Stage, MachineUpdateStableAccountSetupSnapshot) throws -> Void = { _, _ in }) throws -> AccountPreparationIntent {
         let owner = owner ?? f.owner
         return try f.machine().beginStableAccountPreparation(owner: owner, allowedTargetUIDs: targets, disclosureAccepted: accepted,
+            pairingPolicy: pairingPolicy,
             expected: expected ?? snapshot(f, owner: owner), candidate: f.candidate, directory: f.directory,
             admission: admission ?? f.admission, makeInitial: initial ?? f.initial, verifyScoped: verify)
     }
@@ -68,6 +69,7 @@ final class StableAccountReservationWriterTests: XCTestCase {
             XCTAssertEqual(try f.scalar("SELECT COUNT(*) FROM account_preparation_v1"), count + 1)
             XCTAssertEqual(after.preparation, value)
             XCTAssertNil(value.authorityPublicKey); XCTAssertFalse(value.storagePrepared)
+            XCTAssertEqual(after.preparation?.pairingPolicy, .v2WithDecisionProof(usesLAN: true))
             XCTAssertNil(after.account?.initialization)
             XCTAssertEqual(after.source.actual.inventory, before.source.actual.inventory)
             XCTAssertEqual(try after.source.actual.seal.encoded, try before.source.actual.seal.encoded)
@@ -173,7 +175,7 @@ final class StableAccountReservationWriterTests: XCTestCase {
             let revised = try AccountPreparationIntent(setupID: value.setupID, revision: AccountPreparationIntent.randomID(),
                 macID: value.macID, installationID: value.installationID, releaseDigest: value.releaseDigest,
                 accountID: value.accountID, ownerUID: value.ownerUID, directoryID: value.directoryID,
-                policyBytes: value.policyBytes, initializationBytes: value.initializationBytes)
+                policyBytes: value.policyBytes, initializationBytes: value.initializationBytes, pairingPolicy: value.pairingPolicy)
             let revisions = [try MachineUpdateStableRuntimeSource(actual: frame, preparations: source.preparations,
                 initializations: source.initializations, candidate: f.candidate),
                 try MachineUpdateStableRuntimeSource(actual: actual,

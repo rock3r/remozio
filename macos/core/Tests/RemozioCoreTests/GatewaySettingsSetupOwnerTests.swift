@@ -59,7 +59,7 @@ final class GatewaySettingsSetupOwnerTests: XCTestCase, @unchecked Sendable {
             activity = try .init()
             let f = ready.fixture.runtime.f, identity = f.identity
             owner = try .init(openMachine: { try f.open() }, expectedReleaseDigest: f.release,
-                resume: { _, _ in throw Interrupted() }, accountCodePolicy: f.policy,
+                resume: { _, _ in throw Interrupted() }, accountCodePolicy: f.policy, pairingPolicy: .disabled,
                 lookupAccount: { uid in guard uid == identity.uid else { throw AdministrativeSetupError.wrongAccount }; return identity },
                 releaseActivity: activity.open(), gatewaySettingsOperation: backend.operation)
         }

@@ -35,7 +35,7 @@ final class StableAccountReservationValueTests: XCTestCase {
             value = try .init(setupID: AccountPreparationIntent.randomID(), revision: AccountPreparationIntent.randomID(),
                 macID: source.actual.inventory.macID, installationID: source.actual.inventory.installationID,
                 releaseDigest: source.actual.inventory.releaseDigest, accountID: account, ownerUID: owner.uid,
-                directoryID: owner.directoryID, policyBytes: policy.canonicalBytes, initializationBytes: initial.initializationBytes)
+                directoryID: owner.directoryID, policyBytes: policy.canonicalBytes, initializationBytes: initial.initializationBytes, pairingPolicy: .disabled)
             var digest = source.actual.currentRowsDigest
             digest[0] ^= 1
             let actual = Self.frame(source.actual, digest: digest)
@@ -62,7 +62,7 @@ final class StableAccountReservationValueTests: XCTestCase {
             try .init(setupID: value.setupID, revision: revision ?? value.revision, macID: value.macID,
                 installationID: value.installationID, releaseDigest: value.releaseDigest, accountID: value.accountID,
                 ownerUID: value.ownerUID, directoryID: value.directoryID, policyBytes: value.policyBytes,
-                initializationBytes: value.initializationBytes, authorityPublicKey: key, storagePrepared: prepared)
+                initializationBytes: value.initializationBytes, authorityPublicKey: key, storagePrepared: prepared, pairingPolicy: value.pairingPolicy)
         }
 
         func valid(file: StaticString = #filePath, line: UInt = #line) throws {

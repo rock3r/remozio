@@ -31,7 +31,7 @@ final class RuntimeAuditUpgradeOperationTests: XCTestCase {
         }
         func owner(auditUpgradeCleanup: SetupAuditUpgradeCleanupOwner = .init()) throws -> SetupAccountOwner {
             try .init(openMachine: { try self.base.runtime.f.open() }, expectedReleaseDigest: base.runtime.f.release,
-                resume: { _, _ in throw Failure.interrupted }, accountCodePolicy: base.policy,
+                resume: { _, _ in throw Failure.interrupted }, accountCodePolicy: base.policy, pairingPolicy: .disabled,
                 lookupAccount: { _ in self.base.runtime.f.identity }, releaseActivity: activity.open(),
                 verifyAccountStartup: { _, _ in if try self.fencePresent() { throw RuntimeAuditUpgradeStartupError.recoveryRequired } },
                 auditUpgradeCleanup: auditUpgradeCleanup)

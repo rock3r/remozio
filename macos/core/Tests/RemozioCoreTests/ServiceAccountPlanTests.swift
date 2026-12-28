@@ -25,7 +25,7 @@ final class ServiceAccountPlanTests: XCTestCase {
         return try .init(setupID: Data(repeating: 5, count: 16), revision: Data(repeating: 6, count: 16), macID: mac,
             installationID: Data(repeating: 7, count: 16), releaseDigest: Data(repeating: 8, count: 32), accountID: accountID,
             ownerUID: owner, directoryID: directoryID, policyBytes: policy.canonicalBytes, initializationBytes: initial.initializationBytes,
-            authorityPublicKey: P256.Signing.PrivateKey().publicKey.x963Representation, storagePrepared: prepared)
+            authorityPublicKey: P256.Signing.PrivateKey().publicKey.x963Representation, storagePrepared: prepared, pairingPolicy: .disabled)
     }
     private func claims(account: Data? = nil) throws -> [ServiceAccountClaim] {
         try [.init(accountID: account ?? accountID, role: .transport, number: 20000, userID: UUID(), groupID: UUID()),

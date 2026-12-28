@@ -55,7 +55,8 @@ final class StartupHarness: @unchecked Sendable {
         let changed = try AccountPreparationIntent(setupID: target.setupID, revision: revision, macID: target.macID,
             installationID: target.installationID, releaseDigest: target.releaseDigest, accountID: target.accountID,
             ownerUID: target.ownerUID, directoryID: target.directoryID, policyBytes: target.policyBytes,
-            initializationBytes: target.initializationBytes, authorityPublicKey: target.authorityPublicKey, storagePrepared: target.storagePrepared)
+            initializationBytes: target.initializationBytes, authorityPublicKey: target.authorityPublicKey, storagePrepared: target.storagePrepared,
+            pairingPolicy: target.pairingPolicy)
         let drifted = try MachineUpdateStableRuntimeSource(actual: source.actual,
             preparations: source.preparations.map { $0.accountID == target.accountID ? changed : $0 },
             initializations: source.initializations, candidate: f.candidate)
@@ -419,7 +420,8 @@ final class RuntimeMaintenanceStartupRecoveryTests: XCTestCase {
             func changed(_ marker: UInt8) throws -> RuntimeMaintenanceStartupFrame {
                 let preparation = try AccountPreparationIntent(setupID: setup, revision: Data(repeating: marker, count: 16),
                     macID: template.macID, installationID: template.installationID, releaseDigest: source.actual.inventory.releaseDigest,
-                    accountID: account, ownerUID: uid, directoryID: directory, policyBytes: policy.canonicalBytes, initializationBytes: bytes)
+                    accountID: account, ownerUID: uid, directoryID: directory, policyBytes: policy.canonicalBytes, initializationBytes: bytes,
+                    pairingPolicy: .disabled)
                 let initialization = try AuthorityInitializationIntent(setupID: setup, revision: Data(repeating: marker, count: 16),
                     installationID: template.installationID, macID: template.macID, accountID: account,
                     releaseDigest: source.actual.inventory.releaseDigest, initializationDigest: digest, initializationBytes: bytes,

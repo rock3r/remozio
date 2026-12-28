@@ -302,7 +302,8 @@ final class SetupAuditUpgradeInvocationTests: XCTestCase {
         let activity = try ReleaseActivityFixture(), policy = f.plan.host.codePolicy
         try f.machine.close()
         let owner = try SetupAccountOwner(openMachine: { try f.f.open() }, expectedReleaseDigest: f.f.release,
-            resume: { _, _ in throw Refused() }, accountCodePolicy: policy, lookupAccount: { _ in f.f.identity }, releaseActivity: activity.open())
+            resume: { _, _ in throw Refused() }, accountCodePolicy: policy,
+            pairingPolicy: .disabled, lookupAccount: { _ in f.f.identity }, releaseActivity: activity.open())
         defer { try? owner.close() }
         let expected = try progress(owner); XCTAssertEqual(expected.stage, .alreadyCurrent)
         let grant = try SetupAuditUpgradeAuthorization.openOwned(verifyRights: {})
