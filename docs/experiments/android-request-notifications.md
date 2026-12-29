@@ -23,7 +23,10 @@ All of it comes from the signed request and its signed status, except the Mac na
 - The notification disappears when the signed time is over.
 - Two or more pending requests, from any Mac, have a group summary.
 
-The notification has private visibility. A locked phone that hides sensitive notification content shows only "Approval request" and "Unlock to see the request."
+The notification has private visibility. A locked phone that hides sensitive notification content shows only "Approval request" and no command.
+It has the buttons Deny and Review. Both ask for the unlock first. It has no Approve button, because Approve starts the biometric step at once and this version does not show the command.
+Stock Android never shows the normal action buttons of this version, so the app draws them in its own layout. An API 37 emulator showed this.
+Android does not promote such a notification to a Live Update. The app therefore uses the layout only for a request that arrives while the phone is locked and hides private content. A request that arrived before the phone was locked shows no buttons on the lock screen.
 When the user lets Android show sensitive content on the lock screen, a locked phone shows the command. Private visibility cannot override that setting, and Android ignores the lock-screen visibility that an app sets on its channel. An API 37 emulator showed both.
 After a process restart, the app no longer knows which notifications the user dismissed. A request that is still pending can then alert again.
 
