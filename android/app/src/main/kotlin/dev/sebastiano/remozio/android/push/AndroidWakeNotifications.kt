@@ -1,6 +1,7 @@
 package dev.sebastiano.remozio.android.push
 
 import android.Manifest
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -8,6 +9,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.SystemClock
+import android.provider.Settings
+import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import dev.sebastiano.remozio.android.requests.APPROVAL_TIME_LIMIT_MILLIS
 import dev.sebastiano.remozio.android.requests.CommandNotificationIntents
@@ -32,6 +35,8 @@ import dev.remozio.protocol.CborValue
  */
 class AndroidWakeNotifications(
     context: Context,
+    /** The phone is locked now and shows the public version. */
+    private val lockedAndPrivate: () -> Boolean = { isLockedAndPrivate(context.applicationContext) },
     /** Runs after each post and each removal. Android can need a moment until [waiting] shows it. */
     private val changed: () -> Unit,
 ) {
@@ -181,6 +186,8 @@ class AndroidWakeNotifications(
             ?: context.getString(R.string.request_notification_long_folder)
         val title = if (text.user != null) context.getString(R.string.request_notification_title, text.user, text.mac)
             else context.getString(R.string.request_notification_title_uid, text.uid.toString(), text.mac)
+        val deny = action(R.string.approval_deny, notice.target, NotificationChoice.DENY)
+        val review = action(R.string.request_notification_review, notice.target, null)
         return builder(RequestNotificationChannel.ID, CommandNotificationIntents.request(context, notice.target))
             .setContentTitle(title)
             // The collapsed view ends at the first line break, which would hide the number of arguments.
@@ -190,10 +197,16 @@ class AndroidWakeNotifications(
             .setPublicVersion(builder(RequestNotificationChannel.ID, inbox())
                 .setContentTitle(context.getString(R.string.request_notification_public_title))
                 .setContentText(context.getString(R.string.request_notification_public))
+                // Stock Android shows no actions of this version, so a layout draws them. Android never promotes a
+                // notification with a custom layout, also not when only its public version has one.
+                .apply {
+                    if (lockedAndPrivate()) setStyle(NotificationCompat.DecoratedCustomViewStyle())
+                        .setCustomContentView(lockedRequest(deny, review))
+                }
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC).build())
-            .addAction(action(R.string.approval_deny, notice.target, NotificationChoice.DENY))
+            .addAction(deny)
             .addAction(if (text.showsWholeCommand) action(R.string.command_action_approve, notice.target, NotificationChoice.APPROVE)
-                else action(R.string.request_notification_review, notice.target, null))
+                else review)
             // The command must not leave this phone, for example to a watch.
             .setLocalOnly(true)
             .setOnlyAlertOnce(true).setSilent(!alert)
@@ -207,6 +220,16 @@ class AndroidWakeNotifications(
             }
             .setTimeoutAfter(notice.lifetimeMillis).prominent().build()
     }
+
+    /**
+     * Android asks for the unlock before it opens an activity from here. Approve starts the biometric step at once, so
+     * only a notification that shows the whole command offers it.
+     */
+    private fun lockedRequest(deny: NotificationCompat.Action, review: NotificationCompat.Action) =
+        RemoteViews(context.packageName, R.layout.notification_locked_request).apply {
+            setOnClickPendingIntent(R.id.locked_deny, deny.actionIntent)
+            setOnClickPendingIntent(R.id.locked_review, review.actionIntent)
+        }
 
     private fun showSummary(count: Int, lifetimeMillis: Long) {
         publish {
@@ -307,6 +330,12 @@ class AndroidWakeNotifications(
         const val SUMMARY_TAG = "remozio.wake.requests"
     }
 }
+
+/** The setting has no public constant. When it cannot be read, the notification stays as Android shows it by itself. */
+private fun isLockedAndPrivate(context: Context): Boolean = try {
+    context.getSystemService(KeyguardManager::class.java)?.isDeviceLocked == true &&
+        Settings.Secure.getInt(context.contentResolver, "lock_screen_allow_private_notifications", 1) == 0
+} catch (_: SecurityException) { false }
 
 /** [unnamed] is true while an alert waits whose request the phone does not know yet. */
 internal data class WaitingAlerts(val requests: Int, val unnamed: Boolean)

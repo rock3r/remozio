@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android shows no notification actions on a locked phone that hides private content, so this layout draws them. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="48dp"
+    android:gravity="center_vertical"
+    android:orientation="horizontal">
+
+    <TextView
+        android:layout_width="0dp"
+        android:layout_height="match_parent"
+        android:layout_weight="1"
+        android:autoSizeMaxTextSize="16sp"
+        android:autoSizeMinTextSize="12dp"
+        android:autoSizeTextType="uniform"
+        android:gravity="center_vertical"
+        android:maxLines="2"
+        android:text="@string/request_notification_public_title"
+        android:textAppearance="@style/TextAppearance.Compat.Notification.Title" />
+
+    <Button
+        android:id="@+id/locked_deny"
+        style="?android:attr/borderlessButtonStyle"
+        android:layout_width="wrap_content"
+        android:layout_height="48dp"
+        android:minWidth="48dp"
+        android:paddingHorizontal="10dp"
+        android:paddingVertical="0dp"
+        android:text="@string/approval_deny"
+        android:textColor="@color/widget_title" />
+
+    <Button
+        android:id="@+id/locked_review"
+        style="?android:attr/borderlessButtonStyle"
+        android:layout_width="wrap_content"
+        android:layout_height="48dp"
+        android:minWidth="48dp"
+        android:paddingHorizontal="10dp"
+        android:paddingVertical="0dp"
+        android:text="@string/request_notification_review"
+        android:textColor="@color/widget_title" />
+</LinearLayout>
