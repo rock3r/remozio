@@ -4,7 +4,7 @@ This experiment prepares the actual product monitor and command child without cr
 Ordinary preparation compiles the helpers and checks refusal and frame handling. It never requests elevation.
 The six privileged controls passed on hosted macOS 26.6.2 after PR #399 merged.
 The [sanitized record](evidence/production-child-native-macos26.json) matches source `2bbda9cfa6b029bce202ef8e758369b1821fed17`.
-The recorded result predates the format 4 frame in #928. The new live run with Root remains part of the attended session.
+The recorded result predates the format 4 frame in #928, two later child controls and the two output helper controls (#1454). A new hosted run must confirm them.
 The first hosted attempt remains failed.
 
 ```mermaid
@@ -39,6 +39,17 @@ flowchart TD
 | Missing group | Same refusal with a canonical changed group set |
 | Historical frame | Product child refuses the old static-group format |
 | Cancel after preparation | Input stays unread; the target never executes |
+| Changed executable | The child refuses the target after release and leaves the input unread |
+| Protected launch | Same checks as for the ordinary account, with the frame tag for a protected path |
+
+Two more controls start the product's [output helper](../macos-command-monitor.md#output-helper) with `--relay-output`:
+
+| Control | Required observation |
+| --- | --- |
+| It works as the user | The kernel's record shows the user as real, effective and saved user, the same for the group, and no other group. Only descriptors 0, 1 and 3 are open. The output arrives, the helper reports it, and it ends normally |
+| User 0 | It ends with `EX_NOPERM` and copies nothing |
+
+A process whose saved user is not Root cannot become Root again. The parent also holds a descriptor that an ordinary program start would pass on. The helper must not have it.
 
 Positive controls check the queued input before release. A second release must fail.
 The fixed target reads one test byte and reports booleans through its output pipe. It runs no arbitrary command.
@@ -54,8 +65,9 @@ python3 scripts/run-production-child-experiment.py
 ```
 
 The script compiles for Apple Silicon and macOS 26 with warnings treated as errors.
-It checks six frames through the actual decoder and account validator, including the full Root capture.
+It checks eight frames through the actual decoder and account validator, including the full Root capture.
 All four binaries refuse missing arguments. The probe refuses privileged mode from an ordinary account.
+The output helper refuses to start from an ordinary account. The code that reads users, groups and descriptors is checked on the probe itself.
 Thirty separate owner controls substitute monitor calls and clock readings at compile time.
 They check preparation failures, early input/output, release errors, missing execution/reaping, ownership loss and clock failure or rollback.
 Negative controls require the expected account or frame error. A timeout cannot count as an identity refusal.
@@ -107,7 +119,7 @@ It checks the project source hashes against Git blobs from that commit. It clear
 The fixed command runs on the disposable VM. It installs no service and changes no account membership.
 A failed command stops collection. The job does not retry a timeout, signal or uncertain cleanup.
 
-The collector requires all six native controls, unchanged parent credentials, confirmed owned cleanup and removal of the fixture.
+The collector requires all eight child controls, both output helper controls, unchanged parent credentials, confirmed owned cleanup and removal of the fixture.
 Missing fields, partial results, unsupported versions and numeric substitutes for booleans fail validation.
 The record contains only approved hashes, public workflow metadata, host versions and fixed result fields.
 The artifact contains one `ci-evidence.json` file. The command text and its UID stay outside the artifact.
@@ -125,7 +137,7 @@ Waits use a monotonic clock. Failed or reversed readings end the wait and preser
 A monitor must exit normally with the expected code. A signal or an unexpected exit code fails the control.
 Monitor exit alone does not prove target cleanup. The parent also requires the monitor's actual target-reaping record.
 
-Success requires unchanged parent IDs/groups, all six controls and confirmed cleanup.
+Success requires unchanged parent IDs/groups, all ten controls and confirmed cleanup.
 The Root parent removes its group fixture only after owned cleanup is confirmed.
 The frozen command removes only its four helpers and directory after a successful run.
 Failure retains the protected directory for diagnosis. Do not erase it while ownership remains uncertain.
