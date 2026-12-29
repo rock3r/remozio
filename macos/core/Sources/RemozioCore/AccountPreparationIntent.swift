@@ -27,7 +27,7 @@ public struct AccountPreparationIntent: Equatable, Sendable, CustomStringConvert
 
     init(setupID: Data, revision: Data, macID: Data, installationID: Data, releaseDigest: Data,
          accountID: Data, ownerUID: UInt32, directoryID: UUID, policyBytes: Data, initializationBytes: Data,
-         authorityPublicKey: Data? = nil, storagePrepared: Bool = false, pairingPolicy: SetupPairingPolicy = .disabled) throws {
+         authorityPublicKey: Data? = nil, storagePrepared: Bool = false, pairingPolicy: SetupPairingPolicy) throws {
         guard [setupID, revision, macID, installationID, accountID].allSatisfy({ $0.count == 16 }),
               releaseDigest.count == 32, ownerUID > 0, ownerUID < UInt32.max,
               !storagePrepared || authorityPublicKey != nil else { throw AccountPreparationError.invalidRecord }

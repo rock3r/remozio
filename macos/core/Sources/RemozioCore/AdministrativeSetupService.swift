@@ -27,7 +27,7 @@ public struct AdministrativeSetupConfiguration: Sendable, CustomStringConvertibl
 
     public init(machineDirectory: String, macID: Data, installationID: Data, releaseDigest: Data, codePolicy: AuthorityCodePolicy,
                 maximumConnections: Int = 8, handshakeTimeoutMilliseconds: UInt64 = 5000,
-                pairingPolicy: SetupPairingPolicy = .disabled) throws {
+                pairingPolicy: SetupPairingPolicy) throws {
         let parts = machineDirectory.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
         guard machineDirectory.hasPrefix("/"), machineDirectory.utf8.count < Int(PATH_MAX), !parts.isEmpty,
               parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.utf8.contains(0) && $0.utf8.count <= 255 }),

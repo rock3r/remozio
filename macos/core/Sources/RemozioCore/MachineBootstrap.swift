@@ -124,7 +124,8 @@ public enum MachineBootstrap {
             let inventory = try InstallationInventory.machineBootstrap(macID: mac, installationID: installation,
                 revision: randomID(), bundlePath: bundlePath, releaseDigest: InstallationInventory.digest(release))
             let configuration = try AdministrativeSetupConfiguration(machineDirectory: machineDirectory, macID: mac,
-                installationID: installation, releaseDigest: inventory.releaseDigest, codePolicy: policy(release, teamID: teamID))
+                installationID: installation, releaseDigest: inventory.releaseDigest, codePolicy: policy(release, teamID: teamID),
+                pairingPolicy: .installed)
             return try Seed(configuration: configuration, inventory: inventory)
         }, requireFreshStorage: {
             try directory.withDirectory { fd in

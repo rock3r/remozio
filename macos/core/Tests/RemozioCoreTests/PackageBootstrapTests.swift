@@ -30,7 +30,8 @@ final class PackageBootstrapTests: XCTestCase {
                     minimumGeneration: 1, codeDirectoryHash: evidence.codeDirectoryHashes[value.role]!, active: true)
             })
             let config = try AdministrativeSetupConfiguration(machineDirectory: shared.path + "/Machine", macID: Data(repeating: 1, count: 16),
-                installationID: Data(repeating: 2, count: 16), releaseDigest: InstallationInventory.digest(release), codePolicy: policy)
+                installationID: Data(repeating: 2, count: 16), releaseDigest: InstallationInventory.digest(release), codePolicy: policy,
+                pairingPolicy: .disabled)
             seed = try .init(configuration: config, inventory: .machineBootstrap(macID: config.macID,
                 installationID: config.installationID, revision: Data(repeating: 3, count: 16),
                 bundlePath: MachineBootstrap.bundlePath, releaseDigest: config.releaseDigest))
@@ -113,7 +114,7 @@ final class PackageBootstrapTests: XCTestCase {
         try fixture { f in
             let config = try AdministrativeSetupConfiguration(machineDirectory: f.machine.path, macID: f.seed.configuration.macID,
                 installationID: f.seed.configuration.installationID, releaseDigest: f.seed.configuration.releaseDigest,
-                codePolicy: f.seed.configuration.codePolicy, maximumConnections: 12, handshakeTimeoutMilliseconds: 7500)
+                codePolicy: f.seed.configuration.codePolicy, maximumConnections: 12, handshakeTimeoutMilliseconds: 7500, pairingPolicy: .disabled)
             try f.complete(startup: config)
             let writer = try InstallationStorageLease(anchor: f.root.path, relativeDirectory: "Shared/Machine", owner: getuid())
             defer { writer.close() }
@@ -142,7 +143,8 @@ final class PackageBootstrapTests: XCTestCase {
         try fixture { f in
             try f.complete()
             let wrong = try AdministrativeSetupConfiguration(machineDirectory: f.machine.path, macID: Data(repeating: 9, count: 16),
-                installationID: f.seed.configuration.installationID, releaseDigest: f.seed.configuration.releaseDigest, codePolicy: f.seed.configuration.codePolicy)
+                installationID: f.seed.configuration.installationID, releaseDigest: f.seed.configuration.releaseDigest, codePolicy: f.seed.configuration.codePolicy,
+                pairingPolicy: .disabled)
             try f.write(wrong.canonicalBytes, .startup); XCTAssertThrowsError(try f.plan())
         }
     }

@@ -16,7 +16,7 @@ final class StableAccountStorageWriterTests: XCTestCase {
         try f.machine().stableAccountSetupSnapshot(owner: owner ?? f.owner, candidate: f.candidate)
     }
     private func reserve(_ f: Fixture, owner: LocalAccountIdentity) throws -> Snapshot {
-        _ = try f.machine().beginStableAccountPreparation(owner: owner, allowedTargetUIDs: [0], disclosureAccepted: true,
+        _ = try f.machine().beginStableAccountPreparation(owner: owner, allowedTargetUIDs: [0], disclosureAccepted: true, pairingPolicy: .disabled,
             expected: snapshot(f, owner: owner), candidate: f.candidate, directory: f.directory, admission: f.admission,
             makeInitial: f.initial, verifyScoped: { _, _ in })
         return try snapshot(f, owner: owner)
@@ -303,7 +303,7 @@ final class StableAccountStorageWriterTests: XCTestCase {
                     XCTAssertEqual($0 as? PreparationStoreError, .transactionActive)
                 }
                 XCTAssertThrowsError(try f.machine().beginStableAccountPreparation(owner: actual.owner,
-                    allowedTargetUIDs: [0], disclosureAccepted: true, expected: actual, candidate: f.candidate,
+                    allowedTargetUIDs: [0], disclosureAccepted: true, pairingPolicy: .disabled, expected: actual, candidate: f.candidate,
                     directory: f.directory, admission: f.admission, makeInitial: f.initial, verifyScoped: { _, _ in })) {
                     XCTAssertEqual($0 as? PreparationStoreError, .transactionActive)
                 }

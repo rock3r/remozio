@@ -82,7 +82,7 @@ final class SharedSetupImportedActivationTests: XCTestCase {
         }
         func owner() throws -> SetupAccountOwner {
             try .init(openMachine: { try self.f.f.open() }, expectedReleaseDigest: f.f.release, resume: { _, _ in throw Interrupted() },
-                accountCodePolicy: f.f.policy, lookupAccount: { uid in
+                accountCodePolicy: f.f.policy, pairingPolicy: .disabled, lookupAccount: { uid in
                     guard uid == self.f.f.identity.uid else { throw AdministrativeSetupError.wrongAccount }; return self.f.f.identity
                 }, activationOperations: operations)
         }

@@ -24,7 +24,7 @@ final class SetupServiceStatusTests: XCTestCase {
             f = try .init(); try f.machine.close()
             identities = [f.f.identity.uid: f.f.identity]
             owner = try .init(openMachine: { [f] in try f.f.open() }, expectedReleaseDigest: f.f.release,
-                resume: { _, _ in throw Interrupted() }, accountCodePolicy: f.f.policy,
+                resume: { _, _ in throw Interrupted() }, accountCodePolicy: f.f.policy, pairingPolicy: .disabled,
                 lookupAccount: { [unowned self] uid in
                     guard let identity = identities[uid] else { throw AdministrativeSetupError.wrongAccount }
                     return identity

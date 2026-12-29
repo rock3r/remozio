@@ -38,7 +38,8 @@ final class ScopedSetupAccountOwnerTests: XCTestCase {
         func owner(verify: @escaping (InstallationInventory) throws -> Void = { _ in },
                    activity: ReleaseActivityBarrier? = nil,
                    resume: @escaping (PreparationIntentStore, AuthorityInitializationIntent) throws -> AuthorityInitializationIntent = { _, _ in throw Interrupted() }) throws -> SetupAccountOwner {
-            try .init(openMachine: { try self.open() }, expectedReleaseDigest: release, resume: resume, verifyHost: verify, releaseActivity: activity)
+            try .init(openMachine: { try self.open() }, expectedReleaseDigest: release, resume: resume, verifyHost: verify,
+            pairingPolicy: .disabled, releaseActivity: activity)
         }
         func begin() throws -> AuthorityInitializationIntent {
             let machine = try open(); defer { try? machine.close() }
@@ -183,7 +184,7 @@ final class ScopedSetupAccountOwnerTests: XCTestCase {
             var opened = 0
             let update = try installer.acquireExclusive()
             XCTAssertThrowsError(try SetupAccountOwner(openMachine: { opened += 1; return try f.open() },
-                expectedReleaseDigest: f.release, resume: { _, _ in throw Interrupted() }, releaseActivity: barrier)) {
+                expectedReleaseDigest: f.release, resume: { _, _ in throw Interrupted() }, pairingPolicy: .disabled, releaseActivity: barrier)) {
                 XCTAssertEqual($0 as? ReleaseActivityError, .busy)
             }
             XCTAssertEqual(opened, 0); update.close()
@@ -304,7 +305,7 @@ final class ScopedSetupAccountOwnerTests: XCTestCase {
         try fixture { f in
             var opened = 0
             let owner = try SetupAccountOwner(openMachine: { opened += 1; return try f.open() },
-                expectedReleaseDigest: f.release, resume: { _, _ in throw Interrupted() })
+                expectedReleaseDigest: f.release, resume: { _, _ in throw Interrupted() }, pairingPolicy: .disabled)
             XCTAssertEqual(opened, 1); try owner.close()
             XCTAssertThrowsError(try owner.verifyCurrent()); XCTAssertEqual(opened, 1)
             try f.requireAvailableWriter()

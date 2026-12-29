@@ -40,7 +40,7 @@ final class SetupOrphanRecoveryEndpointTests: XCTestCase, @unchecked Sendable {
                 owner = try .init(openMachine: {
                     try PreparationIntentStore(lease: InstallationStorageLease(anchor: root.path,
                         relativeDirectory: "machine", owner: getuid()), macID: mac, maximumRecords: 10, initialize: false)
-                }, expectedReleaseDigest: release, resume: { _, value in value })
+                }, expectedReleaseDigest: release, resume: { _, value in value }, pairingPolicy: .disabled)
             } catch { try? FileManager.default.removeItem(at: root); throw error }
             self.root = root
             peer = .init(credentials: .init(processID: getpid(), userID: getuid(), auditSessionID: 1),

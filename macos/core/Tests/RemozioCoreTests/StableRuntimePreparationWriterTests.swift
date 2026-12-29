@@ -17,7 +17,7 @@ final class StableRuntimePreparationWriterTests: XCTestCase {
     }
     private func fixture(_ body: (Fixture) throws -> Void) throws {
         try MachineUpdateReplacementTests.withStableAccountReservationWriterFixture { f in
-            _ = try f.machine().beginStableAccountPreparation(owner: f.owner, allowedTargetUIDs: [0], disclosureAccepted: true,
+            _ = try f.machine().beginStableAccountPreparation(owner: f.owner, allowedTargetUIDs: [0], disclosureAccepted: true, pairingPolicy: .disabled,
                 expected: setup(f), candidate: f.candidate, directory: f.directory, admission: f.admission,
                 makeInitial: f.initial, verifyScoped: { _, _ in })
             let pinned = try f.machine().pinStableAccountPreparation(publicKey: P256.Signing.PrivateKey().publicKey.x963Representation,
@@ -103,7 +103,7 @@ final class StableRuntimePreparationWriterTests: XCTestCase {
                         }
                     }
                     XCTAssertThrowsError(try f.machine().beginStableAccountPreparation(owner: f.owner, allowedTargetUIDs: [0],
-                        disclosureAccepted: true, expected: actual.setup, candidate: f.candidate, directory: f.directory,
+                        disclosureAccepted: true, pairingPolicy: .disabled, expected: actual.setup, candidate: f.candidate, directory: f.directory,
                         admission: f.admission, makeInitial: { _, _ in XCTFail("Nested reservation factory"); throw Fault.stage },
                         verifyScoped: { _, _ in XCTFail("Nested reservation callback") })) {
                         XCTAssertEqual($0 as? PreparationStoreError, .transactionActive)
@@ -138,7 +138,7 @@ final class StableRuntimePreparationWriterTests: XCTestCase {
                     reverseRefusals += 1
                 }
             }
-            _ = try f.machine().beginStableAccountPreparation(owner: f.owner, allowedTargetUIDs: [0], disclosureAccepted: true,
+            _ = try f.machine().beginStableAccountPreparation(owner: f.owner, allowedTargetUIDs: [0], disclosureAccepted: true, pairingPolicy: .disabled,
                 expected: published.setup, candidate: f.candidate, directory: f.directory, admission: f.admission,
                 makeInitial: { _, _ in XCTFail("Recovery allocation"); throw Fault.stage }, verifyScoped: { _, _ in try reverse() })
             _ = try f.machine().pinStableAccountPreparation(publicKey: XCTUnwrap(published.preparation.authorityPublicKey),
