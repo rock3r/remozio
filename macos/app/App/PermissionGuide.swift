@@ -163,11 +163,13 @@ struct PermissionGuideCard: View {
             GuideStep(number: 2, title: "Turn on this switch", hint: "macOS can ask for your password.") { SwitchRow() }
         case .fullDiskAccess:
             if #available(macOS 27.3, *) {
-                GuideStep(number: 1, title: "Click + below the list", hint: "Is Remozio in the list? Then turn on its switch.") { AddRow() }
-                GuideStep(number: 2, title: "Choose Remozio", hint: "Not there? Click Choose App… and find it in the Applications folder.") { AppRow() }
-                GuideStep(number: 3, title: "Click Bypass System Protections",
+                // The link to this page stops at the list of permissions, seen on macOS 27.3.1.
+                GuideStep(number: 1, title: "Click Full Disk Access", hint: "It is in the Privacy & Security list.") { PageRow() }
+                GuideStep(number: 2, title: "Click + below the list", hint: "Is Remozio in the list? Then turn on its switch.") { AddRow() }
+                GuideStep(number: 3, title: "Choose Remozio", hint: "Not there? Click Choose App… and find it in the Applications folder.") { AppRow() }
+                GuideStep(number: 4, title: "Click Bypass System Protections",
                     hint: "This turns on Full Disk Access. Remozio needs it to remove its own files. Choose Folders is not enough.")
-                GuideStep(number: 4, title: "Go back to Remozio", hint: "If macOS asks, let it quit and reopen Remozio. Then choose Uninstall again.")
+                GuideStep(number: 5, title: "Go back to Remozio", hint: "If macOS asks, let it quit and reopen Remozio. Then choose Uninstall again.")
             } else {
                 GuideStep(number: 1, title: "Turn on this switch", hint: "Not in the list? Add Remozio from the Applications folder.") { SwitchRow() }
                 GuideStep(number: 2, title: "Confirm Full Disk Access", hint: "macOS warns you first. Access to single folders is not enough.")
@@ -202,6 +204,23 @@ private struct GuideStep<Sample: View>: View {
 private extension GuideStep where Sample == EmptyView {
     init(number: Int, title: LocalizedStringKey, hint: LocalizedStringKey? = nil) {
         self.init(number: number, title: title, hint: hint) { EmptyView() }
+    }
+}
+
+/// The row that opens the page. The title of the step already names it.
+private struct PageRow: View {
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "externaldrive.fill").font(.caption).foregroundStyle(.white)
+                .frame(width: 24, height: 24).background(.gray, in: .rect(cornerRadius: 6))
+            Text("Full Disk Access").font(.callout)
+            Spacer(minLength: 0)
+            Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.tint)
+        }
+        .padding(8)
+        .background(.quinary, in: .rect(cornerRadius: 10))
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 
