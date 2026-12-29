@@ -6,11 +6,14 @@ import android.app.NotificationManager
 import android.content.pm.PackageManager
 import android.os.SystemClock
 import android.service.notification.StatusBarNotification
+import android.widget.Button
+import android.widget.FrameLayout
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import dev.remozio.phone.push.WakeNotificationResult
 import dev.remozio.protocol.CborValue
+import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.requests.ApprovalActivity
 import dev.sebastiano.remozio.android.requests.CommandNotificationTarget
 import dev.sebastiano.remozio.android.requests.CommandNotificationText
@@ -131,9 +134,26 @@ class RequestNotificationsTest {
         assertEquals("Review does the same as a tap on the notification", short.contentIntent, short.actions[1].actionIntent)
         assertEquals("Every other intent is different", 5,
             (actions.map { it.actionIntent } + whole.contentIntent + short.contentIntent).toSet().size)
-        assertNull("The lock screen version offers no action", whole.publicVersion.actions)
+        assertNull("An unlocked phone keeps the promotion, so no version has its own layout", whole.publicVersion.contentView)
         val approval = context.packageManager.getActivityInfo(android.content.ComponentName(context, ApprovalActivity::class.java), 0)
         assertFalse("Another app cannot start it", approval.exported)
+    }
+
+    @Test fun aLockedPhoneThatHidesTheCommandOffersDenyAndReviewButNeverApprove() {
+        val locked = AndroidWakeNotifications(context, lockedAndPrivate = { true }) { }
+        listOf(notice(7), notice(8, Command.Shortened("/bin/echo", 1))).forEach {
+            assertEquals(WakeNotificationResult.POSTED, locked.postRequest(it))
+        }
+        val rows = await("both") { rows -> rows.count { it.notification.actions?.size == 2 } == 2 }
+            .map { it.notification }.filter { it.actions?.size == 2 }
+        instrumentation.runOnMainSync {
+            rows.forEach { value ->
+                val shown = value.publicVersion.contentView.apply(context, FrameLayout(context))
+                val buttons = listOf(R.id.locked_deny, R.id.locked_review).map { shown.findViewById<Button>(it) }
+                assertEquals(listOf("Deny", "Review"), buttons.map { it.text.toString() })
+                assertTrue(buttons.all { it.hasOnClickListeners() })
+            }
+        }
     }
 
     @Test fun aSummaryAppearsWithTheSecondRequestAndItsRemovalNeverTakesARequestAway() {
