@@ -162,9 +162,17 @@ struct PermissionGuideCard: View {
             GuideStep(number: 1, title: "Scroll down to the background apps", hint: "They are below the apps that open at login.")
             GuideStep(number: 2, title: "Turn on this switch", hint: "macOS can ask for your password.") { SwitchRow() }
         case .fullDiskAccess:
-            GuideStep(number: 1, title: "Turn on this switch", hint: "Not in the list? Add Remozio from the Applications folder.") { SwitchRow() }
-            GuideStep(number: 2, title: "Confirm Full Disk Access", hint: "macOS warns you first. Access to single folders is not enough.")
-            GuideStep(number: 3, title: "Quit and reopen Remozio", hint: "Then choose Uninstall again.")
+            if #available(macOS 27.3, *) {
+                GuideStep(number: 1, title: "Click + below the list", hint: "Is Remozio in the list? Then turn on its switch.") { AddRow() }
+                GuideStep(number: 2, title: "Choose Remozio", hint: "Not there? Click Choose App… and find it in the Applications folder.") { AppRow() }
+                GuideStep(number: 3, title: "Click Bypass System Protections",
+                    hint: "This turns on Full Disk Access. Remozio needs it to remove its own files. Choose Folders is not enough.")
+                GuideStep(number: 4, title: "Go back to Remozio", hint: "If macOS asks, let it quit and reopen Remozio. Then choose Uninstall again.")
+            } else {
+                GuideStep(number: 1, title: "Turn on this switch", hint: "Not in the list? Add Remozio from the Applications folder.") { SwitchRow() }
+                GuideStep(number: 2, title: "Confirm Full Disk Access", hint: "macOS warns you first. Access to single folders is not enough.")
+                GuideStep(number: 3, title: "Quit and reopen Remozio", hint: "Then choose Uninstall again.")
+            }
         }
     }
 }
@@ -194,6 +202,38 @@ private struct GuideStep<Sample: View>: View {
 private extension GuideStep where Sample == EmptyView {
     init(number: Int, title: LocalizedStringKey, hint: LocalizedStringKey? = nil) {
         self.init(number: number, title: title, hint: hint) { EmptyView() }
+    }
+}
+
+/// The buttons below the list. The title of the step already says "+".
+private struct AddRow: View {
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "plus").foregroundStyle(.tint).frame(width: 22, height: 22)
+                .overlay { RoundedRectangle(cornerRadius: 6).stroke(.tint, lineWidth: 2) }
+            Image(systemName: "minus").foregroundStyle(.tertiary)
+            Spacer(minLength: 0)
+        }
+        .padding(8)
+        .background(.quinary, in: .rect(cornerRadius: 10))
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+/// The entry of Remozio in the menu of the + button.
+private struct AppRow: View {
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 24, height: 24)
+            Text(verbatim: "Remozio").font(.callout)
+            Spacer(minLength: 0)
+            Image(systemName: "cursorarrow.click").foregroundStyle(.tint)
+        }
+        .padding(8)
+        .background(.quinary, in: .rect(cornerRadius: 10))
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 

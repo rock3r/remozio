@@ -31,7 +31,7 @@ final class PermissionGuideTests: XCTestCase {
         for permission in MacPermission.allCases {
             let size = NSHostingView(rootView: PermissionGuideCard(permission: permission, allowed: false, close: {})).fittingSize
             XCTAssertEqual(size.width, 344)
-            XCTAssertLessThan(size.height, 480, "\(permission)")
+            XCTAssertLessThan(size.height, 520, "\(permission)")
         }
     }
 }

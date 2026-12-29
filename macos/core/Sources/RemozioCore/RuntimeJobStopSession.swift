@@ -11,6 +11,7 @@ final class RuntimeJobStopSession {
     private let capture: (pid_t) throws -> any RuntimeJobExitWitness
     private let bootout: () throws -> Void
     private var witnesses: [any RuntimeJobExitWitness] = []
+    private var removalRequested = false
     private let ownerPID = getpid()
     static let maximumWitnesses = 64
 
@@ -84,7 +85,9 @@ final class RuntimeJobStopSession {
         for witness in witnesses { guard try witness.hasExited() else { throw RuntimeActivationError.unavailable } }
         try verifyCurrent()
     }
-    func poll() throws -> Progress {
+    func poll() throws -> Progress { try settling(pollOnce) }
+
+    private func pollOnce() throws -> Progress {
         guard getpid() == ownerPID else { throw RuntimeActivationError.unavailable }
         var observed = try observe()
         if observed != .absent {
@@ -92,6 +95,7 @@ final class RuntimeJobStopSession {
             observed = try observe()
             if observed != .absent {
                 try verifyCurrent()
+                removalRequested = true
                 do { try bootout() } catch { }
                 try verifyCurrent()
                 observed = try observe()
@@ -103,7 +107,14 @@ final class RuntimeJobStopSession {
     /// Keep watching the same registration and process witnesses after a removal request.
     func observeRemoval() throws -> Progress {
         guard getpid() == ownerPID else { throw RuntimeActivationError.unavailable }
-        return try removalProgress(observe())
+        return try settling { try removalProgress(observe()) }
+    }
+
+    /// For a moment after the removal request, launchd can still name a process that has just ended.
+    /// That read proves nothing, so look again: only a later complete observation confirms the removal.
+    private func settling(_ observation: () throws -> Progress) throws -> Progress {
+        do { return try observation() } catch let failure as CommandAncestryObservation.Unavailable
+            where removalRequested && failure.reason == .exited { return .waitingForObservedProcesses }
     }
 
     private func removalProgress(_ observed: Observation) throws -> Progress {
