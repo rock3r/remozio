@@ -107,7 +107,7 @@ In the Android app, open **Settings > Notifications** and import the `google-ser
 
 ## Use the phone on another network
 
-Status: the Mac app and the Android app both support this, but nobody has tried it yet with a real Mac, a real phone and a deployed relay. That test is the last step of issue #1419.
+Status: the Mac app and the Android app both support this. It was tested on 29 December 2026 with a real Mac, a Pixel 11 Pro and a deployed relay behind Access. Issue #1419 lists what is still untested.
 
 The phone and the Mac keep their own encrypted connection, and the relay only passes its data. The relay cannot read a request and cannot approve one.
 
