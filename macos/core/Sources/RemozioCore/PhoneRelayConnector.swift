@@ -39,12 +39,16 @@ actor PhoneRelayConnector {
     private let port: PhoneRelayPort
     private let open: Open
     private let timing: Timing
+    private let log: @Sendable (PhoneRelayEvent) -> Void
+    /// When the current control connection opened, or nil while it is not open.
+    private var opened: ContinuousClock.Instant?
     private var connections: [Data: Task<Void, Never>] = [:]
     private var heard = ContinuousClock.now
 
     init(address: @escaping Address, sign: @escaping Sign, port: PhoneRelayPort, timing: Timing = .init(),
+         log: @escaping @Sendable (PhoneRelayEvent) -> Void = PhoneRelayEvent.write,
          open: @escaping Open = { try await PhoneRelayWebSocket.open($0, subprotocol: $1) }) {
-        self.address = address; self.sign = sign; self.port = port; self.timing = timing; self.open = open
+        self.address = address; self.sign = sign; self.port = port; self.timing = timing; self.log = log; self.open = open
     }
 
     /// Runs until the caller cancels it or Root's connection fails. A failure of the relay only delays the next attempt.
@@ -59,14 +63,34 @@ actor PhoneRelayConnector {
                 continue
             }
             let started = ContinuousClock.now
-            var wait = Duration.zero
-            do { try await hold(upgrade) }
-            catch PhoneRelaySocketError.refused(_, let seconds?) { wait = .seconds(min(seconds, 3600)) }
-            catch {}
+            var wait = Duration.zero, failure: any Error = PhoneRelaySocketError.failed
+            opened = nil
+            do { try await hold(upgrade) } catch {
+                failure = error
+                if case PhoneRelaySocketError.refused(_, let seconds?) = error { wait = .seconds(min(seconds, 3600)) }
+            }
             if ContinuousClock.now - started >= timing.stable { delay = timing.firstRetry }
+            logEnd(failure, retry: max(wait, delay))
             try await pause(max(wait, delay), endpoint: upgrade.endpoint)
             delay = min(delay * 2, timing.lastRetry)
         }
+    }
+
+    private func logEnd(_ error: any Error, retry: Duration) {
+        var status: Int?
+        let reason: PhoneRelayEvent.ControlEnd
+        switch error {
+        case _ where Task.isCancelled: reason = .stopped
+        case PhoneRelaySocketError.refused(let code, _): reason = .refused; status = code
+        case Ended.silent: reason = .silent
+        case Ended.changed: reason = .changed
+        case Ended.unexpectedMessage: reason = .protocolError
+        default: reason = opened == nil ? .unreachable : .closed
+        }
+        // A changed address and a stop do not wait.
+        let waits = reason != .changed && reason != .stopped
+        log(.controlEnded(reason, status: status, livedMilliseconds: opened?.millisecondsSince,
+            retryMilliseconds: waits ? retry.wholeMilliseconds : 0))
     }
 
     /// A new address does not wait for the retry of the old one.
@@ -80,9 +104,11 @@ actor PhoneRelayConnector {
 
     /// Phone connections stay open when only the control connection ends.
     private func hold(_ upgrade: PhoneRelayUpgrade) async throws {
+        let asked = ContinuousClock.now
         let socket = try await open(upgrade.urlRequest, upgrade.subprotocol)
         defer { socket.close() }
-        heard = .now
+        heard = .now; opened = heard
+        log(.controlOpened(milliseconds: asked.millisecondsSince))
         let endpoint = upgrade.endpoint, timing = timing
         try await withThrowingTaskGroup(of: Void.self) { group in
             defer { group.cancelAll() }
@@ -119,7 +145,9 @@ actor PhoneRelayConnector {
         heard = .now
         if text == "pong" { return }
         guard let connection = PhoneRelayProtocol.openedConnection(text) else { throw Ended.unexpectedMessage }
-        guard connections[connection] == nil, connections.count < PhoneRelayProtocol.maximumConnections else { return }
+        guard connections[connection] == nil, connections.count < PhoneRelayProtocol.maximumConnections else {
+            log(.phoneFailed(.limit, milliseconds: 0)); return
+        }
         connections[connection] = Task {
             await self.serve(connection, endpoint: endpoint)
             connections[connection] = nil
@@ -127,12 +155,20 @@ actor PhoneRelayConnector {
     }
 
     private func serve(_ connection: Data, endpoint: PushRelayEndpoint) async {
-        guard let port = port.value.flatMap(NWEndpoint.Port.init(rawValue:)),
-              let upgrade = try? await sign(connection), upgrade.endpoint == endpoint, !Task.isCancelled,
-              let relay = try? await open(upgrade.urlRequest, upgrade.subprotocol) else { return }
+        let asked = ContinuousClock.now
+        func failed(_ reason: PhoneRelayEvent.PhoneFailure) {
+            log(.phoneFailed(Task.isCancelled ? .stopped : reason, milliseconds: asked.millisecondsSince))
+        }
+        guard let port = port.value.flatMap(NWEndpoint.Port.init(rawValue:)) else { return failed(.listener) }
+        guard let upgrade = try? await sign(connection) else { return failed(.signature) }
+        guard upgrade.endpoint == endpoint, !Task.isCancelled else { return failed(.changed) }
+        guard let relay = try? await open(upgrade.urlRequest, upgrade.subprotocol) else { return failed(.relay) }
         let local = NetworkByteChannel(connection: NWConnection(host: .ipv4(.loopback), port: port, using: .tcp), admission: { _ in true })
-        do { try await local.start(timeoutMilliseconds: 5000) } catch { relay.close(); return }
+        do { try await local.start(timeoutMilliseconds: 5000) } catch { relay.close(); return failed(.listener) }
+        let joined = ContinuousClock.now
+        log(.phoneOpened(milliseconds: asked.millisecondsSince))
         await PhoneRelayCopy(relay: relay, local: local, idle: timing.idle).run()
+        log(.phoneEnded(livedMilliseconds: joined.millisecondsSince))
     }
 
     private func closeConnections() { for task in connections.values { task.cancel() } }
