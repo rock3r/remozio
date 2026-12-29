@@ -245,7 +245,7 @@ final class AuthorityPairingXPCEndpoint: NSObject, AuthorityPairingXPCProtocol, 
         return try body()
     }
 
-    // Exercise v2 through the logical owner. The installed XPC protocol still negotiates v1.
+    // The protected configuration decides the version. The app cannot ask for an older one.
     func pairingSetupHello(maximumVersion: UInt64, reply: @escaping @Sendable (UInt64, Data?) -> Void) {
         do {
             let completed = try work { () -> (UInt64, Data?) in
@@ -254,17 +254,26 @@ final class AuthorityPairingXPCEndpoint: NSObject, AuthorityPairingXPCProtocol, 
                 guard access.requiresInstalledV2 else {
                     guard !access.requiresDecisionProof else { return (0, nil) }
                     negotiateCommitResult()
+                    Self.logger.notice("pairing_negotiated version=1")
                     return (1, nil)
                 }
                 let version: UInt64 = if access.requiresDecisionProof { access.usesLAN ? 5 : 4 }
                     else { access.usesLAN ? 3 : 2 }
-                guard maximumVersion >= version, rendezvous == nil, v2Window == nil, attempt == nil else { return (0, nil) }
+                guard maximumVersion >= version else {
+                    Self.logger.notice("pairing_refused operation=hello reason=app_too_old required=\(version, privacy: .public)")
+                    return (0, nil)
+                }
+                guard rendezvous == nil, v2Window == nil, attempt == nil else { return (0, nil) }
                 let scope = access.usesLAN ? access.chooseLANScope() : nil
-                guard !access.usesLAN || scope != nil else { return (AuthorityPairingSetupHelloReply.unavailableInterface, nil) }
+                guard !access.usesLAN || scope != nil else {
+                    Self.logger.notice("pairing_refused operation=hello reason=no_local_network")
+                    return (AuthorityPairingSetupHelloReply.unavailableInterface, nil)
+                }
                 let pending = AuthorityPairingRendezvous(revision: access.activationRevision, lanScope: scope)
                 owners.register(pending)
                 rendezvous = pending
                 negotiateCommitResult()
+                Self.logger.notice("pairing_negotiated version=2 setup=\(version, privacy: .public)")
                 return (version, pending.id)
             }
             defer { completed.completion.close() }

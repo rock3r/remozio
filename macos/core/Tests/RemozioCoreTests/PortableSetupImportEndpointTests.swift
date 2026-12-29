@@ -18,7 +18,7 @@ final class PortableSetupImportEndpointTests: XCTestCase, @unchecked Sendable {
             let bridge = GatewaySetupImportedRuntimeOperations(initialize: { _, _, _, _ in throw Refused() },
                 activate: { _, _, _, _, _ in throw Refused() })
             owner = try .init(openMachine: { try f.open() }, expectedReleaseDigest: f.release,
-                resume: { _, _ in throw Refused() }, accountCodePolicy: f.policy,
+                resume: { _, _ in throw Refused() }, accountCodePolicy: f.policy, pairingPolicy: .disabled,
                 lookupAccount: { uid in guard uid == f.identity.uid else { throw AdministrativeSetupError.wrongAccount }; return f.identity },
                 importedGatewayOperation: supported ? bridge : nil)
             request = try .init(action: .retain, expected: host.progress(owner), proposal: host.f.proposal())

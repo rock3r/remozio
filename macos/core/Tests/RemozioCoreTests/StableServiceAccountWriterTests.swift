@@ -21,7 +21,7 @@ final class StableServiceAccountWriterTests: XCTestCase {
     }
     private func fixture(prepared: Bool = true, _ body: (Fixture) throws -> Void) throws {
         try MachineUpdateReplacementTests.withStableAccountReservationWriterFixture { f in
-            _ = try f.machine().beginStableAccountPreparation(owner: f.owner, allowedTargetUIDs: [0], disclosureAccepted: true,
+            _ = try f.machine().beginStableAccountPreparation(owner: f.owner, allowedTargetUIDs: [0], disclosureAccepted: true, pairingPolicy: .disabled,
                 expected: setup(f), candidate: f.candidate, directory: f.directory, admission: f.admission,
                 makeInitial: f.initial, verifyScoped: { _, _ in })
             if prepared {
@@ -252,7 +252,7 @@ final class StableServiceAccountWriterTests: XCTestCase {
                         expected: actual.setup, candidate: f.candidate, directory: f.directory, admission: f.admission,
                         verifyScoped: { _, _ in })) { XCTAssertEqual($0 as? PreparationStoreError, .transactionActive) }
                     XCTAssertThrowsError(try f.machine().beginStableAccountPreparation(owner: f.owner,
-                        allowedTargetUIDs: actual.preparation.commandPolicy.allowedTargetUIDs, disclosureAccepted: true,
+                        allowedTargetUIDs: actual.preparation.commandPolicy.allowedTargetUIDs, disclosureAccepted: true, pairingPolicy: .disabled,
                         expected: actual.setup, candidate: f.candidate, directory: f.directory, admission: f.admission,
                         makeInitial: f.initial, verifyScoped: { _, _ in })) { XCTAssertEqual($0 as? PreparationStoreError, .transactionActive) }
                     XCTAssertThrowsError(try f.machine().writeInventory(actual.setup.source.actual.inventory,

@@ -44,7 +44,7 @@ final class RelayProvisioningFixture: @unchecked Sendable {
         }
         func owner(operations: RuntimeActivationOperations = .native) throws -> SetupAccountOwner {
             try .init(openMachine: { try self.f.accountFixture.open() }, expectedReleaseDigest: f.accountFixture.release,
-                resume: { _, _ in throw RelayProvisioningFixtureStop() }, accountCodePolicy: f.accountFixture.policy,
+                resume: { _, _ in throw RelayProvisioningFixtureStop() }, accountCodePolicy: f.accountFixture.policy, pairingPolicy: .disabled,
                 lookupAccount: { uid in guard uid == self.f.accountFixture.identity.uid else { throw AdministrativeSetupError.wrongAccount }; return self.f.accountFixture.identity },
                 activationOperations: operations)
         }

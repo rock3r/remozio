@@ -19,7 +19,7 @@ final class SetupAccountOwnerFixture {
     }
     func owner() throws -> SetupAccountOwner {
         try .init(openMachine: { try self.runtime.f.open() }, expectedReleaseDigest: runtime.f.release,
-            resume: { _, _ in throw AdministrativeSetupError.unavailable }, accountCodePolicy: runtime.plan.host.codePolicy,
+            resume: { _, _ in throw AdministrativeSetupError.unavailable }, accountCodePolicy: runtime.plan.host.codePolicy, pairingPolicy: .disabled,
             lookupAccount: { _ in self.runtime.f.identity }, releaseActivity: activity.open())
     }
 }
