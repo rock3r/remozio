@@ -8,6 +8,7 @@ import dev.remozio.protocol.PhonePushRegistrationFrame
 import dev.remozio.protocol.PhoneAuditFrame
 import dev.remozio.protocol.PhoneRoutingFrame
 import dev.remozio.protocol.PhonePushRecoveryFrame
+import dev.remozio.protocol.PhoneRelayFrame
 import java.io.IOException
 import javax.net.ssl.KeyManager
 import kotlin.time.TimeSource
@@ -24,6 +25,7 @@ enum class EnrolledChannelPurpose(val applicationProtocol: String) {
     UPDATE_SCHEDULING_V2(dev.remozio.protocol.PhoneUpdateSchedulingFrameV2.APPLICATION_PROTOCOL),
     UPDATE_PROGRESS(dev.remozio.protocol.PhoneUpdateProgressFrame.APPLICATION_PROTOCOL),
     AUDIT(PhoneAuditFrame.APPLICATION_PROTOCOL),
+    RELAY(PhoneRelayFrame.APPLICATION_PROTOCOL),
 }
 
 /** Supplies ciphertext only. All routes use the same enrolled identity and peer pin. */
@@ -60,8 +62,13 @@ class ApprovalChannelConnector(
     private val requests = requests.toList()
     private val auditVersions = auditVersions.toSet()
 
+    /**
+     * [relayFirst] skips the wait for a Mac that is probably not on this network. The direct routes follow when the relay fails.
+     * [onConnected] tells whether the working channel uses the relay.
+     */
     suspend fun connect(parent: CoroutineScope, direct: Flow<ApprovalCarrierRoute>, relay: ApprovalCarrierRoute?,
-                        directTimeoutMillis: Long = 3_000): NegotiatedTLSChannel {
+                        directTimeoutMillis: Long = 3_000, relayFirst: Boolean = false,
+                        onConnected: (relayed: Boolean) -> Unit = {}): NegotiatedTLSChannel {
         var relayed = false
         var stage = ChannelConnectStage.DISCOVERY
         var started = TimeSource.Monotonic.markNow()
@@ -71,7 +78,7 @@ class ApprovalChannelConnector(
             started = TimeSource.Monotonic.markNow()
         }
         try {
-            return directFirst(direct, relay, directTimeoutMillis, { route ->
+            val open: suspend (ApprovalCarrierRoute) -> NegotiatedTLSChannel = { route ->
                 relayed = route === relay
                 started = TimeSource.Monotonic.markNow()
                 try { open(parent, route) { stage = it } }
@@ -81,7 +88,11 @@ class ApprovalChannelConnector(
                     report(failureTypes(failure))
                     throw failure
                 }
-            }, { it.close() }, ::report)
+            }
+            val channel = if (relayFirst && relay != null) relayFirst(relay, direct, directTimeoutMillis, open, { it.close() }, { relayed = false; report(it) })
+                else directFirst(direct, relay, directTimeoutMillis, open, { it.close() }, ::report)
+            onConnected(relayed)
+            return channel
         } catch (cancelled: CancellationException) {
             if (!currentCoroutineContext().isActive) report("Cancelled")
             throw cancelled
@@ -113,6 +124,19 @@ class ApprovalChannelConnector(
             throw failure
         }
     }
+}
+
+/** When every route fails, the failure of the relay is the one that explains more. */
+internal suspend fun <R, T : Any> relayFirst(relay: R, direct: Flow<R>, timeoutMillis: Long, open: suspend (R) -> T,
+                                             release: suspend (T) -> Unit, onNoDirectRoute: (String) -> Unit = {}): T {
+    val refusal = try { return open(relay) }
+    catch (failure: Exception) {
+        // A timeout inside the route is a failure of the route.
+        if (failure is CancellationException) currentCoroutineContext().ensureActive()
+        failure as? IOException ?: IOException("Relay route failed", failure)
+    }
+    return try { directFirst(direct, null, timeoutMillis, open, release, onNoDirectRoute) }
+    catch (_: IOException) { throw refusal }
 }
 
 /** The opener releases failed attempts. The selector owns a successful result until it returns it. */

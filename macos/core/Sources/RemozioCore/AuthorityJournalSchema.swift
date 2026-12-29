@@ -40,11 +40,11 @@ enum AuthorityJournalSchema {
     }
 
     static func continuityFormat(on db: OpaquePointer) throws
-        -> (tier: Int64, hasPairingRecovery: Bool, hasPermanentReplay: Bool, hasPushRelay: Bool, authoritySchema: Int64) {
+        -> (tier: Int64, hasPairingRecovery: Bool, hasPermanentReplay: Bool, pushRelayTables: [String], authoritySchema: Int64) {
         let format = try formatVersion(on: db)
         let tier = try featureTier(on: db, format: format)
         let hasPairingRecovery = format >= recoveryFormat
-        return (tier, hasPairingRecovery, format == permanentReplayFormat, try pushRelayInstalled(on: db),
+        return (tier, hasPairingRecovery, format == permanentReplayFormat, try pushRelayTables(on: db),
                 hasPairingRecovery ? format : (tier >= 15 ? tier : min(tier, 13)))
     }
 
@@ -67,9 +67,29 @@ enum AuthorityJournalSchema {
 
     /// The relay tables do not change the journal format. Their presence is the marker, and the continuity
     /// catalog includes them only when all of them exist.
-    static func pushRelayInstalled(on db: OpaquePointer) throws -> Bool {
+    static func pushRelayInstalled(on db: OpaquePointer) throws -> Bool { try installed(PushRelayJournal.tables, on: db) }
+
+    /// The first Access token creates this table. A journal without it has no token.
+    static func pushRelayAccessInstalled(on db: OpaquePointer) throws -> Bool { try installed([PushRelayJournal.accessTable], on: db) }
+
+    /// The first relay secret of a phone creates this table. A journal without it has no phone that may use the relay.
+    static func relayPhonesInstalled(on db: OpaquePointer) throws -> Bool { try installed([PushRelayJournal.relayPhonesTable], on: db) }
+
+    /// The first phone that stays behind at an old relay creates this table.
+    static func leftPhonesInstalled(on db: OpaquePointer) throws -> Bool { try installed([PushRelayJournal.leftPhonesTable], on: db) }
+
+    /// The relay tables that this journal has. Each group has its own marker, so a newer group never makes an older journal invalid.
+    static func pushRelayTables(on db: OpaquePointer) throws -> [String] {
+        let relay = try pushRelayInstalled(on: db), access = try pushRelayAccessInstalled(on: db)
+        let relayPhones = try relayPhonesInstalled(on: db), leftPhones = try leftPhonesInstalled(on: db)
+        guard relay || !(access || relayPhones || leftPhones) else { throw JournalDatabaseError.incompatibleStore }
+        return (relay ? PushRelayJournal.tables : []) + (access ? [PushRelayJournal.accessTable] : [])
+            + (relayPhones ? [PushRelayJournal.relayPhonesTable] : []) + (leftPhones ? [PushRelayJournal.leftPhonesTable] : [])
+    }
+
+    private static func installed(_ tables: [String], on db: OpaquePointer) throws -> Bool {
         var statement: OpaquePointer?
-        let names = PushRelayJournal.tables.map { "'\($0)'" }.joined(separator: ",")
+        let names = tables.map { "'\($0)'" }.joined(separator: ",")
         let result = sqlite3_prepare_v2(db, "SELECT count(*) FROM main.sqlite_schema WHERE type='table' AND name IN (\(names))",
             -1, &statement, nil)
         guard result == SQLITE_OK, let statement else { throw JournalDatabaseError.storage(result) }
@@ -77,7 +97,7 @@ enum AuthorityJournalSchema {
         guard sqlite3_step(statement) == SQLITE_ROW else { throw JournalDatabaseError.incompatibleStore }
         switch Int(sqlite3_column_int64(statement, 0)) {
         case 0: return false
-        case PushRelayJournal.tables.count: return true
+        case tables.count: return true
         default: throw JournalDatabaseError.incompatibleStore
         }
     }

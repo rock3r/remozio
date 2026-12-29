@@ -210,6 +210,12 @@ public final class RetainedCommandCapture {
         return reply
     }
 
+    /// The kernel's identity of the process that asked.
+    var localRequester: LocalRequester { .init(userID: caller.requester.effectiveUID, auditSessionID: caller.auditSessionID) }
+
+    /// True only after the kernel reported the exit of the process that asked. It reads no storage.
+    func requesterExited() -> Bool { !closed && caller.observeRequesterExit() }
+
     /// Only the serialized owner supplies an outcome and identity from its retained request state.
     func sendTerminalOutcome(_ outcome: CommandTerminalOutcome, request: CommandAdmittedRequest) throws {
         guard !closed else { throw RetainedCommandCaptureError.closed }

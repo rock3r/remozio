@@ -43,7 +43,23 @@ struct PushRelayDisplay {
         case .unreachable: return String(localized: "Remozio cannot reach the relay. Check the address and your network.")
         case .invalidURL: return String(localized: "Enter an https address without a path, for example https://relay.example.com.")
         case .requestRefused: return String(localized: "The push relay refused a request. Check the relay address.")
+        case .accessRefused: return reply.hasAccessToken
+            ? String(localized: "Cloudflare Access refused the saved token. Enter a new one, or check the policy of the Access application.")
+            : String(localized: "Cloudflare Access protects this relay. Enter its service token.")
         }
+    }
+
+    var hasAccessToken: Bool { reply?.hasAccessToken == true }
+
+    /// The relay answers, but not yet through Access. Root repeats the question, so the sheet reads the status again.
+    var waitsForAccess: Bool { hasAccessToken && (reply?.status == .accessRefused || reply?.status == .ready && reply?.allowsPhones == false) }
+
+    /// What the sheet says about a saved token.
+    var accessStatus: String {
+        guard reply?.status == .ready else { return String(localized: "A service token is saved.") }
+        return reply?.allowsPhones == true
+            ? String(localized: "A service token is saved, and Cloudflare Access protects the relay.")
+            : String(localized: "A service token is saved, but Cloudflare Access does not protect the relay yet. A new Access application needs about half a minute.")
     }
 
     /// The command that allows this Mac, while the relay does not allow it yet.
@@ -59,13 +75,13 @@ struct PushRelaySettingsSection: View {
     @State private var checks = 0
     @State private var showingSheet = false
 
-    private struct Waiting: Equatable { let checking: Bool, checks: Int }
+    private struct Waiting: Equatable { let checking: Bool, access: Bool, checks: Int }
 
     var body: some View {
         PushRelaySettingsRow(display: display) { showingSheet = true }
             .task { send(.read) }
             .onAppActivation { if !showingSheet, !display.working, display.reply?.status != .checking { send(.read) } }
-            .task(id: Waiting(checking: display.reply?.status == .checking, checks: checks)) { await waitForAnswer() }
+            .task(id: Waiting(checking: display.reply?.status == .checking, access: showingSheet && display.waitsForAccess, checks: checks)) { await waitForAnswer() }
             .sheet(isPresented: $showingSheet, onDismiss: { url = display.endpoint ?? "" }) {
                 PushRelaySheet(display: display, url: $url, send: send) { showingSheet = false }
             }
@@ -73,7 +89,15 @@ struct PushRelaySettingsSection: View {
 
     /// Root answers a check before the relay does, so the view reads the status until it changes (#1306).
     private func waitForAnswer() async {
-        guard display.reply?.status == .checking else { return }
+        guard display.reply?.status == .checking else {
+            while showingSheet, display.waitsForAccess {
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                guard !display.working, let next = try? await PushRelaySettingsClient.forCurrentAccount().call(.read) else { continue }
+                guard !Task.isCancelled, !display.working else { return }
+                display.reply = next
+            }
+            return
+        }
         for _ in 0..<30 {
             do { try await Task.sleep(for: .seconds(1)) } catch { return }
             guard !display.working, let next = try? await PushRelaySettingsClient.forCurrentAccount().call(.read) else { continue }
@@ -122,8 +146,14 @@ struct PushRelaySheet: View {
     @Binding var url: String
     let send: (PushRelayControlRequest) -> Void
     let close: () -> Void
+    @State private var token = AccessTokenEntry()
+    @State private var confirmsRemoval = false
+    @State private var confirmsChange = false
 
     private var changed: Bool { !url.isEmpty && url != display.endpoint }
+
+    /// Another address also removes the token of the current relay.
+    private func save() { if display.hasAccessToken { confirmsChange = true } else { send(.set(url)) } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -133,7 +163,7 @@ struct PushRelaySheet: View {
                 TextField("Relay address", text: $url, prompt: Text(verbatim: "https://relay.example.com"))
                     .textContentType(.URL).textFieldStyle(.roundedBorder).labelsHidden()
                     .disabled(display.working || display.notSetUp)
-                    .onSubmit { if changed, !display.working { send(.set(url)) } }
+                    .onSubmit { if changed, !display.working { save() } }
                 Button("Check") { send(.check) }
                     .disabled(display.working || display.endpoint == nil || changed)
             }
@@ -150,19 +180,85 @@ struct PushRelaySheet: View {
                     }
                 }
             }
+            if display.endpoint != nil, !changed { PushRelayAccessSection(display: display, entry: $token, send: send) }
             HStack {
                 if display.endpoint != nil {
-                    Button("Remove Relay") { send(.clear) }.disabled(display.working)
+                    Button("Remove Relay") { if display.hasAccessToken { confirmsRemoval = true } else { send(.clear) } }
+                        .disabled(display.working)
+                        .confirmationDialog("Remove the relay and its service token?", isPresented: $confirmsRemoval) {
+                            Button("Remove Relay", role: .destructive) { send(.clear) }
+                        } message: { Text("Cloudflare does not show the Client Secret again. To use this relay later, you may need a new service token.") }
                 }
                 Spacer()
                 Button("Close", action: close).keyboardShortcut(.cancelAction)
-                Button("Save") { send(.set(url)) }
+                Button("Save", action: save)
                     .keyboardShortcut(.defaultAction).mainAction()
                     .disabled(display.working || display.notSetUp || !changed)
+                    .confirmationDialog("Change the relay and remove its service token?", isPresented: $confirmsChange) {
+                        Button("Change Relay", role: .destructive) { send(.set(url)) }
+                    } message: { Text("The saved service token belongs to the current relay. Cloudflare does not show the Client Secret again.") }
             }
         }
         .fixedSize(horizontal: false, vertical: true)
         .padding(24)
         .frame(width: 460)
+    }
+}
+
+/// What the owner types for the Access token. It stays until Root saved it, so a failed call does not lose it.
+struct AccessTokenEntry {
+    var clientID = "", clientSecret = ""
+    var replacing = false, invalid = false, sent = false
+    var isComplete: Bool { !clientID.isEmpty && !clientSecret.isEmpty }
+}
+
+struct PushRelayAccessSection: View {
+    let display: PushRelayDisplay
+    @Binding var entry: AccessTokenEntry
+    let send: (PushRelayControlRequest) -> Void
+    @State private var confirmsRemoval = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Cloudflare Access").font(.headline)
+            if display.hasAccessToken, !entry.replacing {
+                Text(display.accessStatus).foregroundStyle(.secondary)
+                HStack {
+                    Button("Replace Token…") { entry = .init(replacing: true) }
+                    Button("Remove Token") { confirmsRemoval = true }
+                        .confirmationDialog("Remove the service token?", isPresented: $confirmsRemoval) {
+                            Button("Remove Token", role: .destructive) { send(.removeAccess) }
+                        } message: { Text("Cloudflare does not show the Client Secret again. While Access protects the relay, notifications stop until you save a token.") }
+                }
+                .disabled(display.working)
+            } else {
+                Text("If you protect the relay with Cloudflare Access, enter a service token. Save it here before you turn on Access, or notifications stop in between.")
+                    .foregroundStyle(.secondary)
+                TextField("Client ID", text: $entry.clientID, prompt: Text("Client ID"))
+                    .textFieldStyle(.roundedBorder).labelsHidden()
+                SecureField("Client Secret", text: $entry.clientSecret, prompt: Text("Client Secret"))
+                    .textFieldStyle(.roundedBorder).labelsHidden()
+                if entry.invalid {
+                    Text("Paste only the two values, without the header names.").foregroundStyle(.orange)
+                }
+                HStack {
+                    Button("Save Token", action: save).disabled(display.working || !entry.isComplete)
+                    if entry.replacing { Button("Keep Saved Token") { entry = .init() } }
+                }
+            }
+        }
+        .onChange(of: display.working) { _, working in
+            guard !working, entry.sent else { return }
+            if display.failed || !display.hasAccessToken { entry.sent = false } else { entry = .init() }
+        }
+    }
+
+    private func save() {
+        guard let endpoint = display.endpoint else { return }
+        guard let token = try? PushRelayAccessToken(clientID: entry.clientID, clientSecret: entry.clientSecret) else {
+            entry.invalid = true; return
+        }
+        entry.invalid = false; entry.sent = true
+        send(.setAccess(token, endpoint: endpoint))
     }
 }

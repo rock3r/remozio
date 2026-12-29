@@ -94,6 +94,18 @@ An approved command that has started continues when its caller goes away. `--on-
 | Ctrl-C or `SIGTERM` | The command gets the signal | The same |
 | The caller goes away before the command starts | The command does not run | The same |
 
+**A request that still waits for an answer.** Root ends it within about one second after the process that asked has ended, and records `requesterExited`. The phone then shows that the program that asked ended. Only the exit of the `remozio` process counts, as the kernel reports it. A paused `remozio`, or a crashed agent that leaves its `remozio` running, does not end the request.
+
+Root also ends all waiting requests when the last phone is revoked, because nobody can answer them anymore.
+
+**Cancel on the Mac.** While a request waits, the Remozio menu in the menu bar shows it with the name of the program that asked and its age. **Cancel Request** ends it, and Root records `userCancelled`.
+
+- The menu shows only requests of the same user and the same login session. A request from an SSH session is on the phone, but not in the menu.
+- Root takes the user and the login session from the kernel, for the process that asked and for the app. A request of another session gets the same answer as an unknown one.
+- The menu never shows the command. The name comes from a path, so it is a hint and no proof. It is the same name that the phone shows.
+- The menu shows at most 20 requests and says how many more wait.
+- If an approval came first, the app says that the command may be running. Cancel never stops a command that has started.
+
 **Programs that wait for a key.** A shell at its prompt, `vim`, `less` or `top` would wait forever, because nobody can press a key anymore. With `continue`, Root therefore looks at the command's private terminal after the caller is gone:
 
 - **The program in front reads single keys** (canonical mode is off): Root sends it `SIGHUP`, as a closed terminal does. It sends the signal only after the same program stayed in this mode for 1 second, because a shell passes through the mode between two commands.
@@ -112,7 +124,15 @@ Root records the real result when the command ends, so the phone and History sho
 The output has nowhere to go after the caller is gone:
 
 - **Terminal mode:** Root reads the output and drops it. When the terminal closes, the command can also get an end of input.
-- **Pipes:** the command writes directly into the caller's pipe. When nobody reads that pipe, the next write fails, and that ends most programs. Issue [#1439](https://github.com/rock3r/remozio/issues/1439) tracks this. Output to a file continues.
+- **Pipes and sockets:** a [small helper](macos-command-monitor.md#output-helper) copies the output to the caller. When the caller is gone, the helper drops the output. The caller is gone when the command line has ended, or when its parent has ended since the command line started.
+- **Files:** the command writes to them directly, and this continues.
+
+When only the reader closes, and the command line and its parent are still there, the command ends with `SIGPIPE`, as usual. So `remozio run yes | head -1` ends. It can take one second longer, because a crashed caller closes its pipe a moment before it is gone.
+
+This has two limits:
+
+- An agent that is still there, but closed its end of the pipe, does not count as gone. The command ends at its next write.
+- When a shell between the agent and the command line stays alive after the agent crashed, the command line still has its parent. The command then also ends at its next write.
 
 ## Cooperative local stop
 
