@@ -169,7 +169,7 @@ struct PermissionGuideCard: View {
                 GuideStep(number: 3, title: "Choose Remozio", hint: "Not there? Click Choose App… and find it in the Applications folder.") { AppRow() }
                 GuideStep(number: 4, title: "Click Bypass System Protections",
                     hint: "This turns on Full Disk Access. Remozio needs it to remove its own files. Choose Folders is not enough.")
-                GuideStep(number: 5, title: "Go back to Remozio", hint: "If macOS asks, let it quit and reopen Remozio. Then choose Uninstall again.")
+                GuideStep(number: 5, title: "Quit and reopen Remozio", hint: "macOS can offer to do this for you. Then choose Uninstall again.")
             } else {
                 GuideStep(number: 1, title: "Turn on this switch", hint: "Not in the list? Add Remozio from the Applications folder.") { SwitchRow() }
                 GuideStep(number: 2, title: "Confirm Full Disk Access", hint: "macOS warns you first. Access to single folders is not enough.")
