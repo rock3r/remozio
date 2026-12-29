@@ -351,10 +351,10 @@ final class PhoneRelayConnectorTests: XCTestCase, @unchecked Sendable {
 
     func testTheLogSaysWhyAPhoneDidNotReachTheListener() async throws {
         try await withRelay { mac, relay, _ in
-            mac.state.withLock { $0.refusals = [.failed] }
+            mac.state.withLock { $0.refusals = [.refused(status: 429, retryAfterSeconds: nil)] }
             _ = try relay.phoneArrives()
             try await until { mac.state.withLock { $0.events.count == 2 } }
-            guard case .phoneFailed(.relay, _) = mac.state.withLock({ $0.events[1] }) else { return XCTFail("wrong reason") }
+            guard case .phoneFailed(.relay, status: 429, _) = mac.state.withLock({ $0.events[1] }) else { return XCTFail("wrong reason") }
         }
     }
 

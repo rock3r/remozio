@@ -145,9 +145,8 @@ actor PhoneRelayConnector {
         heard = .now
         if text == "pong" { return }
         guard let connection = PhoneRelayProtocol.openedConnection(text) else { throw Ended.unexpectedMessage }
-        guard connections[connection] == nil, connections.count < PhoneRelayProtocol.maximumConnections else {
-            log(.phoneFailed(.limit, milliseconds: 0)); return
-        }
+        guard connections[connection] == nil else { return log(.phoneFailed(.duplicate, milliseconds: 0)) }
+        guard connections.count < PhoneRelayProtocol.maximumConnections else { return log(.phoneFailed(.limit, milliseconds: 0)) }
         connections[connection] = Task {
             await self.serve(connection, endpoint: endpoint)
             connections[connection] = nil
@@ -156,13 +155,16 @@ actor PhoneRelayConnector {
 
     private func serve(_ connection: Data, endpoint: PushRelayEndpoint) async {
         let asked = ContinuousClock.now
-        func failed(_ reason: PhoneRelayEvent.PhoneFailure) {
-            log(.phoneFailed(Task.isCancelled ? .stopped : reason, milliseconds: asked.millisecondsSince))
+        func failed(_ reason: PhoneRelayEvent.PhoneFailure, status: Int? = nil) {
+            log(.phoneFailed(Task.isCancelled ? .stopped : reason, status: status, milliseconds: asked.millisecondsSince))
         }
         guard let port = port.value.flatMap(NWEndpoint.Port.init(rawValue:)) else { return failed(.listener) }
         guard let upgrade = try? await sign(connection) else { return failed(.signature) }
         guard upgrade.endpoint == endpoint, !Task.isCancelled else { return failed(.changed) }
-        guard let relay = try? await open(upgrade.urlRequest, upgrade.subprotocol) else { return failed(.relay) }
+        let relay: any PhoneRelaySocket
+        do { relay = try await open(upgrade.urlRequest, upgrade.subprotocol) }
+        catch PhoneRelaySocketError.refused(let status, _) { return failed(.relay, status: status) }
+        catch { return failed(.relay) }
         let local = NetworkByteChannel(connection: NWConnection(host: .ipv4(.loopback), port: port, using: .tcp), admission: { _ in true })
         do { try await local.start(timeoutMilliseconds: 5000) } catch { relay.close(); return failed(.listener) }
         let joined = ContinuousClock.now
