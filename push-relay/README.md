@@ -6,7 +6,7 @@ Each person who uses Remozio runs their own relay. No public build of Remozio po
 
 The same Worker can also pass encrypted data between the phone and the Mac when they are not on the same network. This part is optional. See [Use the phone on another network](#use-the-phone-on-another-network).
 
-Status: the Mac app does not use the relay yet. That change follows in issue #1185. Until then, steps 3 and 4 below describe the planned Mac settings.
+Status: the Mac app and the Android app use the relay for push notifications.
 
 ## What the relay does
 
@@ -107,7 +107,7 @@ In the Android app, open **Settings > Notifications** and import the `google-ser
 
 ## Use the phone on another network
 
-Status: nobody can use this yet. The Mac can send the Access token and keeps a connection to the relay, but the phone app does not connect. That change follows in issue #1419.
+Status: the Mac app and the Android app both support this, but nobody has tried it yet with a real Mac, a real phone and a deployed relay. That test is the last step of issue #1419.
 
 The phone and the Mac keep their own encrypted connection, and the relay only passes its data. The relay cannot read a request and cannot approve one.
 
@@ -118,6 +118,7 @@ This part works only behind [Cloudflare Access](https://developers.cloudflare.co
 3. Create a self-hosted Access application for the relay's exact address, for example `remozio-push-relay.<your-subdomain>.workers.dev`. Use an address and not the Worker itself, because Access for a whole Worker refuses WebSocket connections.
 4. Give it one policy with the action **Service Auth** that includes this token.
 5. Wait until the Mac's settings say that Cloudflare Access protects the relay.
+6. Open Remozio on the phone once while it is on the same network as the Mac. The Mac then gives the phone its access to the relay.
 
 A new Access application needs about half a minute until it works everywhere. During this time, some requests can still pass without the token, so do not trust one single check. The Mac asks every 10 seconds for two minutes, and then every 10 minutes. **Check** in the settings starts this again.
 
