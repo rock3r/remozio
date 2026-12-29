@@ -6,6 +6,9 @@ public enum SetupPairingPolicy: Equatable, Sendable {
     case disabled
     case v2WithDecisionProof(usesLAN: Bool)
 
+    /// Every new installation gets this policy.
+    static let installed = Self.v2WithDecisionProof(usesLAN: true)
+
     // An absent field preserves the original format. False explicitly selects enabled loopback.
     var enabledLAN: CBORValue? {
         switch self {

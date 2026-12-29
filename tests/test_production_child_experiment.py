@@ -45,7 +45,8 @@ class ProductionChildPreparationTests(unittest.TestCase):
             sources = {name: [root / (name + ".c")] for name in EXPERIMENT.SOURCES}
             inputs = {name + ".c": b"reviewed" for name in EXPERIMENT.SOURCES}
             inputs.update({"owner-controls.c": b"reviewed", "CommandAccountCredentials.c": b"reviewed",
-                           "CommandChildSpecification.c": b"reviewed", "include/witness.h": b"reviewed"})
+                           "CommandChildSpecification.c": b"reviewed", "output-helper.c": b"reviewed",
+                           "CommandOutputRelay.c": b"reviewed", "include/witness.h": b"reviewed"})
             original = root / "probe.c"
             original.write_bytes(b"reviewed")
             compiled = []
@@ -69,7 +70,7 @@ class ProductionChildPreparationTests(unittest.TestCase):
                 elif "--descriptor-controls" in command:
                     value = {"schemaVersion": 1, "descriptorControls": 3, "privilegedControlsRun": False}
                 elif "--inspect" in command and command[-1] != str(2**32 - 1):
-                    value = {"schemaVersion": 1, "codecControls": 8, "privilegedControlsRun": False}
+                    value = {"schemaVersion": 1, "codecControls": 8, "outputHelperControls": 2, "privilegedControlsRun": False}
                 else:
                     return subprocess.CompletedProcess(command, 77 if "--privileged-controls" in command else 64, "", "")
                 return subprocess.CompletedProcess(command, 0, json.dumps(value), "")

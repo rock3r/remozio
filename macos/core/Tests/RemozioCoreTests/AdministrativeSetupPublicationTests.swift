@@ -28,7 +28,7 @@ final class AdministrativeSetupPublicationTests: XCTestCase {
             .init(role: .setupController, teamID: "ABCDEFGHIJ", identifier: "dev.sebastiano.remozio.macos.setup-controller", installedGeneration: 1,
                 minimumGeneration: 1, codeDirectoryHash: Data(repeating: 2, count: 20), active: true)])
         return try .init(machineDirectory: "/Library/Remozio/Machine", macID: Data(repeating: 1, count: 16),
-            installationID: Data(repeating: 2, count: 16), releaseDigest: Data(repeating: release, count: 32), codePolicy: policy)
+            installationID: Data(repeating: 2, count: 16), releaseDigest: Data(repeating: release, count: 32), codePolicy: policy, pairingPolicy: .disabled)
     }
     private func metadata(_ file: URL) throws -> stat {
         var value = stat(); guard lstat(file.path, &value) == 0 else { throw JournalLeaseError.system(errno) }; return value

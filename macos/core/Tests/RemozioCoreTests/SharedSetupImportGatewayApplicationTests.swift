@@ -69,7 +69,7 @@ final class SharedSetupImportGatewayApplicationTests: XCTestCase, @unchecked Sen
             try journal.begin(initial); _ = try journal.advance(initial, to: .runtimePublished); try journal.close()
             try core.machine.close()
             return try .init(openMachine: { try f.open() }, expectedReleaseDigest: f.release,
-                resume: { _, _ in throw Interrupted() }, accountCodePolicy: f.policy,
+                resume: { _, _ in throw Interrupted() }, accountCodePolicy: f.policy, pairingPolicy: .disabled,
                 lookupAccount: { uid in guard uid == f.identity.uid else { throw AdministrativeSetupError.wrongAccount }; return f.identity }, importedGatewayOperation: importedRuntime)
         }
     }

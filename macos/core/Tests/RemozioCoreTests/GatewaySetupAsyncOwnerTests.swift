@@ -67,7 +67,7 @@ final class GatewaySetupAsyncOwnerTests: XCTestCase, @unchecked Sendable {
             let backend = Backend(f); self.backend = backend
             let identity = f.runtime.f.identity, opens = Counter(); machineOpens = opens
             owner = try .init(openMachine: { opens.value.withLock { $0 += 1 }; return try f.runtime.f.open() }, expectedReleaseDigest: f.runtime.f.release,
-                resume: { _, _ in throw Interrupted() }, accountCodePolicy: f.runtime.f.policy,
+                resume: { _, _ in throw Interrupted() }, accountCodePolicy: f.runtime.f.policy, pairingPolicy: .disabled,
                 lookupAccount: { uid in guard uid == identity.uid else { throw AdministrativeSetupError.wrongAccount }; return identity },
                 activationOperations: .init(prepare: { _, _, _, _, _, _ in throw Interrupted() },
                     validate: { _, _, _, _, _, _ in throw Interrupted() },

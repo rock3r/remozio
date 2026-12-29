@@ -454,7 +454,7 @@ final class SetupOrdinaryRunTests: XCTestCase {
         func openOwner(verifyHost: @escaping (InstallationInventory) throws -> Void = { _ in },
                        makeHostCheck: (() -> SetupAccountOwner.RuntimeHostCheck)? = nil) throws -> SetupAccountOwner {
             try .init(openMachine: { try self.account.open() }, expectedReleaseDigest: account.release,
-                resume: { try self.account.resumeStores($0, $1) }, verifyHost: verifyHost, accountCodePolicy: account.policy,
+                resume: { try self.account.resumeStores($0, $1) }, verifyHost: verifyHost, accountCodePolicy: account.policy, pairingPolicy: .disabled,
                 lookupAccount: { uid in
                     guard uid == self.account.identity.uid else { throw AdministrativeSetupError.wrongAccount }
                     return self.account.identity

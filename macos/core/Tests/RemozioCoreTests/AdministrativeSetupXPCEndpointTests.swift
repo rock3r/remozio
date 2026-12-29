@@ -264,7 +264,7 @@ final class AdministrativeSetupXPCEndpointTests: XCTestCase {
                 resume: { machine, expected in
                     XCTAssertEqual(authorizations, 1); executions += 1
                     return try self.resume(root, machine: machine, expected: expected)
-                })
+                }, pairingPolicy: .disabled)
             defer { try? owner.close() }
             let endpoint = AdministrativeSetupXPCEndpoint(owner: owner, verify: { getuid() }, authorize: { _ in authorizations += 1 }, invalidate: {})
             XCTAssertEqual(hello(endpoint), 1)
@@ -275,7 +275,7 @@ final class AdministrativeSetupXPCEndpointTests: XCTestCase {
             XCTAssertTrue(try XCTUnwrap(reader.initialization(accountID: account)).complete)
             try reader.close(); try owner.close()
             let restarted = try SetupAccountOwner(openMachine: { try self.store(root) }, expectedReleaseDigest: inventory.releaseDigest,
-                resume: { _, _ in XCTFail("Progress does not resume storage"); throw Interrupted() })
+                resume: { _, _ in XCTFail("Progress does not resume storage"); throw Interrupted() }, pairingPolicy: .disabled)
             defer { try? restarted.close() }
             XCTAssertEqual(try restarted.progress(accountID: account, callerUID: getuid())?.complete, true)
             try requireReleasedAccountLeases(root)
@@ -367,7 +367,7 @@ final class AdministrativeSetupXPCEndpointTests: XCTestCase {
     func testPublicOwnerAndEndpointRejectOrdinaryUserBeforeAccessingResources() throws {
         try fixture { root in
             XCTAssertThrowsError(try SetupAccountOwner.open(machineDirectory: root.path + "/not-created", macID: mac,
-                expectedReleaseDigest: Data(repeating: 8, count: 32))) { XCTAssertEqual($0 as? JournalLeaseError, .rootRequired) }
+                expectedReleaseDigest: Data(repeating: 8, count: 32), pairingPolicy: .disabled)) { XCTAssertEqual($0 as? JournalLeaseError, .rootRequired) }
             let machine = try store(root, initialize: true), inventory = try inventory(machine)
             let owner = try owner(root, machine: machine, release: inventory.releaseDigest); defer { try? owner.close() }
             let connection = NSXPCConnection(machServiceName: "dev.remozio.not.registered")

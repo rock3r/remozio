@@ -91,12 +91,14 @@ public final class SetupAccountOwner: @unchecked Sendable {
     private var closing = false
     private var closed = false
 
-    public static func open(machineDirectory: String, macID: Data, expectedReleaseDigest: Data) throws -> SetupAccountOwner {
+    public static func open(machineDirectory: String, macID: Data, expectedReleaseDigest: Data,
+                            pairingPolicy: SetupPairingPolicy) throws -> SetupAccountOwner {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         let activity = try ReleaseActivityBarrier.open(machineDirectory: machineDirectory)
         return try .init(openMachine: { try PreparationIntentStore.open(directoryPath: machineDirectory, macID: macID) },
             expectedReleaseDigest: expectedReleaseDigest,
-            resume: { try AuthorityAccountInitialization.resume(machine: $0, expected: $1) }, releaseActivity: activity,
+            resume: { try AuthorityAccountInitialization.resume(machine: $0, expected: $1) }, pairingPolicy: pairingPolicy,
+            releaseActivity: activity,
             gatewayJournalOperation: .native(machineDirectory: machineDirectory, macID: macID),
             gatewayActivationOperation: .native(machineDirectory: machineDirectory, macID: macID),
             gatewaySettingsOperation: .native(machineDirectory: machineDirectory, macID: macID),
@@ -106,7 +108,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
     convenience init(openMachine: @escaping () throws -> PreparationIntentStore, expectedReleaseDigest: Data,
          resume: @escaping (PreparationIntentStore, AuthorityInitializationIntent) throws -> AuthorityInitializationIntent,
          verifyHost: @escaping (InstallationInventory) throws -> Void = { _ in },
-         accountCodePolicy: AuthorityCodePolicy? = nil, pairingPolicy: SetupPairingPolicy = .disabled,
+         accountCodePolicy: AuthorityCodePolicy? = nil, pairingPolicy: SetupPairingPolicy,
          lookupAccount: @escaping (uid_t) throws -> LocalAccountIdentity = LocalAccountDirectory.lookup,
          prepareAccount: @escaping (PreparationIntentStore, AccountPreparationIntent, () throws -> Void, () throws -> Void) throws -> AccountPreparationIntent = {
              try AccountPreparationController.resume(machine: $0, expected: $1, verifyCurrent: $2, verifyBoundary: $3)

@@ -62,7 +62,7 @@ final class RuntimeActivationOwnerTests: XCTestCase {
                    activation: RuntimeActivationOperations? = nil,
                    makeHostCheck: (() -> SetupAccountOwner.RuntimeHostCheck)? = nil) throws -> SetupAccountOwner {
             try .init(openMachine: open ?? { try self.f.f.open() }, expectedReleaseDigest: f.f.release,
-                resume: { _, _ in throw Interrupted() }, accountCodePolicy: f.f.policy,
+                resume: { _, _ in throw Interrupted() }, accountCodePolicy: f.f.policy, pairingPolicy: .disabled,
                 lookupAccount: { uid in
                     guard uid == self.f.f.identity.uid else { throw AdministrativeSetupError.wrongAccount }; return self.f.f.identity
                 }, activationOperations: activation ?? operations, releaseActivity: activity, makeRuntimeHostCheck: makeHostCheck)
