@@ -27,7 +27,7 @@ struct UninstallRemovalExecution {
         willStage(.effectIntent)
         try journal.retainIntent(for: plan, at: index, verify: verify)
         try verify()
-        try stopRestartedJobs(plan, before: index)
+        try repeatEffectsUndoneByRestart(plan, before: index)
         willStage(.effectInspect)
         if try inspect(effect, position.hasIntent) == .exact {
             willStage(.effectPerform)
@@ -47,11 +47,20 @@ struct UninstallRemovalExecution {
         return .advanced(index)
     }
 
-    /// At startup macOS loads every job whose plist still exists. A Mac that restarts during the uninstall
-    /// therefore runs jobs that this plan already stopped. Stop them again before any later effect.
-    private func stopRestartedJobs(_ plan: UninstallRemovalPlan, before index: Int) throws {
+    /// At startup macOS loads every job whose plist still exists, which can also create the user domain of its account.
+    /// A Mac that restarts during the uninstall therefore undoes these completed effects. Repeat them before any later
+    /// effect. A retry can find the job already stopped, so each target is looked at on its own.
+    private func repeatEffectsUndoneByRestart(_ plan: UninstallRemovalPlan, before index: Int) throws {
         for effect in plan.effects[..<index] {
-            guard case .stopJob = effect, try inspect(effect, true) == .exact else { continue }
+            switch effect {
+            case .stopJob: break
+            case .retireDomain(let account):
+                // Without the user, macOS cannot start anything in this domain, and the domain cannot be retired.
+                guard let deletion = plan.effects.firstIndex(of: .deleteUser(account)), deletion >= index,
+                      try inspect(.deleteUser(account), true) == .exact else { continue }
+            default: continue
+            }
+            guard try inspect(effect, true) == .exact else { continue }
             try verify()
             try requirePermission()
             try perform(effect, true)

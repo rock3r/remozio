@@ -178,6 +178,30 @@ final class UninstallRemovalJournalTests: XCTestCase {
         }
     }
 
+    func testAUserDomainCreatedAgainByARestartIsRetiredWhileItsUserExists() throws {
+        let (f, journal, plan) = try fixture()
+        try withExtendedLifetime(f) {
+            let account = plan.preview.dedicatedAccounts[0]
+            try journal.retain(plan, verify: {})
+            for index in 0..<2 {
+                try journal.retainIntent(for: plan, at: index, verify: {})
+                try journal.retainCompletion(for: plan, at: index, verify: {})
+            }
+            var present: [UninstallRemovalPlan.Effect] = [.retireDomain(account), .deleteUser(account), .deleteGroup(account)]
+            var performed: [UninstallRemovalPlan.Effect] = []
+            let worker = UninstallRemovalExecution(journal: journal, verify: {}, requirePermission: {},
+                inspect: { effect, _ in present.contains(effect) ? .exact : .absent },
+                perform: { effect, _ in performed.append(effect); present.removeAll { $0 == effect } })
+            XCTAssertEqual(try worker.advance(plan), .advanced(2))
+            XCTAssertEqual(performed, [.retireDomain(account), .deleteUser(account)])
+            // The user is gone, so a domain that is still listed must not block the last steps.
+            performed = []
+            present.append(.retireDomain(account))
+            XCTAssertEqual(try worker.advance(plan), .advanced(3))
+            XCTAssertEqual(performed, [.deleteGroup(account)])
+        }
+    }
+
     func testRetryRemovesRetainedGroupWhenTheUserIsAlreadyAbsent() throws {
         try retryPartialAccount(missing: .user, retained: .group)
     }
