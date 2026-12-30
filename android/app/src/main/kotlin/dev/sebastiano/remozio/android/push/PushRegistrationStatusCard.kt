@@ -76,7 +76,8 @@ internal fun PushRegistrationStatusCard() {
                             else -> labels.getValue(mac.recordID)
                         }
                         Text(stringResource(label))
-                        if (label == R.string.registration_proof_committed || label == R.string.registration_mapping_observed) {
+                        // The Mac decides whether it can send. The status here can be older than what the Mac knows.
+                        if (!mac.setupIncomplete && generation != null && revision != null) {
                             PushTestRow(mac.label, tests[mac.recordID]) { app.testPush(mac.recordID) }
                         }
                     }
