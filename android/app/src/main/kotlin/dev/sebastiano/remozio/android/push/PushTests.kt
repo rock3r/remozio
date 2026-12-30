@@ -16,6 +16,8 @@ internal sealed interface PushTest {
     data object Sent : PushTest
     data class Arrived(val afterMillis: Long, val shown: LocalNotificationResult) : PushTest
     enum class Failed : PushTest {
+        /** The phone could not read its pairings. */
+        NOT_STARTED,
         /** The Mac did not answer. */
         UNREACHABLE,
         /** The Mac has no relay, or it cannot send to this phone yet. */
@@ -50,7 +52,10 @@ internal class PushTests(
 
     /** Returns when the test has its result. A test that still runs for this Mac makes this call do nothing. */
     suspend fun run(recordID: CborValue.Bytes) {
-        val tag = tag(recordID) ?: return
+        val tag = try { tag(recordID) } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) {
+            synchronized(this) { if (states.value[recordID]?.running != true) states.update { it + (recordID to PushTest.Failed.NOT_STARTED) } }
+            return
+        } ?: return
         // The push can arrive before the Mac's answer, so the phone knows the identifier first.
         val identifier = newIdentifier()
         val entry = Entry(CborValue.Bytes(identifier), tag, clock())

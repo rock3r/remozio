@@ -119,6 +119,7 @@ private fun pushTestText(test: PushTest): String = when (test) {
         if (test.shown == LocalNotificationResult.SUBMITTED) pluralStringResource(R.plurals.push_test_arrived, seconds, seconds)
         else stringResource(R.string.push_test_blocked)
     }
+    PushTest.Failed.NOT_STARTED -> stringResource(R.string.push_test_not_started)
     PushTest.Failed.UNREACHABLE -> stringResource(R.string.push_test_unreachable)
     PushTest.Failed.NOT_READY -> stringResource(R.string.push_test_not_ready)
     PushTest.Failed.TOO_SOON -> stringResource(R.string.push_test_too_soon)

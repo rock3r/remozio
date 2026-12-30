@@ -61,7 +61,7 @@ class MacTestNotificationTest {
             ui.runOnIdle { state = step }
             ui.onNodeWithText(text(label)).assertExists(); button.assertIsNotEnabled()
         }
-        for ((step, label) in listOf(PushTest.Failed.UNREACHABLE to R.string.push_test_unreachable,
+        for ((step, label) in listOf(PushTest.Failed.NOT_STARTED to R.string.push_test_not_started, PushTest.Failed.UNREACHABLE to R.string.push_test_unreachable,
             PushTest.Failed.NOT_READY to R.string.push_test_not_ready, PushTest.Failed.TOO_SOON to R.string.push_test_too_soon,
             PushTest.Failed.NOT_ARRIVED to R.string.push_test_not_arrived,
             PushTest.Arrived(900, LocalNotificationResult.BLOCKED) to R.string.push_test_blocked)) {

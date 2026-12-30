@@ -77,6 +77,16 @@ class PushTestsTest {
         assertEquals(0, shown)
     }
 
+    @Test fun aFailedReadOfThePairingsEndsTheTestAndNotTheApp() = runTest {
+        var broken = true
+        val tests = PushTests({ _, identifier -> asked += identifier; PhonePushRegistrationOutcome.TEST_LIMITED },
+            { if (broken) throw IOException("storage") else tag }, { showResult }, { ByteArray(32) }, { currentTime })
+        tests.run(mac)
+        assertEquals(PushTest.Failed.NOT_STARTED, tests.status.value[mac]); assertTrue(asked.isEmpty())
+        broken = false; tests.run(mac)
+        assertEquals(PushTest.Failed.TOO_SOON, tests.status.value[mac])
+    }
+
     @Test fun aBlockedNotificationIsNotASuccess() = runTest {
         showResult = LocalNotificationResult.BLOCKED
         val tests = tests(); launch { tests.run(mac) }; runCurrent()
