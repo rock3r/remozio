@@ -162,9 +162,19 @@ struct PermissionGuideCard: View {
             GuideStep(number: 1, title: "Scroll down to the background apps", hint: "They are below the apps that open at login.")
             GuideStep(number: 2, title: "Turn on this switch", hint: "macOS can ask for your password.") { SwitchRow() }
         case .fullDiskAccess:
-            GuideStep(number: 1, title: "Turn on this switch", hint: "Not in the list? Add Remozio from the Applications folder.") { SwitchRow() }
-            GuideStep(number: 2, title: "Confirm Full Disk Access", hint: "macOS warns you first. Access to single folders is not enough.")
-            GuideStep(number: 3, title: "Quit and reopen Remozio", hint: "Then choose Uninstall again.")
+            if #available(macOS 27.3, *) {
+                // The link to this page stops at the list of permissions, seen on macOS 27.3.1.
+                GuideStep(number: 1, title: "Click Full Disk Access", hint: "It is in the Privacy & Security list.") { PageRow() }
+                GuideStep(number: 2, title: "Click + below the list", hint: "Is Remozio in the list? Then turn on its switch.") { AddRow() }
+                GuideStep(number: 3, title: "Choose Remozio", hint: "Not there? Click Choose App… and find it in the Applications folder.") { AppRow() }
+                GuideStep(number: 4, title: "Click Bypass System Protections",
+                    hint: "This turns on Full Disk Access. Remozio needs it to remove its own files. Choose Folders is not enough.")
+                GuideStep(number: 5, title: "Quit and reopen Remozio", hint: "macOS can offer to do this for you. Then choose Uninstall again.")
+            } else {
+                GuideStep(number: 1, title: "Turn on this switch", hint: "Not in the list? Add Remozio from the Applications folder.") { SwitchRow() }
+                GuideStep(number: 2, title: "Confirm Full Disk Access", hint: "macOS warns you first. Access to single folders is not enough.")
+                GuideStep(number: 3, title: "Quit and reopen Remozio", hint: "Then choose Uninstall again.")
+            }
         }
     }
 }
@@ -194,6 +204,55 @@ private struct GuideStep<Sample: View>: View {
 private extension GuideStep where Sample == EmptyView {
     init(number: Int, title: LocalizedStringKey, hint: LocalizedStringKey? = nil) {
         self.init(number: number, title: title, hint: hint) { EmptyView() }
+    }
+}
+
+/// The row that opens the page. The title of the step already names it.
+private struct PageRow: View {
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "externaldrive.fill").font(.caption).foregroundStyle(.white)
+                .frame(width: 24, height: 24).background(.gray, in: .rect(cornerRadius: 6))
+            Text("Full Disk Access").font(.callout)
+            Spacer(minLength: 0)
+            Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.tint)
+        }
+        .padding(8)
+        .background(.quinary, in: .rect(cornerRadius: 10))
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+/// The buttons below the list. The title of the step already says "+".
+private struct AddRow: View {
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "plus").foregroundStyle(.tint).frame(width: 22, height: 22)
+                .overlay { RoundedRectangle(cornerRadius: 6).stroke(.tint, lineWidth: 2) }
+            Image(systemName: "minus").foregroundStyle(.tertiary)
+            Spacer(minLength: 0)
+        }
+        .padding(8)
+        .background(.quinary, in: .rect(cornerRadius: 10))
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+/// The entry of Remozio in the menu of the + button.
+private struct AppRow: View {
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 24, height: 24)
+            Text(verbatim: "Remozio").font(.callout)
+            Spacer(minLength: 0)
+            Image(systemName: "cursorarrow.click").foregroundStyle(.tint)
+        }
+        .padding(8)
+        .background(.quinary, in: .rect(cornerRadius: 10))
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 

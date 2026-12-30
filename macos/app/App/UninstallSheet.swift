@@ -91,11 +91,11 @@ struct UninstallSheet: View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Uninstall Remozio").sheetTitle()
             if controls.removing {
-                ProgressView(controls.status == .removalCommitted ? "Removing files…" : "Stopping Remozio…")
-            } else if controls.busy {
-                ProgressView("Checking if Remozio can be removed…")
+                progress(controls.status == .removalCommitted ? "Removing files…" : "Stopping Remozio…")
             } else if let failure = controls.failure {
                 Label(failureText(failure), systemImage: "exclamationmark.triangle")
+            } else if controls.busy {
+                progress("Checking if Remozio can be removed…")
             } else if controls.status == .retry {
                 Text("Remozio is busy. Try again.")
             } else if controls.status == .recoveryRequired || controls.status == .cancelOnly || controls.removalResult == .unconfirmed {
@@ -106,16 +106,21 @@ struct UninstallSheet: View {
             HStack {
                 if controls.failure == .fullDiskAccessDenied {
                     Button("Open Privacy Settings") {
-                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles") {
                             openURL(url)
                             PermissionGuide.shared.show(.fullDiskAccess) { controls.canStart }
                         }
                     }
                 } else if controls.failure != nil || controls.status == .retry {
-                    Button("Try Again") { Task { await controls.refresh() } }
+                    Button("Try Again") { Task { await controls.refresh() } }.disabled(controls.busy)
                 }
                 Spacer()
+                // The message of the last check stays while the next one runs, so its buttons stay too.
+                if controls.busy, controls.failure != nil {
+                    ProgressView().controlSize(.small).accessibilityLabel("Checking if Remozio can be removed…")
+                }
                 Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                    .disabled(!controls.canCancel)
                 Button("Uninstall", role: .destructive) {
                     UninstallUI.log.notice("uninstall_ui event=sheet_confirm")
                     Task { await controls.uninstall() }
@@ -123,11 +128,10 @@ struct UninstallSheet: View {
                 .accessibilityIdentifier(UninstallUI.confirmButton)
                 .disabled(!controls.canStart)
             }
-            .disabled(controls.busy)
         }
         .padding(24)
         .frame(minWidth: 420, idealWidth: 480)
-        .interactiveDismissDisabled(controls.removing)
+        .interactiveDismissDisabled(!controls.canCancel)
         .task { await controls.refresh() }
         .onAppActivation {
             // Only Full Disk Access changes outside the app. Another failure stays until the user tries again.
@@ -138,6 +142,15 @@ struct UninstallSheet: View {
             controls.close()
             PermissionGuide.shared.close(.fullDiskAccess)
         }
+    }
+
+    /// As tall as two lines of text, so the sheet keeps its size when the check ends.
+    private func progress(_ title: LocalizedStringKey) -> some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small).accessibilityHidden(true)
+            Text(title).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, minHeight: 32)
     }
 
     private func failureText(_ error: SetupUninstallReplyError) -> LocalizedStringKey {

@@ -13,6 +13,7 @@ public final class MacUninstallControls {
     public private(set) var failure: SetupUninstallReplyError?
     public private(set) var busy = false
     public private(set) var removing = false
+    private var confirmed = false
     public private(set) var removalResult: RemovalResult?
     @ObservationIgnored private var current: MacSetupRecoveryChannel?
     @ObservationIgnored private var closed = false
@@ -39,15 +40,20 @@ public final class MacUninstallControls {
         !busy && !closed && failure == nil && (status == .inactive || status == .activityTimedOut)
     }
 
+    /// A check changes nothing, so it can always be left. After the user confirms, only a failure ends the attempt.
+    public var canCancel: Bool { !removing && !confirmed }
+
+    /// Keeps the last failure until the new answer is here.
     public func refresh() async {
         guard !busy, !closed, removalResult == nil else { return }
         busy = true
-        failure = nil
         defer { busy = false }
         do {
             let channel = try await connection()
             let observation = try await channel.uninstallStatus()
+            guard !closed else { return await disconnect() }
             status = observation
+            failure = nil
             if observation == .admissionClosed || observation == .activityQuiesced || observation == .removalCommitted {
                 try await finishOperation(on: channel)
             } else {
@@ -59,9 +65,10 @@ public final class MacUninstallControls {
     public func uninstall() async {
         guard canStart else { return }
         busy = true
+        confirmed = true
         failure = nil
         removalResult = nil
-        defer { busy = false }
+        defer { busy = false; confirmed = false }
         do {
             // Recheck the authenticated service before showing an authorization prompt.
             let preflight = try await connection()

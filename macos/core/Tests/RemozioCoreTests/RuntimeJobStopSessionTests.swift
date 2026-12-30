@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import RemozioProtocol
 import XCTest
 @testable import RemozioCore
 
@@ -75,6 +76,42 @@ final class RuntimeJobStopSessionTests: XCTestCase {
         try session.requireRemoved()
         XCTAssertEqual(pauses, 2)
         XCTAssertEqual(captures, 1)
+        XCTAssertEqual(stops, 1)
+    }
+
+    func testUninstallLooksAgainWhenLaunchdStillNamesTheProcessThatJustEnded() throws {
+        let witness = Witness(100)
+        var registered = true, stops = 0, captures = 0
+        let session = RuntimeJobStopSession(verifyCurrent: {}, inspect: { registered ? .matching(100) : .absent },
+            capture: { _ in
+                captures += 1
+                if witness.exited { throw CommandAncestryObservation.Unavailable(reason: .exited) }
+                return witness
+            }, bootout: { stops += 1; witness.exited = true })
+
+        try UninstallNativeJobEffects.waitForStop(request: { try session.poll() == .registrationRemoved },
+            observe: { try session.observeRemoval() == .registrationRemoved }, pause: { registered = false })
+
+        try session.requireRemoved()
+        XCTAssertEqual(captures, 2)
+        XCTAssertEqual(stops, 1)
+    }
+
+    func testAnEndedProcessStillFailsTheStopBeforeTheRemovalRequestAndForOtherReasons() {
+        var reason = AncestryReason.exited, witnessed = false, stops = 0
+        func session() -> RuntimeJobStopSession {
+            let witness = Witness(100)
+            witness.exited = true
+            return .init(verifyCurrent: {}, inspect: { .matching(100) }, capture: { _ in
+                if witnessed, stops == 0 { return witness }
+                throw CommandAncestryObservation.Unavailable(reason: reason)
+            }, bootout: { stops += 1 })
+        }
+        XCTAssertThrowsError(try session().poll())
+        XCTAssertEqual(stops, 0)
+        witnessed = true
+        reason = .permission
+        XCTAssertThrowsError(try session().poll())
         XCTAssertEqual(stops, 1)
     }
 

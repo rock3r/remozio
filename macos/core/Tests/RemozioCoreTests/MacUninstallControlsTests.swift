@@ -63,6 +63,36 @@ final class MacUninstallControlsTests: XCTestCase {
         XCTAssertEqual(events.all, ["status"])
     }
 
+    @MainActor func testANewCheckKeepsTheLastFailureAndCanBeLeft() async throws {
+        let events = Events()
+        let denied = Driver(events: events, status: [SetupUninstallWire.failure(.fullDiskAccessDenied)])
+        let allowed = Driver(events: events, status: [try SetupUninstallWire.status(.inactive)])
+        var opened = 0, seen: [(SetupUninstallReplyError?, Bool, Bool)] = []
+        var observe: @MainActor () -> Void = {}
+        let controls = MacUninstallControls(openChannel: {
+            opened += 1
+            observe()
+            return MacSetupRecoveryChannel(lane: .uninstall, driver: opened == 1 ? denied : allowed)
+        }, makeAuthorization: {
+            observe()
+            throw SetupUninstallReplyError.authorizationDenied
+        })
+        defer { controls.close() }
+        observe = { seen.append((controls.failure, controls.busy, controls.canCancel)) }
+
+        await controls.refresh()
+        await controls.refresh()
+
+        XCTAssertEqual(seen.map(\.0), [nil, .fullDiskAccessDenied])
+        XCTAssertTrue(seen.allSatisfy { $0.1 && $0.2 })
+        XCTAssertNil(controls.failure)
+        XCTAssertTrue(controls.canStart)
+
+        await controls.uninstall()
+        XCTAssertEqual(seen.last?.2, false)
+        XCTAssertTrue(controls.canCancel)
+    }
+
     @MainActor func testSlowApprovalStillStartsAndOneGrantCoversEveryRemovalStep() async throws {
         let pair = try UninstallFinalizerChannel.pair(), attempt = UUID()
         let (controls, events) = harness(status: try [.inactive, .inactive, .inactive, .activityQuiesced, .removalCommitted].map(SetupUninstallWire.status),
