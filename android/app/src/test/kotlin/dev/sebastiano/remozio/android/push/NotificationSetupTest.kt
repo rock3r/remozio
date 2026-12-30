@@ -39,4 +39,15 @@ class NotificationSetupTest {
         }
         assertFalse(NotificationAccess.UNAVAILABLE.canTest)
     }
+
+    @Test fun missingPushIsAWarningOnlyWhenTheUserMustActAndAndroidAllowsNotifications() {
+        val lasting = setOf(PushClientStatus.UNCONFIGURED, PushClientStatus.DISABLED, PushClientStatus.RESTART_REQUIRED, PushClientStatus.UNAVAILABLE)
+        for (push in PushClientStatus.entries) {
+            for (access in listOf(NotificationAccess.ALLOWED, NotificationAccess.QUIET)) {
+                assertEquals(if (push in lasting) NotificationWarning.PUSH_SETUP else NotificationWarning.NONE, notificationWarning(access, push))
+            }
+            assertEquals(NotificationWarning.PERMISSION, notificationWarning(NotificationAccess.PERMISSION_REQUIRED, push))
+        }
+        assertEquals(NotificationWarning.NONE, notificationWarning(NotificationAccess.ALLOWED, null))
+    }
 }

@@ -480,6 +480,9 @@
     <string name="pairing_setup_notifications">Allow notifications so that new requests from this Mac reach you.</string>
     <string name="notification_warning_requests">Notifications are off. New requests will not alert you.</string>
     <string name="notification_warning_turn_on">Turn on notifications</string>
+    <string name="push_warning_requests">Your Macs cannot notify this phone. New requests show only when you open Remozio.</string>
+    <string name="push_warning_set_up">Set up notifications</string>
+    <string name="settings_not_set_up">Not set up</string>
     <string name="pairing_setup_failed">Could not connect to your Mac or verify it. Check that both devices are on the same network. Then choose Pair a phone on your Mac again.</string>
     <string name="pairing_setup_protection_unavailable">Could not protect the comparison window. Close it and try again.</string>
     <string name="pairing_setup_not_confirmed">The pairing ended before your Mac confirmed this phone. The time may have run out. Choose Pair a phone on your Mac again to get a new code.</string>
