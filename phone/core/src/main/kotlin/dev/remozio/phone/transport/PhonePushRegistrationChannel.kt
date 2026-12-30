@@ -47,6 +47,12 @@ class PhonePushRegistrationChannel private constructor(
         (response as? PhonePushRegistrationFrame.Outcome)?.outcome ?: throw IOException("Invalid push registration response")
     }
 
+    /** Asks the Mac for one push with [identifier]. The answer says only whether the Mac will send it. */
+    suspend fun test(identifier: ByteArray): PhonePushRegistrationOutcome = operation {
+        val response = exchange(PhonePushRegistrationFrame.Test(newID(), identifier))
+        (response as? PhonePushRegistrationFrame.Outcome)?.outcome ?: throw IOException("Invalid push registration response")
+    }
+
     private fun validate(metadata: PhonePushRegistrationMetadata, offer: PhonePushTokenOffer) {
         val e = record.enrollment
         require(metadata.scope == ChannelScope(e.macID.copyBytes(), e.accountID.copyBytes(), e.phoneID.copyBytes(), e.epoch.copyBytes()))

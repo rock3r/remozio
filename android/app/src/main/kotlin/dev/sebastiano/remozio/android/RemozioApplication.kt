@@ -56,11 +56,15 @@ import dev.sebastiano.remozio.android.requests.androidCommandConnection
 import dev.sebastiano.remozio.android.requests.commandRequestLimits
 import dev.sebastiano.remozio.android.requests.recordedRequestChanges
 import dev.remozio.phone.requests.CommandMemoryBudget
+import dev.remozio.phone.enrollment.EnrollmentPhase
+import dev.remozio.protocol.CborValue
+import java.io.IOException
 import java.security.SecureRandom
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -87,6 +91,19 @@ class RemozioApplication : Application() {
             { REGISTRATION_TIMEOUT_MILLIS },
         )
     }
+    internal val pushTests by lazy {
+        suspend fun record(recordID: CborValue.Bytes) = enrollmentAccess.withLock {
+            AndroidEnrollmentStore.openExisting(this, maximumRecords = 1024, maximumPlaintextBytes = 16_777_216)?.use { store ->
+                store.snapshot().entries.singleOrNull { it.phase == EnrollmentPhase.ACTIVE && it.enrollment.recordID == recordID }
+            }
+        }
+        PushTests({ recordID, identifier ->
+            androidPushTestAnswer(this, record(recordID) ?: throw IOException("The pairing is gone"), identifier, REGISTRATION_TIMEOUT_MILLIS)
+        }, { recordID -> record(recordID)?.enrollment?.enrollmentTag }, { AndroidNotificationSetup(this).postMacTest() },
+            { ByteArray(32).also { SecureRandom().nextBytes(it) } }, SystemClock::elapsedRealtime)
+    }
+    /** The test goes on when the user locks the phone or leaves the page. */
+    internal fun testPush(recordID: CborValue.Bytes) { scope.launch(Dispatchers.IO) { pushTests.run(recordID) } }
     internal val pushRegistrationWork by lazy {
         AndroidPushRegistrationWork(this, pushClient, pushRegistrations::records)
     }
@@ -316,7 +333,7 @@ class RemozioApplication : Application() {
                     finally {
                         try { wakeNotifications.invalidateRecordsLocked(ids) }
                         finally {
-                            try { pushRegistrations.invalidateRecordsLocked(ids) }
+                            try { pushTests.forget(ids); pushRegistrations.invalidateRecordsLocked(ids) }
                             finally { relayAccess.invalidateRecordsLocked(ids) }
                         }
                     }

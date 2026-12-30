@@ -1565,6 +1565,21 @@ public final class ApprovalRequestCoordinator {
         }
     }
 
+    /// The phone that asked for a test push, when the relay can reach it. It comes only from the authenticated connection.
+    func pushRelayTestPhone(binding: AuthorityPeerBinding, now: AuthorityMoment,
+                            validateTransport: (JournalTransaction) throws -> Void) throws -> PushRelayPhone? {
+        try running()
+        let scope = binding.scope
+        guard scope.macID == mac, scope.accountID == account else { throw GatewayAuthorityError.wrongScope }
+        try checkClock(now)
+        return try read { tx in
+            try validateTransport(tx); try tx.requireDirectApprovalBinding(binding)
+            let (settings, phone) = try tx.withPushRelay { try ($0?.settings(), $0?.phone(scope.phoneID)) }
+            guard settings?.projectID != nil, let phone, phone.enrollmentEpoch == scope.enrollmentEpoch, phone.state == .active else { return nil }
+            return phone
+        }
+    }
+
     /// A lost proof reply never consumes the proof again: stored state answers first.
     func pushRelayRecovery(_ request: PhonePushRecoveryFrame, binding: AuthorityPeerBinding,
                            provider: PushRelayRegistration, now: AuthorityMoment, wall: UInt64,

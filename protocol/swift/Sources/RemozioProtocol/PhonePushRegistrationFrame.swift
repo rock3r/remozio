@@ -85,6 +85,10 @@ public struct PhonePushRegistrationMetadata: Equatable, Sendable, CustomStringCo
 /// Proof consumption and confirmed gateway mapping differ. Neither asserts current phone delivery.
 public enum PhonePushRegistrationOutcome: UInt64, Sendable {
     case unavailable = 0, proofCommitted = 1, mappingConfirmed = 2, superseded = 3, expired = 4, incompatible = 5
+    /// The Mac will send the test push. This does not say that it arrives.
+    case testQueued = 6
+    /// The Mac sent a test to this phone a moment ago.
+    case testLimited = 7
 }
 
 /// Only the dedicated mutually authenticated enrolled channel may carry these frames.
@@ -93,6 +97,8 @@ public enum PhonePushRegistrationFrame: Sendable, CustomStringConvertible, Custo
     case prepared(correlationID: Data, metadata: PhonePushRegistrationMetadata)
     case proof(correlationID: Data, proof: GatewayTokenProof)
     case outcome(correlationID: Data, outcome: PhonePushRegistrationOutcome)
+    /// Asks for one push with this wake identifier. The phone chose it at random, so only the phone knows that it is a test.
+    case test(correlationID: Data, identifier: Data)
     public static let applicationProtocol = "remozio-push-registration/1"
     public static let maximumBytes = 8192
     private static let domain = "dev.remozio.phone.push.registration"
@@ -100,7 +106,7 @@ public enum PhonePushRegistrationFrame: Sendable, CustomStringConvertible, Custo
     private static var proofLimits: CBORLimits { get throws { try .init(maxBytes: 1024, maxDepth: 4, maxItems: 32) } }
     public var correlationID: Data {
         switch self {
-        case .offer(let id, _), .prepared(let id, _), .proof(let id, _), .outcome(let id, _): id
+        case .offer(let id, _), .prepared(let id, _), .proof(let id, _), .outcome(let id, _), .test(let id, _): id
         }
     }
     public var description: String { "PhonePushRegistrationFrame(redacted)" }
@@ -112,6 +118,9 @@ public enum PhonePushRegistrationFrame: Sendable, CustomStringConvertible, Custo
         case .prepared(let correlationID, let metadata): id = correlationID; kind = 1; payload = metadata.value
         case .proof(let correlationID, let proof): id = correlationID; kind = 2; payload = .bytes(try proof.encode(limits: Self.proofLimits))
         case .outcome(let correlationID, let outcome): id = correlationID; kind = 3; payload = .unsigned(outcome.rawValue)
+        case .test(let correlationID, let identifier):
+            guard identifier.count == 32 else { throw PhonePushRegistrationError.invalidFrame }
+            id = correlationID; kind = 4; payload = .bytes(identifier)
         }
         guard id.count == 16 else { throw PhonePushRegistrationError.invalidFrame }
         return try DeterministicCBOR.encode(.map([0: .text(Self.domain), 1: .unsigned(1), 2: .unsigned(kind), 3: .bytes(id), 4: payload]), limits: Self.limits)
@@ -128,6 +137,7 @@ public enum PhonePushRegistrationFrame: Sendable, CustomStringConvertible, Custo
         case (3, .unsigned(let tag)):
             guard let outcome = PhonePushRegistrationOutcome(rawValue: tag) else { throw PhonePushRegistrationError.invalidFrame }
             frame = .outcome(correlationID: id, outcome: outcome)
+        case (4, .bytes(let identifier)): frame = .test(correlationID: id, identifier: identifier)
         default: throw PhonePushRegistrationError.invalidFrame
         }
         guard try frame.encode() == bytes else { throw PhonePushRegistrationError.invalidFrame }; return frame

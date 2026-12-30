@@ -105,6 +105,16 @@ class PhonePushRegistrationChannelTest {
         assertEquals(PhonePushRegistrationOutcome.UNAVAILABLE, assertIs<PhonePushPreparation.Status>(bind(record, peer).prepare(offer())).outcome)
         assertEquals(1, peer.closes)
     }
+    @Test fun aTestSendsOnlyItsIdentifierAndReturnsTheAnswerOfTheMac() = runTest {
+        val record = record(); val identifier = ByteArray(32) { 13 }
+        for (outcome in listOf(PhonePushRegistrationOutcome.TEST_QUEUED, PhonePushRegistrationOutcome.TEST_LIMITED)) {
+            val peer = Peer(record) { request ->
+                assertContentEquals(identifier, assertIs<PhonePushRegistrationFrame.Test>(request).identifier.copyBytes())
+                PhonePushRegistrationFrame.Outcome(request.correlationID.copyBytes(), outcome).encode()
+            }
+            assertEquals(outcome, bind(record, peer).test(identifier)); assertEquals(1, peer.queries); assertEquals(1, peer.closes)
+        }
+    }
     @Test fun wrongMetadataScopeTagAndTokenCannotBePublished() = runTest {
         val record = record()
         val values = listOf(metadata(binding(record(phone = 99))), metadata(binding(record, token = "other")), metadata(binding(record, tag = ByteArray(32))))
