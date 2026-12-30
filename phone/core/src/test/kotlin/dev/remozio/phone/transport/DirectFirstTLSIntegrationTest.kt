@@ -1,177 +1,335 @@
 package dev.remozio.phone.transport
 
-import dev.remozio.protocol.*
+import dev.remozio.protocol.ChannelNegotiation
+import dev.remozio.protocol.ChannelOffer
+import dev.remozio.protocol.ChannelRole
+import dev.remozio.protocol.ChannelScope
 import java.io.DataInputStream
 import java.io.DataOutputStream
-import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.CopyOnWriteArrayList
+import javax.net.ssl.KeyManager
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
-import kotlinx.coroutines.*
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
 import org.junit.Test
-import kotlin.test.*
+import kotlin.test.assertEquals
+import kotlin.test.assertFails
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class DirectFirstTLSIntegrationTest {
-    private val scope = ChannelScope(ByteArray(16) { 1 }, ByteArray(16) { 2 }, ByteArray(16) { 3 }, ByteArray(16) { 4 })
+    private val validScope = ChannelScope(ByteArray(16) { 1 }, ByteArray(16) { 2 }, ByteArray(16) { 3 }, ByteArray(16) { 4 })
+    private val wrongScope = ChannelScope(ByteArray(16) { 9 }, ByteArray(16) { 2 }, ByteArray(16) { 3 }, ByteArray(16) { 4 })
 
-    @Test fun authenticatesDirectOrFallsBackAfterPinAndScopeRejection(): Unit = runBlocking {
-        val phone = HeldCertificate.Builder().commonName("synthetic-phone").ecdsa256().build()
-        val mac = HeldCertificate.Builder().commonName("synthetic-mac").ecdsa256().build()
-        val other = HeldCertificate.Builder().commonName("synthetic-other").ecdsa256().build()
-        val phoneKeys = HandshakeCertificates.Builder().heldCertificate(phone).build()
-        for (mode in 0..3) {
-            Peer(if (mode == 1) other else mac, phone, wrongScope = mode == 2).use { direct ->
-                Peer(mac, phone).use { relay ->
-                    val owner = SupervisorJob()
-                    var relayOpened = false
-                    val connected = mutableListOf<Boolean>()
-                    val failures = mutableListOf<ChannelConnectFailure>()
-                    val allowCleanup = CompletableDeferred<Unit>()
-                    val directClosed = CompletableDeferred<Unit>()
-                    val stalled = object : EncryptedRecordTransport {
-                        override val maximumMessageBytes = 32_768
-                        override suspend fun send(ciphertext: ByteArray) { }
-                        override suspend fun receive(): ByteArray? = awaitCancellation()
-                        override fun close() { directClosed.complete(Unit) }
-                        override suspend fun awaitClosed() { allowCleanup.await() }
-                    }
-                    val connector = ApprovalChannelConnector(arrayOf(phoneKeys.keyManager), mac.certificate.publicKey.encoded,
-                        scope, emptyList(), emptySet(), 1024, onRouteFailure = { failures += it })
-                    var channel: NegotiatedTLSChannel? = null
-                    try {
-                        channel = withTimeout(10_000) {
-                            connector.connect(CoroutineScope(owner), flowOf(ApprovalCarrierRoute {
-                                if (mode == 3) stalled else direct.open(it)
-                            }), ApprovalCarrierRoute {
-                                relayOpened = true
-                                if (mode == 3) {
-                                    assertTrue(directClosed.isCompleted)
-                                    assertFalse(allowCleanup.isCompleted)
-                                } else direct.finished.await()
-                                relay.open(it)
-                            }, directTimeoutMillis = if (mode == 3) 100 else 5_000, onConnected = { connected += it })
+    private class LoopbackPeer(
+        serverCertificates: HandshakeCertificates,
+        private val alpn: String,
+        private val scope: ChannelScope,
+        private val stall: Boolean = false,
+    ) : AutoCloseable {
+        val listener = serverCertificates.sslContext().serverSocketFactory
+            .createServerSocket(0, 2, InetAddress.getLoopbackAddress()) as SSLServerSocket
+        init {
+            listener.soTimeout = 5_000
+            listener.needClientAuth = true
+            listener.enabledProtocols = arrayOf("TLSv1.3")
+            listener.sslParameters = listener.sslParameters.apply { applicationProtocols = arrayOf(alpn) }
+        }
+        val address = InetSocketAddress(listener.inetAddress, listener.localPort)
+        val accepted = CompletableDeferred<Unit>()
+        val offerReceived = CompletableDeferred<Unit>()
+
+        suspend fun serveOnce() {
+            val socket = runCatching { listener.accept() as SSLSocket }.getOrNull() ?: return
+            accepted.complete(Unit)
+            socket.use { tls ->
+                tls.soTimeout = 5_000
+                runCatching { tls.startHandshake() }.onFailure { return }
+                if (stall) {
+                    runCatching {
+                        if (tls.inputStream.read() >= 0) {
+                            offerReceived.complete(Unit)
+                            while (tls.inputStream.read() >= 0) {
+                                // Drain until the client closes.
+                            }
                         }
-                        assertNotNull(channel.negotiated)
-                        assertEquals(mode != 0, relayOpened)
-                        assertEquals(listOf(mode != 0), connected)
-                        assertEquals(if (mode == 0) emptyList() else listOf(false to ChannelConnectStage.AUTHENTICATION),
-                            failures.map { it.relay to it.stage })
-                        if (mode == 3) {
-                            val failure = failures.single()
-                            assertTrue(failure.elapsedMillis in 90..5_000, "${failure.elapsedMillis}")
-                            assertEquals("APPROVALS direct route failed at AUTHENTICATION after ${failure.elapsedMillis} ms: Timeout",
-                                failure.toString())
-                        }
-                    } finally {
-                        allowCleanup.complete(Unit)
-                        try { withTimeout(5_000) { channel?.closeAndJoin() } }
-                        finally { owner.cancel(); withTimeout(5_000) { owner.join() } }
                     }
-                    withTimeout(5_000) { if (mode == 0) direct.finished.await() else relay.finished.await() }
+                    return
                 }
+                val input = DataInputStream(tls.inputStream)
+                val output = DataOutputStream(tls.outputStream)
+                fun readFrame(): ByteArray {
+                    val length = input.readInt()
+                    return ByteArray(length).also(input::readFully)
+                }
+                fun writeFrame(bytes: ByteArray) {
+                    output.writeInt(bytes.size)
+                    output.write(bytes)
+                    output.flush()
+                }
+                val macOffer = ChannelOffer(ChannelRole.MAC, scope, ByteArray(32) { 21 }, setOf(1uL), emptyList(), emptySet())
+                val negotiation = ChannelNegotiation(macOffer, 1uL)
+                try {
+                    val localOffer = negotiation.offer()
+                    negotiation.receiveOffer(readFrame())
+                    writeFrame(localOffer)
+                    negotiation.receiveConfirmation(readFrame())
+                    writeFrame(negotiation.confirmation())
+                    // Keep the peer open until the client closes the session.
+                    runCatching { tls.inputStream.read() }
+                } catch (_: Exception) {
+                    // Expected on rejected scope/pin.
+                } finally {
+                    negotiation.close()
+                }
+            }
+        }
+
+        override fun close() {
+            listener.close()
+        }
+    }
+
+    private fun connector(
+        purpose: EnrolledChannelPurpose = EnrolledChannelPurpose.APPROVALS,
+        failures: MutableList<ChannelConnectFailure> = CopyOnWriteArrayList(),
+    ) = ApprovalChannelConnector(
+        localKeys = phoneKeys,
+        peerPublicKey = macCert.keyPair.public.encoded,
+        scope = validScope,
+        requests = emptyList(),
+        auditVersions = emptySet(),
+        maximumPayloadBytes = 4_096,
+        purpose = purpose,
+        onRouteFailure = { failures += it },
+    )
+
+    private fun route(
+        address: InetSocketAddress,
+        onClose: (() -> Unit)? = null,
+        cleanupGate: CompletableDeferred<Unit>? = null,
+    ) = ApprovalCarrierRoute { parent ->
+        val inner = DirectTCPConnector().connect(parent, address)
+        if (onClose == null && cleanupGate == null) inner else object : EncryptedRecordTransport by inner {
+            override fun close() {
+                onClose?.invoke()
+                inner.close()
+            }
+            override suspend fun awaitClosed() {
+                cleanupGate?.await()
+                inner.awaitClosed()
             }
         }
     }
 
-    @Test fun theRelayCanComeFirstWithTheSamePin(): Unit = runBlocking {
-        val phone = HeldCertificate.Builder().commonName("synthetic-phone").ecdsa256().build()
-        val mac = HeldCertificate.Builder().commonName("synthetic-mac").ecdsa256().build()
-        val other = HeldCertificate.Builder().commonName("synthetic-other").ecdsa256().build()
-        val phoneKeys = HandshakeCertificates.Builder().heldCertificate(phone).build()
-        for (works in listOf(true, false)) Peer(if (works) mac else other, phone).use { relay -> Peer(mac, phone).use { direct ->
-            val owner = SupervisorJob(); val connected = mutableListOf<Boolean>(); val failures = mutableListOf<ChannelConnectFailure>()
-            val connector = ApprovalChannelConnector(arrayOf(phoneKeys.keyManager), mac.certificate.publicKey.encoded,
-                scope, emptyList(), emptySet(), 1024, onRouteFailure = { failures += it })
-            val channel = withTimeout(10_000) { connector.connect(CoroutineScope(owner), flowOf(ApprovalCarrierRoute { direct.open(it) }),
-                ApprovalCarrierRoute { relay.open(it) }, 5_000, relayFirst = true, onConnected = { connected += it }) }
-            assertEquals(listOf(works), connected); assertEquals(if (works) emptyList() else listOf(true), failures.map { it.relay })
-            withTimeout(5_000) { channel.closeAndJoin(); owner.cancelAndJoin() }
-        } }
+    @Test fun authenticatesDirectOrFallsBackAfterPinScopeAndTimeoutRejection(): Unit = runBlocking {
+        // Mode 0: valid direct peer authenticates without opening relay.
+        LoopbackPeer(macServerCertificates, "remozio/1", validScope).use { direct ->
+            val failures = CopyOnWriteArrayList<ChannelConnectFailure>()
+            val connected = mutableListOf<Boolean>()
+            var relayOpened = false
+            val serverJob = launch(Dispatchers.IO) { direct.serveOnce() }
+            val channel = connector(failures = failures).connect(
+                this,
+                flowOf(route(direct.address)),
+                ApprovalCarrierRoute { relayOpened = true; error("Relay must not open") },
+                onConnected = { connected += it },
+            )
+            channel.closeAndJoin()
+            withTimeout(5_000) { serverJob.join() }
+            assertFalse(relayOpened)
+            assertEquals(listOf(false), connected)
+            assertTrue(failures.isEmpty())
+        }
+
+        // Mode 1: wrong certificate on direct falls back to relay after closing direct.
+        LoopbackPeer(otherServerCertificates, "remozio/1", validScope).use { direct ->
+            LoopbackPeer(macServerCertificates, "remozio/1", validScope).use { relay ->
+                val failures = CopyOnWriteArrayList<ChannelConnectFailure>()
+                val connected = mutableListOf<Boolean>()
+                val directClosed = java.util.concurrent.atomic.AtomicBoolean(false)
+                val directJob = launch(Dispatchers.IO) { direct.serveOnce() }
+                val relayJob = launch(Dispatchers.IO) { relay.serveOnce() }
+                val channel = connector(failures = failures).connect(
+                    this,
+                    flowOf(route(direct.address, onClose = { directClosed.set(true) })),
+                    ApprovalCarrierRoute { parent ->
+                        assertTrue(directClosed.get())
+                        DirectTCPConnector().connect(parent, relay.address)
+                    },
+                    onConnected = { connected += it },
+                )
+                channel.closeAndJoin()
+                withTimeout(5_000) { directJob.join(); relayJob.join() }
+                assertEquals(listOf(true), connected)
+                assertEquals(1, failures.size)
+                assertFalse(failures.single().relay)
+                assertEquals(ChannelConnectStage.AUTHENTICATION, failures.single().stage)
+            }
+        }
+
+        // Mode 2: wrong ChannelScope on direct falls back to relay after closing direct.
+        LoopbackPeer(macServerCertificates, "remozio/1", wrongScope).use { direct ->
+            LoopbackPeer(macServerCertificates, "remozio/1", validScope).use { relay ->
+                val failures = CopyOnWriteArrayList<ChannelConnectFailure>()
+                val connected = mutableListOf<Boolean>()
+                val directClosed = java.util.concurrent.atomic.AtomicBoolean(false)
+                val directJob = launch(Dispatchers.IO) { direct.serveOnce() }
+                val relayJob = launch(Dispatchers.IO) { relay.serveOnce() }
+                val channel = connector(failures = failures).connect(
+                    this,
+                    flowOf(route(direct.address, onClose = { directClosed.set(true) })),
+                    ApprovalCarrierRoute { parent ->
+                        assertTrue(directClosed.get())
+                        DirectTCPConnector().connect(parent, relay.address)
+                    },
+                    onConnected = { connected += it },
+                )
+                channel.closeAndJoin()
+                withTimeout(5_000) { directJob.join(); relayJob.join() }
+                assertEquals(listOf(true), connected)
+                assertEquals(1, failures.size)
+                assertFalse(failures.single().relay)
+                assertEquals(ChannelConnectStage.AUTHENTICATION, failures.single().stage)
+            }
+        }
+
+        // Mode 3: stalled direct peer times out at 100 ms with delayed awaitClosed() gate.
+        LoopbackPeer(macServerCertificates, "remozio/1", validScope, stall = true).use { direct ->
+            LoopbackPeer(macServerCertificates, "remozio/1", validScope).use { relay ->
+                val failures = CopyOnWriteArrayList<ChannelConnectFailure>()
+                val connected = mutableListOf<Boolean>()
+                val directClosed = CompletableDeferred<Unit>()
+                val allowCleanup = CompletableDeferred<Unit>()
+                var relaySawCleanupStillBlocked = false
+                val directJob = launch(Dispatchers.IO) { direct.serveOnce() }
+                val relayJob = launch(Dispatchers.IO) { relay.serveOnce() }
+                val channel = connector(failures = failures).connect(
+                    this,
+                    flowOf(route(direct.address, onClose = { directClosed.complete(Unit) }, cleanupGate = allowCleanup)),
+                    ApprovalCarrierRoute { parent ->
+                        assertTrue(directClosed.isCompleted)
+                        relaySawCleanupStillBlocked = !allowCleanup.isCompleted
+                        DirectTCPConnector().connect(parent, relay.address)
+                    },
+                    directTimeoutMillis = 100,
+                    onConnected = { connected += it },
+                )
+                assertTrue(relaySawCleanupStillBlocked)
+                allowCleanup.complete(Unit)
+                channel.closeAndJoin()
+                withTimeout(5_000) { directJob.join(); relayJob.join() }
+                assertEquals(listOf(true), connected)
+                assertEquals(1, failures.size)
+                val failure = failures.single()
+                assertFalse(failure.relay)
+                assertEquals(ChannelConnectStage.AUTHENTICATION, failure.stage)
+                assertTrue(failure.elapsedMillis in 90..5_000, "Unexpected elapsedMillis=${failure.elapsedMillis}")
+                assertEquals(
+                    "APPROVALS direct route failed at AUTHENTICATION after ${failure.elapsedMillis} ms: Timeout",
+                    failure.toString(),
+                )
+            }
+        }
+    }
+
+    @Test fun relayCanComeFirstWithTheSamePin(): Unit = runBlocking {
+        // (a) Valid relay connects over relay without opening direct.
+        LoopbackPeer(macServerCertificates, "remozio/1", validScope).use { relay ->
+            val failures = CopyOnWriteArrayList<ChannelConnectFailure>()
+            val connected = mutableListOf<Boolean>()
+            var directOpened = false
+            val relayJob = launch(Dispatchers.IO) { relay.serveOnce() }
+            val channel = connector(failures = failures).connect(
+                this,
+                flowOf(ApprovalCarrierRoute { directOpened = true; error("Direct must not open") }),
+                route(relay.address),
+                relayFirst = true,
+                onConnected = { connected += it },
+            )
+            channel.closeAndJoin()
+            withTimeout(5_000) { relayJob.join() }
+            assertFalse(directOpened)
+            assertEquals(listOf(true), connected)
+            assertTrue(failures.isEmpty())
+        }
+
+        // (b) Relay with wrong certificate falls back to direct.
+        LoopbackPeer(otherServerCertificates, "remozio/1", validScope).use { relay ->
+            LoopbackPeer(macServerCertificates, "remozio/1", validScope).use { direct ->
+                val failures = CopyOnWriteArrayList<ChannelConnectFailure>()
+                val connected = mutableListOf<Boolean>()
+                val relayJob = launch(Dispatchers.IO) { relay.serveOnce() }
+                val directJob = launch(Dispatchers.IO) { direct.serveOnce() }
+                val channel = connector(failures = failures).connect(
+                    this,
+                    flowOf(route(direct.address)),
+                    route(relay.address),
+                    relayFirst = true,
+                    onConnected = { connected += it },
+                )
+                channel.closeAndJoin()
+                withTimeout(5_000) { relayJob.join(); directJob.join() }
+                assertEquals(listOf(false), connected)
+                assertEquals(1, failures.size)
+                assertTrue(failures.single().relay)
+            }
+        }
     }
 
     @Test fun reportsARouteThatTheCallerCancels(): Unit = runBlocking {
-        val phone = HeldCertificate.Builder().commonName("synthetic-phone").ecdsa256().build()
-        val mac = HeldCertificate.Builder().commonName("synthetic-mac").ecdsa256().build()
-        val phoneKeys = HandshakeCertificates.Builder().heldCertificate(phone).build()
+        val purpose = EnrolledChannelPurpose.PUSH_REGISTRATION
         for (relayed in listOf(false, true)) {
-            val waiting = CompletableDeferred<Unit>()
-            fun silent() = ApprovalCarrierRoute {
-                object : EncryptedRecordTransport {
-                    override val maximumMessageBytes = 32_768
-                    override suspend fun send(ciphertext: ByteArray) { }
-                    override suspend fun receive(): ByteArray? { waiting.complete(Unit); awaitCancellation() }
-                    override fun close() { }
-                    override suspend fun awaitClosed() { }
+            LoopbackPeer(macServerCertificates, purpose.applicationProtocol, validScope, stall = true).use { peer ->
+                val failures = CopyOnWriteArrayList<ChannelConnectFailure>()
+                val peerJob = launch(Dispatchers.IO) { peer.serveOnce() }
+                val attempt = async {
+                    connector(purpose = purpose, failures = failures).connect(
+                        parent = this@runBlocking,
+                        direct = if (relayed) emptyFlow() else flowOf(route(peer.address)),
+                        relay = if (relayed) route(peer.address) else null,
+                        directTimeoutMillis = 5_000,
+                        relayFirst = relayed,
+                    )
                 }
+                withTimeout(5_000) { peer.offerReceived.await() }
+                attempt.cancelAndJoin()
+                withTimeout(5_000) { peerJob.join() }
+                assertEquals(1, failures.size)
+                val failure = failures.single()
+                assertEquals("Cancelled", failure.error)
+                assertEquals(relayed, failure.relay)
+                assertEquals(ChannelConnectStage.AUTHENTICATION, failure.stage)
             }
-            val failures = mutableListOf<ChannelConnectFailure>()
-            val connector = ApprovalChannelConnector(arrayOf(phoneKeys.keyManager), mac.certificate.publicKey.encoded,
-                scope, emptyList(), emptySet(), 1024, purpose = EnrolledChannelPurpose.PUSH_REGISTRATION,
-                onRouteFailure = { failures += it })
-            val owner = SupervisorJob()
-            val attempt = launch {
-                connector.connect(CoroutineScope(owner), if (relayed) emptyFlow() else flowOf(silent()), silent(), directTimeoutMillis = 10_000)
-            }
-            withTimeout(5_000) { waiting.await(); attempt.cancelAndJoin(); owner.cancelAndJoin() }
-            assertEquals(listOf(relayed, ChannelConnectStage.AUTHENTICATION, "Cancelled"),
-                failures.lastOrNull()?.let { listOf(it.relay, it.stage, it.error) })
-            assertEquals(1, failures.count { it.error == "Cancelled" })
         }
     }
 
-    private inner class Peer(certificate: HeldCertificate, phone: HeldCertificate, private val wrongScope: Boolean = false) : AutoCloseable {
-        private val keys = HandshakeCertificates.Builder().heldCertificate(certificate).addTrustedCertificate(phone.certificate).build()
-        private val listener = (keys.sslContext().serverSocketFactory.createServerSocket(0, 1,
-            InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))) as SSLServerSocket).apply {
-            needClientAuth = true
-            enabledProtocols = arrayOf("TLSv1.3")
-            sslParameters = sslParameters.apply { applicationProtocols = arrayOf("remozio/1") }
-        }
-        private val executor = Executors.newSingleThreadExecutor()
-        @Volatile private var accepted: SSLSocket? = null
-        val finished = CompletableDeferred<Unit>()
-        init {
-            executor.submit {
-                try {
-                    (listener.accept() as SSLSocket).use { socket ->
-                        accepted = socket; socket.soTimeout = 6_000; socket.startHandshake()
-                        val input = DataInputStream(socket.inputStream)
-                        val output = DataOutputStream(socket.outputStream)
-                        fun read(): ByteArray {
-                            val count = input.readInt(); require(count in 1..65_536)
-                            return ByteArray(count).also { input.readFully(it) }
-                        }
-                        fun write(bytes: ByteArray) { output.writeInt(bytes.size); output.write(bytes); output.flush() }
-                        val peerScope = if (wrongScope) ChannelScope(ByteArray(16) { 9 }, ByteArray(16) { 2 }, ByteArray(16) { 3 }, ByteArray(16) { 4 }) else scope
-                        val negotiation = ChannelNegotiation(ChannelOffer(ChannelRole.MAC, peerScope, ByteArray(32) { 7 }, setOf(1u), emptyList(), emptySet()), 1u)
-                        try {
-                            val offer = negotiation.offer()
-                            val phoneOffer = read()
-                            if (!wrongScope) negotiation.receiveOffer(phoneOffer)
-                            write(offer)
-                            if (!wrongScope) {
-                                negotiation.receiveConfirmation(read())
-                                write(negotiation.confirmation())
-                            }
-                            while (input.read() >= 0) { }
-                        } finally { negotiation.close() }
-                    }
-                } catch (_: IOException) { }
-                catch (failure: Throwable) { finished.completeExceptionally(failure) }
-                finally { finished.complete(Unit) }
-            }
-        }
-        suspend fun open(parent: CoroutineScope) = DirectTCPConnector().connect(parent, InetSocketAddress(listener.inetAddress, listener.localPort))
-        override fun close() {
-            listener.close(); accepted?.close(); executor.shutdownNow()
-            check(executor.awaitTermination(7, TimeUnit.SECONDS))
-        }
+    companion object {
+        private val phoneCert = HeldCertificate.Builder().ecdsa256().commonName("integration-phone").build()
+        private val macCert = HeldCertificate.Builder().ecdsa256().commonName("integration-mac").build()
+        private val otherCert = HeldCertificate.Builder().ecdsa256().commonName("integration-other").build()
+        private val phoneKeys: Array<KeyManager> =
+            arrayOf(HandshakeCertificates.Builder().heldCertificate(phoneCert).build().keyManager)
+        private val macServerCertificates = HandshakeCertificates.Builder()
+            .heldCertificate(macCert)
+            .addTrustedCertificate(phoneCert.certificate)
+            .build()
+        private val otherServerCertificates = HandshakeCertificates.Builder()
+            .heldCertificate(otherCert)
+            .addTrustedCertificate(phoneCert.certificate)
+            .build()
     }
 }
