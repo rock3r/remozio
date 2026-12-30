@@ -47,6 +47,7 @@ import dev.sebastiano.remozio.android.push.FCMClientSettingsCard
 import dev.sebastiano.remozio.android.push.LocalNotificationResult
 import dev.sebastiano.remozio.android.push.NotificationAccess
 import dev.sebastiano.remozio.android.push.NotificationWarning
+import dev.sebastiano.remozio.android.push.PushClientStatus
 import dev.sebastiano.remozio.android.push.PushRegistrationStatusCard
 import dev.sebastiano.remozio.android.push.canTest
 import dev.sebastiano.remozio.android.push.notificationPermissionNeedsSettings
@@ -68,20 +69,19 @@ import kotlinx.coroutines.withContext
 /** A longer row puts its value too far from its name. */
 private val SettingsWidth = 640.dp
 
-private enum class SettingsPage { ADVANCED, UPDATES }
+internal enum class SettingsPage { ADVANCED, UPDATES }
 
 @Composable
-internal fun SettingsScreen() {
-    var page by rememberSaveable { mutableStateOf<SettingsPage?>(null) }
+internal fun SettingsScreen(page: SettingsPage?, onPage: (SettingsPage?) -> Unit) {
     when (page) {
-        SettingsPage.ADVANCED -> SubPage(stringResource(R.string.settings_advanced), onBack = { page = null }, maxWidth = SettingsWidth) {
-            LocalNetworkTimeoutCard()
-            PushRegistrationStatusCard()
+        SettingsPage.ADVANCED -> SubPage(stringResource(R.string.settings_advanced), onBack = { onPage(null) }, maxWidth = SettingsWidth) {
             FCMClientSettingsCard()
+            PushRegistrationStatusCard()
+            LocalNetworkTimeoutCard()
             DevelopmentTools()
         }
-        SettingsPage.UPDATES -> SubPage(stringResource(R.string.app_updates), onBack = { page = null }, maxWidth = SettingsWidth) { UpdateStatusCard() }
-        null -> SettingsHome(onAdvanced = { page = SettingsPage.ADVANCED }, onUpdates = { page = SettingsPage.UPDATES })
+        SettingsPage.UPDATES -> SubPage(stringResource(R.string.app_updates), onBack = { onPage(null) }, maxWidth = SettingsWidth) { UpdateStatusCard() }
+        null -> SettingsHome(onAdvanced = { onPage(SettingsPage.ADVANCED) }, onUpdates = { onPage(SettingsPage.UPDATES) })
     }
 }
 
@@ -90,6 +90,7 @@ private fun SettingsHome(onAdvanced: () -> Unit, onUpdates: () -> Unit) {
     val context = LocalContext.current
     val backend = remember(context.applicationContext) { AndroidNotificationSetup(context) }
     val scope = rememberCoroutineScope()
+    val push by (context.applicationContext as RemozioApplication).pushClient.status.collectAsStateWithLifecycle()
     val update by (context.applicationContext as RemozioApplication).updates.state.collectAsStateWithLifecycle()
     var refresh by remember { mutableIntStateOf(0) }
     var testing by remember { mutableStateOf(false) }
@@ -103,12 +104,13 @@ private fun SettingsHome(onAdvanced: () -> Unit, onUpdates: () -> Unit) {
         try { context.startActivity(backend.settingsIntent(channel)) }
         catch (_: RuntimeException) { problem = R.string.notification_action_failed }
     }
-    SettingsRows(access, networkAllowed = network.allowed, version = update.installedVersion,
+    SettingsRows(access, push, networkAllowed = network.allowed, version = update.installedVersion,
         updateWaits = update.readyVersion != null || update.offered != null, test = test, problem = problem,
         onNotifications = {
-            when (notificationWarning(access)) {
+            when (notificationWarning(access, push)) {
                 NotificationWarning.PERMISSION -> requestPermission()
                 NotificationWarning.CHANNEL_SETTINGS -> open(channel = true)
+                NotificationWarning.PUSH_SETUP -> onAdvanced()
                 NotificationWarning.APP_SETTINGS, NotificationWarning.NONE -> open(channel = false)
             }
         },
@@ -126,9 +128,11 @@ private class Setting(val name: Int, val icon: Int, val onClick: () -> Unit, val
 
 /** Each row names one setting and its value now. The caller reads the values and does the work. */
 @Composable
-internal fun SettingsRows(access: NotificationAccess?, networkAllowed: Boolean?, version: String?, updateWaits: Boolean, test: LocalNotificationResult?,
+internal fun SettingsRows(access: NotificationAccess?, push: PushClientStatus?, networkAllowed: Boolean?, version: String?, updateWaits: Boolean, test: LocalNotificationResult?,
     problem: Int?, onNotifications: () -> Unit, onAlertStyle: () -> Unit, onTest: () -> Unit, onNetwork: () -> Unit, onAdvanced: () -> Unit, onUpdates: () -> Unit) {
-    val off = notificationWarning(access) != NotificationWarning.NONE
+    val warning = notificationWarning(access, push)
+    val setup = warning == NotificationWarning.PUSH_SETUP
+    val off = warning != NotificationWarning.NONE
     TabPage(stringResource(R.string.nav_settings)) { insets ->
         Column(Modifier.padding(insets).fillMaxSize().verticalScroll(rememberScrollState())) {
             Column(Modifier.widthIn(max = SettingsWidth).fillMaxWidth().padding(start = Edge, end = Edge, bottom = 24.dp)) {
@@ -136,9 +140,10 @@ internal fun SettingsRows(access: NotificationAccess?, networkAllowed: Boolean?,
                 RowsHeading(stringResource(R.string.nav_requests))
                 Settings(listOfNotNull(
                     Setting(R.string.notification_settings_title, R.drawable.ic_notifications, onNotifications, warn = off || access == NotificationAccess.UNAVAILABLE,
-                        support = if (off) stringResource(R.string.notification_warning_requests) else null, value = when {
+                        support = if (off) stringResource(if (setup) R.string.push_warning_requests else R.string.notification_warning_requests) else null, value = when {
                             access == null -> null
                             access == NotificationAccess.UNAVAILABLE -> stringResource(R.string.settings_unknown)
+                            setup -> stringResource(R.string.settings_not_set_up)
                             else -> stringResource(if (off || access == NotificationAccess.CHANNEL_MISSING) R.string.settings_off else R.string.settings_on)
                         }),
                     if (access?.canTest == true) Setting(R.string.settings_alert_style, R.drawable.ic_alert, onAlertStyle,

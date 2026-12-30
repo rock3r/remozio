@@ -23,13 +23,20 @@ import dev.sebastiano.remozio.android.ui.activity
 import dev.sebastiano.remozio.android.ui.alignLabelToStart
 
 /** What the request warning offers. Every value except NONE means requests cannot appear as notifications. */
-internal enum class NotificationWarning { NONE, PERMISSION, APP_SETTINGS, CHANNEL_SETTINGS }
+internal enum class NotificationWarning { NONE, PERMISSION, APP_SETTINGS, CHANNEL_SETTINGS, PUSH_SETUP }
 
-internal fun notificationWarning(access: NotificationAccess?): NotificationWarning = when (access) {
+/** Android's own switches come first, because nothing appears without them. A null [push] means that no Mac needs it yet. */
+internal fun notificationWarning(access: NotificationAccess?, push: PushClientStatus? = null): NotificationWarning = when (access) {
     NotificationAccess.PERMISSION_REQUIRED -> NotificationWarning.PERMISSION
     NotificationAccess.APP_DISABLED -> NotificationWarning.APP_SETTINGS
     NotificationAccess.CHANNEL_DISABLED -> NotificationWarning.CHANNEL_SETTINGS
-    else -> NotificationWarning.NONE
+    else -> if (push?.needsUser == true) NotificationWarning.PUSH_SETUP else NotificationWarning.NONE
+}
+
+/** Push stays off until the user does something. A failed registration is not here, because it can be a short loss of the network. */
+internal val PushClientStatus.needsUser get() = when (this) {
+    PushClientStatus.UNCONFIGURED, PushClientStatus.DISABLED, PushClientStatus.RESTART_REQUIRED, PushClientStatus.UNAVAILABLE -> true
+    PushClientStatus.INITIALIZING, PushClientStatus.CLIENT_READY, PushClientStatus.REGISTRATION_FAILED -> false
 }
 
 /**
@@ -80,22 +87,24 @@ internal fun rememberNotificationPermissionRequest(openSettingsWhenBlocked: Bool
 
 /** One row on the Requests screen while requests cannot appear as notifications. */
 @Composable
-internal fun NotificationWarningRow() {
+internal fun NotificationWarningRow(push: PushClientStatus?, onPushSetup: () -> Unit) {
     val context = LocalContext.current
     val backend = remember(context.applicationContext) { AndroidNotificationSetup(context) }
     var refresh by remember { mutableIntStateOf(0) }
-    val warning = notificationWarning(rememberNotificationAccess(refresh))
+    val warning = notificationWarning(rememberNotificationAccess(refresh), push)
     val request = rememberNotificationPermissionRequest { refresh++ }
     if (warning == NotificationWarning.NONE) return
-    ListRow(stringResource(R.string.notification_warning_requests), Modifier.padding(top = 12.dp), titleColor = MaterialTheme.colorScheme.error, below = {
+    val setup = warning == NotificationWarning.PUSH_SETUP
+    ListRow(stringResource(if (setup) R.string.push_warning_requests else R.string.notification_warning_requests), Modifier.padding(top = 12.dp), titleColor = MaterialTheme.colorScheme.error, below = {
         TextButton(onClick = {
             when (warning) {
                 NotificationWarning.PERMISSION -> request()
                 NotificationWarning.APP_SETTINGS, NotificationWarning.CHANNEL_SETTINGS -> try {
                     context.startActivity(backend.settingsIntent(channel = warning == NotificationWarning.CHANNEL_SETTINGS))
                 } catch (_: RuntimeException) { }
+                NotificationWarning.PUSH_SETUP -> onPushSetup()
                 NotificationWarning.NONE -> Unit
             }
-        }, modifier = Modifier.alignLabelToStart()) { Text(stringResource(R.string.notification_warning_turn_on)) }
+        }, modifier = Modifier.alignLabelToStart()) { Text(stringResource(if (setup) R.string.push_warning_set_up else R.string.notification_warning_turn_on)) }
     })
 }

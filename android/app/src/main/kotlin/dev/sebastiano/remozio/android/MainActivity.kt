@@ -67,6 +67,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -116,6 +117,7 @@ private fun RemozioScreen(pairing: PairingViewModel, activity: ComponentActivity
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { routing.runForeground() }
     }
     var destination by rememberSaveable { mutableIntStateOf(0) }
+    var settingsPage by rememberSaveable { mutableStateOf<SettingsPage?>(null) }
     val route by navigation.state.collectAsStateWithLifecycle()
     val setup by pairing.state.collectAsStateWithLifecycle()
     val hidden by pairing.hidden.collectAsStateWithLifecycle()
@@ -146,13 +148,14 @@ private fun RemozioScreen(pairing: PairingViewModel, activity: ComponentActivity
     TroubledCount(commands, manualRetry, reached) { troubled = it }
     val models by app.macModels.state.collectAsStateWithLifecycle()
     val problems by app.relayRoutes.problems.collectAsStateWithLifecycle()
-    CompositionLocalProvider(LocalMacKinds provides { macKind(models[MacModels.key(it)]) }, LocalMacProblems provides problems) { RemozioNavigation(destination, { destination = it }, waiting, troubled) {
+    CompositionLocalProvider(LocalMacKinds provides { macKind(models[MacModels.key(it)]) }, LocalMacProblems provides problems) { RemozioNavigation(destination, { destination = it; settingsPage = null }, waiting, troubled) {
         when (destination) {
             1 -> MacsScreen(pairing)
             2 -> AuditScreen()
-            3 -> SettingsScreen()
+            3 -> SettingsScreen(settingsPage) { settingsPage = it }
             else -> CombinedCommandInboxScreen(pairing::open, navigation, pairing::openRecovery,
-                onCheck = rememberPairingCheck(pairing::checkAgain), pairingOpen = pairingOpen, pairLabel = pairLabel(hidden))
+                onCheck = rememberPairingCheck(pairing::checkAgain), pairingOpen = pairingOpen, pairLabel = pairLabel(hidden),
+                onPushSetup = { settingsPage = SettingsPage.ADVANCED; destination = 3 })
         }
     } }
     PairingSetupSheet(pairing, activity, onOpenMacs = { pairing.close(); destination = 1 }, onHide = pairing::hide)

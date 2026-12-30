@@ -44,6 +44,6 @@ internal fun SampleHistory(unreachable: String? = null) {
 internal fun SampleSettings(alertsOff: Boolean) {
     var test by remember { mutableStateOf<LocalNotificationResult?>(null) }
     SettingsRows(if (alertsOff) NotificationAccess.PERMISSION_REQUIRED else NotificationAccess.ALLOWED,
-    networkAllowed = !alertsOff, version = "0.1", updateWaits = false, test = test, problem = null,
+    push = null, networkAllowed = !alertsOff, version = "0.1", updateWaits = false, test = test, problem = null,
     onNotifications = {}, onAlertStyle = {}, onTest = { test = LocalNotificationResult.SUBMITTED }, onNetwork = {}, onAdvanced = {}, onUpdates = {})
 }
