@@ -54,7 +54,7 @@ class RemozioMessagingService : FirebaseMessagingService() {
         val generation = app.pushClient.generation() ?: return
         if (message.notification != null || !app.pushClient.acceptsSender(message.from)) return
         try {
-            dispatchFCMData(message.data, { app.wakeWork.accept(generation, it) }, { challenge ->
+            dispatchFCMData(message.data, { logWakeArrival(message); app.wakeWork.accept(generation, it) }, { challenge ->
                 app.pushChallenges.admit(generation, challenge)?.let { app.pushRegistrationWork.accept(it) }
             })
         } catch (_: Exception) { report(app, generation, PushDeliveryStatus.UNAVAILABLE) }

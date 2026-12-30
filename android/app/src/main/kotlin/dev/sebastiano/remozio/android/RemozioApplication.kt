@@ -165,7 +165,7 @@ class RemozioApplication : Application() {
             connected = { recordID ->
                 (foregroundCommands.state.value as? ForegroundCommandState.Ready)?.owners?.firstOrNull { it.recordID == recordID }
                     ?.connection?.connectionState?.value == CommandConnectionState.CONNECTED
-            })
+            }, measured = ::logWakeStep)
     }
     internal val wakeNotifications by lazy {
         val notifications = notificationPublisher

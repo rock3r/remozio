@@ -55,6 +55,13 @@ class PushRegistrationReconcileWorker(context: Context, parameters: WorkerParame
     }
 }
 internal fun logRegistrationFailure(step: String, failure: Exception) { Log.w(LOG_TAG, "Push registration $step failed: ${failureTypes(failure)}") }
+
+/** Times only. A delayed or downgraded message explains a late request. */
+internal fun logWakeArrival(message: com.google.firebase.messaging.RemoteMessage) {
+    val delay = System.currentTimeMillis() - message.sentTime
+    Log.i(LOG_TAG, "Wake arrived $delay ms after it was sent, priority ${message.priority} of ${message.originalPriority}")
+}
+internal fun logWakeStep(step: WakeStep, millis: Long) { Log.i(LOG_TAG, "Wake ${step.name} after $millis ms") }
 private const val LOG_TAG = "RemozioPush"
 private fun CoroutineWorker.selection(): Pair<UUID, UUID>? = try {
     UUID.fromString(inputData.getString(REGISTRATION_GENERATION)) to UUID.fromString(inputData.getString(REGISTRATION_REVISION))
