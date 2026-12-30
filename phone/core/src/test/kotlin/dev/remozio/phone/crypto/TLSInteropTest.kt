@@ -1,702 +1,867 @@
 package dev.remozio.phone.crypto
 
-import dev.remozio.protocol.*
 import dev.remozio.phone.audit.*
-import dev.remozio.phone.transport.PhoneAuditChannel
-import dev.remozio.phone.transport.PhoneAuditResult
-import javax.crypto.KeyGenerator
 import dev.remozio.phone.enrollment.*
-import dev.remozio.phone.transport.PhoneRoutingChannel
-import dev.remozio.phone.transport.PhoneRoutingChallenge
-import dev.remozio.phone.transport.PhoneRoutingResult
-import kotlinx.serialization.json.JsonObject
 import dev.remozio.phone.requests.*
-import java.io.File
-import java.security.KeyPairGenerator
-import java.security.Signature
-import java.security.interfaces.ECPublicKey
-import java.security.spec.ECGenParameterSpec
-import kotlinx.coroutines.flow.first
-import dev.remozio.phone.transport.ApprovalChannelConnector
-import dev.remozio.phone.transport.ApprovalCarrierRoute
-import dev.remozio.phone.transport.DirectTCPConnector
-import dev.remozio.phone.transport.EnrolledChannelPurpose
-import kotlinx.coroutines.flow.emptyFlow
-import kotlinx.coroutines.flow.flowOf
-import java.net.InetSocketAddress
-import dev.remozio.phone.transport.NegotiatedTLSChannel
-import dev.remozio.phone.transport.RelayAccessCredential
-import dev.remozio.phone.transport.EncryptedRecordTransport
-import dev.remozio.phone.transport.TLSRecordSession
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
-import dev.remozio.phone.transport.ClientTLSKeyManager
-import dev.remozio.phone.transport.PinnedTLSClient
-import dev.remozio.phone.transport.TLSClientProgress
-import dev.remozio.phone.transport.TLSClientState
-import java.nio.ByteBuffer
+import dev.remozio.phone.transport.*
+import dev.remozio.protocol.*
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.IOException
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermissions
+import java.security.KeyPair
 import java.security.KeyStore
-import java.security.PrivateKey
+import java.security.MessageDigest
+import java.security.Signature
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
+import java.security.interfaces.ECPublicKey
+import java.time.Instant
 import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.KeyManager
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.int
-import org.junit.Assert.*
+import kotlin.test.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.serialization.json.*
+import okhttp3.tls.HandshakeCertificates
+import okhttp3.tls.HeldCertificate
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TestName
 
-/** Disposable keys and loopback sockets only. This is not an Android Keystore or production relay test. */
 class TLSInteropTest {
-    @Test fun mutualTLS13PreservesPayloadThroughFragmentingOpaqueRelay(): Unit = Fixture().use { f ->
-        for (payload in listOf(ByteArray(0), "synthetic-remozio-private-request-contents".repeat(1_500).toByteArray())) {
-            Relay(f.port).use { relay ->
-                f.connect(relay.port).use { socket ->
-                    socket.startHandshake()
-                    assertEquals("TLSv1.3", socket.session.protocol)
-                    assertEquals("remozio-experiment/1", socket.applicationProtocol)
-                    assertArrayEquals(payload, exchange(socket, payload))
+    @get:Rule val testName = TestName()
+
+    @Test
+    fun mutualTLS13PreservesPayloadThroughFragmentingOpaqueRelay() {
+        peer().use { native ->
+            for (payload in listOf(ByteArray(0), largePayload())) {
+                TcpRelay(native.port).use { relay ->
+                    socket(relay.port).use { tls ->
+                        tls.startHandshake()
+                        assertEquals("TLSv1.3", tls.session.protocol)
+                        assertEquals(EXPERIMENT_ALPN, tls.applicationProtocol)
+                        assertContentEquals(payload, exchange(tls, payload))
+                    }
+                    assertOpaque(relay.capture(), payload.size)
                 }
-                if (payload.isNotEmpty()) {
-                    val captured = relay.capture()
-                    assertTrue(captured.size > payload.size)
-                    assertFalse(String(captured, Charsets.ISO_8859_1).contains("synthetic-remozio-private-request-contents"))
+            }
+        }
+    }
+
+    @Test
+    fun wrongServerPinFailsBeforeApplicationData() {
+        peer().use { native ->
+            socket(native.port, server = phone).use { tls ->
+                assertFailsWith<SSLException> { tls.startHandshake() }
+            }
+        }
+    }
+
+    @Test
+    fun wrongOrMissingClientIdentityCannotReceiveAnEcho() {
+        peer().use { native ->
+            for (identity in listOf(mac, null)) {
+                noEcho { socket(native.port, identity).use { exchange(it, MARKER) } }
+            }
+        }
+    }
+
+    @Test
+    fun expiredAndFutureClientCertificatesCannotReceiveAnEcho() {
+        val now = Instant.now().toEpochMilli()
+        val expired = certificate("expired", now - 7_200_000, now - 3_600_000)
+        val future = certificate("future", now + 3_600_000, now + 7_200_000)
+        assertFailsWith<java.security.cert.CertificateExpiredException> {
+            expired.certificate.checkValidity()
+        }
+        assertFailsWith<java.security.cert.CertificateNotYetValidException> {
+            future.certificate.checkValidity()
+        }
+        for (identity in listOf(expired, future)) {
+            peer(identity).use { native ->
+                noEcho { socket(native.port, identity).use { exchange(it, MARKER) } }
+            }
+        }
+    }
+
+    @Test
+    fun downgradeAndWrongApplicationProtocolFail() {
+        peer().use { native ->
+            socket(native.port, version = "TLSv1.2").use { tls ->
+                val error = assertFailsWith<IOException> { tls.startHandshake() }
+                assertFalse(error is SocketTimeoutException)
+            }
+            noEcho { socket(native.port, alpn = WRONG_ALPN).use { exchange(it, MARKER) } }
+        }
+    }
+
+    @Test
+    fun relayTamperingCannotProduceApplicationReply() {
+        peer().use { native ->
+            TcpRelay(native.port).use { relay ->
+                socket(relay.port).use { tls ->
+                    tls.startHandshake()
+                    relay.tamper.set(true)
+                    noEcho { exchange(tls, MARKER) }
+                    assertTrue(relay.changed.get(), "Relay did not mutate the client record")
                 }
             }
         }
     }
 
-    @Test fun wrongServerPinFailsBeforeApplicationData(): Unit = Fixture().use { f ->
-        f.connect(f.port, serverPin = f.phone.certificate).use { socket ->
-            assertThrows(IOException::class.java) { socket.startHandshake() }
-        }
-    }
-
-    @Test fun wrongOrMissingClientIdentityCannotReceiveAnEcho(): Unit = Fixture().use { f ->
-        for (identity in listOf(f.mac, null)) {
-            f.connect(f.port, identity = identity).use { socket ->
-                assertThrows(IOException::class.java) { socket.startHandshake(); exchange(socket, byteArrayOf(1, 2, 3)) }
+    @Test
+    fun oversizedFrameIsRejectedWithoutAnEcho() {
+        peer().use { native ->
+            socket(native.port).use { tls ->
+                tls.startHandshake()
+                noEcho {
+                    DataOutputStream(tls.outputStream).apply {
+                        writeInt(65_537)
+                        flush()
+                    }
+                    if (tls.inputStream.read() == -1) null else byteArrayOf(1)
+                }
             }
         }
     }
 
-    @Test fun expiredAndFutureClientCertificatesCannotReceiveAnEcho() {
-        for (startDate in listOf("-2d", "+2d")) Fixture(phoneStartDate = startDate).use { f ->
-            f.connect(f.port).use { socket ->
-                assertThrows(IOException::class.java) { socket.startHandshake(); exchange(socket, byteArrayOf(1)) }
-            }
-        }
+    @Test
+    fun controllerPipeClosureStopsTheNativeListener() {
+        peer().use { it.stop() }
     }
 
-    @Test fun downgradeAndWrongApplicationProtocolFail(): Unit = Fixture().use { f ->
-        f.connect(f.port).use { socket ->
-            socket.enabledProtocols = arrayOf("TLSv1.2")
-            assertThrows(IOException::class.java) { socket.startHandshake() }
-        }
-        f.connect(f.port).use { socket ->
-            socket.sslParameters = socket.sslParameters.apply { applicationProtocols = arrayOf("unrelated/1") }
-            assertThrows(IOException::class.java) { socket.startHandshake(); exchange(socket, byteArrayOf(1)) }
-        }
-    }
-
-    @Test fun relayTamperingCannotProduceApplicationReply(): Unit = Fixture().use { f ->
-        Relay(f.port).use { relay ->
-            f.connect(relay.port).use { socket ->
-                socket.startHandshake()
-                relay.tamper.set(true)
-                assertThrows(IOException::class.java) { exchange(socket, "synthetic-tamper-target".toByteArray()) }
-                assertTrue(relay.changed.get())
-            }
-        }
-    }
-
-    @Test fun oversizedFrameIsRejectedWithoutAnEcho(): Unit = Fixture().use { f ->
-        f.connect(f.port).use { socket ->
-            socket.startHandshake()
-            DataOutputStream(socket.outputStream).apply { writeInt(65_537); flush() }
-            assertThrows(IOException::class.java) { DataInputStream(socket.inputStream).readInt() }
-        }
-    }
-
-    @Test fun controllerPipeClosureStopsTheNativeListener(): Unit = Fixture().use { f ->
-        f.closeControllerPipe()
-        assertTrue(f.waitForPeerExit())
-    }
-
-    @Test fun innerTLSCrossesAnIndependentlyAuthenticatedWebSocketCarrier(): Unit = Fixture().use { f ->
-        WebSocketTLSRelay(f.port).use { relay ->
-            val payload = "synthetic-inner-private-request".repeat(2_000).toByteArray()
-            f.connect(relay.port).use { socket ->
-                socket.startHandshake()
+    @Test
+    fun innerTLSCrossesAnIndependentlyAuthenticatedWebSocketCarrier() {
+        peer().use { native ->
+            WebSocketTLSRelay(native.port).use { relay ->
+                socket(relay.port).use { tls ->
+                    tls.startHandshake()
+                    assertEquals("TLSv1.3", tls.session.protocol)
+                    assertEquals(EXPERIMENT_ALPN, tls.applicationProtocol)
+                    assertContentEquals(largePayload(), exchange(tls, largePayload()))
+                }
                 assertTrue(relay.outerAuthenticated.get())
-                assertEquals("TLSv1.3", socket.session.protocol)
-                assertArrayEquals(payload, exchange(socket, payload))
+                assertOpaque(relay.capture(), largePayload().size)
             }
-            val visible = relay.capture()
-            assertTrue(visible.size > payload.size)
-            assertFalse(String(visible, Charsets.ISO_8859_1).contains("synthetic-inner-private-request"))
         }
     }
 
-    @Test fun validOuterTLSDoesNotOverrideTheInnerMacPin(): Unit = Fixture().use { f ->
-        WebSocketTLSRelay(f.port).use { relay ->
-            f.connect(relay.port, serverPin = f.phone.certificate).use { socket ->
-                assertThrows(IOException::class.java) { socket.startHandshake() }
+    @Test
+    fun validOuterTLSDoesNotOverrideTheInnerMacPin() {
+        peer().use { native ->
+            WebSocketTLSRelay(native.port).use { relay ->
+                socket(relay.port, server = phone).use { tls ->
+                    assertFailsWith<SSLException> { tls.startHandshake() }
+                }
                 assertTrue(relay.outerAuthenticated.get())
             }
         }
     }
 
-    @Test fun outerCarrierTrustFailureDoesNotReachTheInnerPeer(): Unit = Fixture().use { f ->
-        WebSocketTLSRelay(f.port, trustOuter = false).use { relay ->
-            f.connect(relay.port).use { socket ->
-                assertThrows(IOException::class.java) { socket.startHandshake() }
+    @Test
+    fun outerCarrierTrustFailureDoesNotReachTheInnerPeer() {
+        peer().use { native ->
+            WebSocketTLSRelay(native.port, trustOuter = false).use { relay ->
+                socket(relay.port).use { tls ->
+                    val error = assertFailsWith<IOException> { tls.startHandshake() }
+                    assertFalse(error is SocketTimeoutException)
+                }
                 assertFalse(relay.outerAuthenticated.get())
-                assertEquals(0, relay.capture().size)
+                assertContentEquals(ByteArray(0), relay.capture())
             }
         }
     }
 
-    @Test fun authenticatedWebSocketRelayCannotAlterInnerTraffic(): Unit = Fixture().use { f ->
-        WebSocketTLSRelay(f.port).use { relay ->
-            f.connect(relay.port).use { socket ->
-                socket.startHandshake(); relay.tamper.set(true)
-                assertThrows(IOException::class.java) { exchange(socket, "synthetic-inner-tamper".toByteArray()) }
-                assertTrue(relay.outerAuthenticated.get()); assertTrue(relay.changed.get())
-            }
-        }
-    }
-
-    @Test fun engineExchangesFragmentedRecordsWithTheNativePeer(): Unit = Fixture().use { f ->
-        for (receiveChunkSize in listOf(1, 32_768)) engineExchange(f, receiveChunkSize)
-    }
-
-    private fun engineExchange(f: Fixture, receiveChunkSize: Int) {
-        Relay(f.port).use { relay ->
-            f.engine().use { engine ->
-                Socket("127.0.0.1", relay.port).use { socket ->
-                    socket.soTimeout = 4_000
-                    val plaintext = ByteArrayOutputStream()
-                    fun deliver(batch: TLSClientProgress) {
-                        batch.encrypted.forEach { socket.outputStream.write(it.copyBytes()) }
-                        socket.outputStream.flush()
-                        batch.plaintext.forEach { plaintext.write(it.copyBytes()) }
-                    }
-                    fun receive() {
-                        val buffer = ByteArray(receiveChunkSize)
-                        val count = socket.inputStream.read(buffer)
-                        if (count < 0) { engine.endOfInput(); error("Unexpected EOF") }
-                        deliver(engine.receive(buffer.copyOf(count)))
-                    }
-                    deliver(engine.start())
-                    while (engine.state() == TLSClientState.HANDSHAKING) {
-                        assertEquals(0, plaintext.size())
-                        receive()
-                    }
-                    assertEquals(TLSClientState.OPEN, engine.state())
-                    val payload = "synthetic-engine-private-data".repeat(2_000).toByteArray()
-                    val frame = ByteBuffer.allocate(payload.size + 4).putInt(payload.size).put(payload).array()
-                    var sent = 0
-                    while (sent < frame.size) {
-                        val batch = engine.send(frame.copyOfRange(sent, minOf(sent + 32_768, frame.size)))
-                        sent += batch.consumedPlaintextBytes
-                        deliver(batch)
-                        if (batch.consumedPlaintextBytes == 0) receive()
-                    }
-                    while (plaintext.size() < frame.size) receive()
-                    assertArrayEquals(frame, plaintext.toByteArray())
-                    assertFalse(String(relay.capture(), Charsets.ISO_8859_1).contains("synthetic-engine-private-data"))
+    @Test
+    fun authenticatedWebSocketRelayCannotAlterInnerTraffic() {
+        peer().use { native ->
+            WebSocketTLSRelay(native.port).use { relay ->
+                socket(relay.port).use { tls ->
+                    tls.startHandshake()
+                    assertTrue(relay.outerAuthenticated.get())
+                    relay.tamper.set(true)
+                    noEcho { exchange(tls, MARKER) }
+                    assertTrue(relay.changed.get())
                 }
             }
         }
     }
 
-    @Test fun engineRejectsWrongPinClientIdentityAndApplicationProtocol(): Unit = Fixture().use { f ->
-        for (engine in listOf(f.engine(pin = f.phone.certificate), f.engine(protocol = "unrelated/1"), f.engine(identity = f.mac))) {
-            engine.use {
-                Socket("127.0.0.1", f.port).use { socket ->
-                    socket.soTimeout = 4_000
-                    assertThrows(IOException::class.java) {
-                        var batch = engine.start()
-                        while (true) {
-                            assertTrue(batch.plaintext.isEmpty())
-                            batch.encrypted.forEach { socket.outputStream.write(it.copyBytes()) }
-                            socket.outputStream.flush()
-                            val buffer = ByteArray(4_096)
-                            val count = socket.inputStream.read(buffer)
-                            batch = if (count < 0) engine.endOfInput() else engine.receive(buffer.copyOf(count))
+    @Test
+    fun engineExchangesFragmentedRecordsWithTheNativePeer() {
+        peer().use { native ->
+            for (readLimit in listOf(1, CHUNK_BYTES)) {
+                TcpRelay(native.port).use { relay ->
+                    Socket(loopback, relay.port).bounded().use { raw ->
+                        engine().use { tls ->
+                            val driver = EngineSocket(raw, tls, readLimit)
+                            driver.handshake()
+                            assertEquals(TLSClientState.OPEN, tls.state())
+                            assertContentEquals(largePayload(), driver.exchange(largePayload()))
                         }
                     }
-                    assertEquals(TLSClientState.FAILED, engine.state())
+                    assertOpaque(relay.capture(), largePayload().size)
                 }
             }
         }
     }
 
-    @Test fun engineLimitsAndAbortReleaseTheChannel(): Unit = Fixture().use { f ->
-        f.engine(budget = 1).use { engine ->
-            assertThrows(IOException::class.java) { engine.start() }
-            assertEquals(TLSClientState.FAILED, engine.state())
+    @Test
+    fun engineRejectsWrongPinClientIdentityAndApplicationProtocol() {
+        peer().use { native ->
+            val rejectedEngines =
+                listOf(
+                    engine(server = phone),
+                    engine(alpn = WRONG_ALPN),
+                    engine(identity = mac),
+                )
+            rejectedEngines.forEach { tls ->
+                tls.use {
+                    Socket(loopback, native.port).bounded().use { raw ->
+                        val driver = EngineSocket(raw, tls, CHUNK_BYTES)
+                        assertFailsWith<SSLException> {
+                            driver.handshake()
+                            // TLS 1.3 can finish locally before the server considers the client
+                            // certificate.
+                            driver.exchange(MARKER)
+                        }
+                        assertEquals(TLSClientState.FAILED, tls.state())
+                        assertEquals(0, driver.plaintext.size())
+                    }
+                }
+            }
         }
-        f.engine().use { engine ->
-            assertThrows(IllegalStateException::class.java) { engine.send(byteArrayOf(1)) }
-            val start = engine.start()
+    }
+
+    @Test
+    fun engineLimitsAndAbortReleaseTheChannel() {
+        engine(handshakeBudget = 1).use { tls ->
+            assertFailsWith<SSLException> { tls.start() }
+            assertEquals(TLSClientState.FAILED, tls.state())
+        }
+        engine().use { tls ->
+            assertFailsWith<IllegalStateException> { tls.send(MARKER) }
+            val start = tls.start()
+            assertEquals(TLSClientState.HANDSHAKING, start.state)
             assertEquals(0, start.consumedPlaintextBytes)
             assertTrue(start.plaintext.isEmpty())
-            assertThrows(IOException::class.java) { engine.receive(ByteArray(32_769)) }
-            assertEquals(TLSClientState.FAILED, engine.state())
+            assertTrue(start.encrypted.isNotEmpty())
+            assertFailsWith<SSLException> { tls.receive(ByteArray(CHUNK_BYTES + 1)) }
+            assertEquals(TLSClientState.FAILED, tls.state())
         }
-        f.engine().use { engine ->
-            engine.start()
-            assertThrows(IOException::class.java) { engine.endOfInput() }
-            assertEquals(TLSClientState.FAILED, engine.state())
-            engine.close()
-            assertEquals(TLSClientState.CLOSED, engine.state())
-            assertThrows(IllegalStateException::class.java) { engine.receive(byteArrayOf()) }
+        engine().use { tls ->
+            tls.start()
+            assertFailsWith<SSLException> { tls.endOfInput() }
+            assertEquals(TLSClientState.FAILED, tls.state())
+            tls.close()
+            assertEquals(TLSClientState.CLOSED, tls.state())
+            assertFailsWith<IllegalStateException> { tls.receive(byteArrayOf(1)) }
         }
     }
 
-    @Test fun sessionOwnsAFragmentedNativeTlsExchange(): Unit = Fixture().use { f ->
-        runBlocking {
-            withTimeout(8_000) {
-                val socket = Socket("127.0.0.1", f.port).apply { soTimeout = 4_000 }
-                val carrier = SocketRecords(socket)
-                val engine = f.engine()
-                val session = TLSRecordSession(this, engine, carrier, handshakeTimeoutMillis = 4_000)
-                try {
+    @Test
+    fun sessionOwnsAFragmentedNativeTlsExchange() = nativeTest {
+        peer().use { native ->
+            TcpRelay(native.port).use { relay ->
+                val raw = Socket()
+                val tls = engine()
+                val carrier = DirectTCPConnector {
+                    raw
+                }
+                    .connect(this, endpoint(relay.port), maximumMessageBytes = 311)
+                TLSRecordSession(this, tls, carrier, IO_WAIT).joined { session ->
                     session.awaitOpen()
-                    val payload = "synthetic-owned-session".repeat(2_500).toByteArray()
-                    val frame = ByteBuffer.allocate(payload.size + 4).putInt(payload.size).put(payload).array()
-                    val reply = async {
-                        val collected = ByteArrayOutputStream()
-                        while (collected.size() < frame.size) {
-                            val chunk = requireNotNull(session.receive())
-                            check(collected.size() + chunk.size <= frame.size)
-                            collected.write(chunk)
-                        }
-                        collected.toByteArray()
-                    }
-                    var offset = 0
-                    while (offset < frame.size) {
-                        val end = minOf(offset + 16_384, frame.size)
-                        session.send(frame.copyOfRange(offset, end))
-                        offset = end
-                    }
-                    assertArrayEquals(frame, reply.await())
-                } finally { session.closeAndJoin() }
-                assertTrue(socket.isClosed)
-                assertEquals(TLSClientState.CLOSED, engine.state())
+                    assertContentEquals(largePayload(), session.exchange(largePayload()))
+                }
+                assertTrue(raw.isClosed)
+                assertEquals(TLSClientState.CLOSED, tls.state())
             }
         }
     }
 
-    @Test fun sessionRejectsWrongPinAndReleasesTheNativeConnection(): Unit = Fixture().use { f ->
-        runBlocking {
-            withTimeout(8_000) {
-                val socket = Socket("127.0.0.1", f.port).apply { soTimeout = 4_000 }
-                val engine = f.engine(pin = f.phone.certificate)
-                val session = TLSRecordSession(this, engine, SocketRecords(socket), handshakeTimeoutMillis = 4_000)
-                try {
-                    var rejected = false
-                    try { session.awaitOpen() } catch (_: IOException) { rejected = true }
-                    assertTrue(rejected)
-                } finally { session.closeAndJoin() }
-                assertTrue(socket.isClosed)
-                assertEquals(TLSClientState.CLOSED, engine.state())
+    @Test
+    fun sessionRejectsWrongPinAndReleasesTheNativeConnection() = nativeTest {
+        peer().use { native ->
+            val raw = Socket()
+            val tls = engine(server = phone)
+            val carrier = DirectTCPConnector { raw }.connect(this, endpoint(native.port))
+            TLSRecordSession(this, tls, carrier, IO_WAIT).joined { session ->
+                assertFailsWith<IOException> { session.awaitOpen() }
+            }
+            assertTrue(raw.isClosed)
+            assertEquals(TLSClientState.CLOSED, tls.state())
+        }
+    }
+
+    @Test
+    fun ownedSessionCrossesThePlatformHttpsRelayConnector() = nativeTest {
+        peer().use { native ->
+            platformRelay(native).use { relay ->
+                val carrier = relay.connect(this)
+                assertEquals(311, carrier.maximumMessageBytes)
+                val tls = engine()
+                TLSRecordSession(this, tls, carrier, IO_WAIT).joined { session ->
+                    session.awaitOpen()
+                    assertContentEquals(largePayload(), session.exchange(largePayload()))
+                }
+                assertEquals(TLSClientState.CLOSED, tls.state())
+                relay.assertAccessHeaders()
+                assertOpaque(relay.capture(), largePayload().size)
             }
         }
     }
 
-    @Test fun ownedSessionCrossesThePlatformHttpsRelayConnector(): Unit = Fixture().use { f ->
-        WebSocketTLSRelay(f.port, bridgeClient = false, connectorMode = true).use { relay ->
-            runBlocking {
-                withTimeout(10_000) {
-                    val carrier = relay.connector.connect(this, relay.endpoint,
-                        RelayAccessCredential(relay.endpoint, "synthetic-id", "synthetic-secret"), maximumMessageBytes = 311)
-                    val engine = f.engine()
-                    val session = TLSRecordSession(this, engine, carrier, handshakeTimeoutMillis = 4_000)
-                    try {
-                        session.awaitOpen()
-                        val payload = "synthetic-connector-private".repeat(2_000).toByteArray()
-                        val frame = ByteBuffer.allocate(payload.size + 4).putInt(payload.size).put(payload).array()
-                        val reply = async {
-                            val collected = ByteArrayOutputStream()
-                            while (collected.size() < frame.size) collected.write(requireNotNull(session.receive()))
-                            collected.toByteArray()
-                        }
-                        var offset = 0
-                        while (offset < frame.size) {
-                            val end = minOf(offset + 16_384, frame.size)
-                            session.send(frame.copyOfRange(offset, end)); offset = end
-                        }
-                        assertArrayEquals(frame, reply.await())
-                        assertFalse(String(relay.capture(), Charsets.ISO_8859_1).contains("synthetic-connector-private"))
-                    } finally { session.closeAndJoin() }
-                    assertEquals(TLSClientState.CLOSED, engine.state())
+    @Test
+    fun engineUsesWebSocketDirectlyWithoutAClientSocketBridge() {
+        peer().use { native ->
+            WebSocketTLSRelay(native.port, bridgeClient = false).use { relay ->
+                engine().use { tls ->
+                    EngineWebSocketFixture(relay, tls).use { driver ->
+                        driver.handshake()
+                        assertContentEquals(largePayload(), driver.exchange(largePayload()))
+                    }
+                }
+                assertTrue(relay.outerAuthenticated.get())
+                assertOpaque(relay.capture(), largePayload().size)
+            }
+        }
+    }
+
+    @Test
+    fun directWebSocketCannotOverrideTheEnginePin() {
+        peer().use { native ->
+            WebSocketTLSRelay(native.port, bridgeClient = false).use { relay ->
+                engine(server = phone).use { tls ->
+                    EngineWebSocketFixture(relay, tls).use { driver ->
+                        assertFailsWith<SSLException> { driver.handshake() }
+                        assertEquals(TLSClientState.FAILED, tls.state())
+                    }
+                }
+                assertTrue(relay.outerAuthenticated.get())
+            }
+        }
+    }
+
+    @Test
+    fun directWebSocketRejectsOuterTrustFailureBeforeInnerBytes() {
+        peer().use { native ->
+            WebSocketTLSRelay(native.port, trustOuter = false, bridgeClient = false).use { relay ->
+                engine().use { tls ->
+                    EngineWebSocketFixture(relay, tls).use { driver ->
+                        assertFailsWith<IOException> { driver.handshake() }
+                        assertEquals(TLSClientState.NEW, tls.state())
+                    }
+                }
+                assertFalse(relay.outerAuthenticated.get())
+                assertContentEquals(ByteArray(0), relay.capture())
+            }
+        }
+    }
+
+    @Test
+    fun directWebSocketTamperingCannotProduceAnEngineReply() {
+        peer().use { native ->
+            WebSocketTLSRelay(native.port, bridgeClient = false).use { relay ->
+                engine().use { tls ->
+                    EngineWebSocketFixture(relay, tls).use { driver ->
+                        driver.handshake()
+                        assertTrue(relay.outerAuthenticated.get())
+                        relay.tamper.set(true)
+                        val error = assertFailsWith<IOException> { driver.exchange(MARKER) }
+                        assertFalse(error.message.orEmpty().contains("timed out"))
+                        assertTrue(relay.changed.get())
+                    }
                 }
             }
         }
     }
 
-    @Test fun negotiatedHostsExchangeSessionBoundMessagesThroughTheHttpsRelay(): Unit = Fixture(negotiate = true).use { f ->
-        WebSocketTLSRelay(f.port, bridgeClient = false, connectorMode = true).use { relay ->
-            runBlocking {
-                withTimeout(10_000) {
-                    val carrier = relay.connector.connect(this, relay.endpoint,
-                        RelayAccessCredential(relay.endpoint, "synthetic-id", "synthetic-secret"), maximumMessageBytes = 311)
-                    val session = TLSRecordSession(this, f.engine(), carrier, handshakeTimeoutMillis = 4_000)
-                    val scope = ChannelScope(ByteArray(16) { 1 }, ByteArray(16) { 2 }, ByteArray(16) { 3 }, ByteArray(16) { 4 })
-                    try {
-                        val channel = NegotiatedTLSChannel.connect(session, scope, emptyList(), emptySet(), 65_536, timeoutMillis = 4_000)
-                        try {
-                            assertEquals(1uL, channel.negotiated.envelopeVersion)
-                            for (payload in listOf("synthetic-negotiated-private".repeat(1_900).toByteArray(), byteArrayOf(1, 2, 3))) {
-                                channel.send(payload); assertArrayEquals(payload, channel.receive())
+    @Test
+    fun negotiatedHostsExchangeSessionBoundMessagesThroughTheHttpsRelay() = nativeTest {
+        negotiatedPeer().use { native ->
+            platformRelay(native).use { relay ->
+                openChannel(native, relay = relay).joined { channel ->
+                    assertEnrollment(channel, EnrolledChannelPurpose.APPROVALS)
+                    for (payload in
+                        listOf(largePayload(), "second negotiated message".toByteArray())) {
+                        channel.send(payload)
+                        assertContentEquals(payload, channel.receive())
+                    }
+                }
+                assertOpaque(relay.capture(), largePayload().size)
+            }
+        }
+    }
+
+    @Test
+    fun pendingSnapshotPurposeCrossesNativeTlsDirectlyAndThroughTheRelay() = nativeTest {
+        negotiatedPeer().use { native ->
+            val purpose = EnrolledChannelPurpose.PENDING_SNAPSHOT
+            val query =
+                PendingRequestSnapshotFrame.Query(id(16, 32), 4u, 1024u, listOf(id(9))).encode()
+            for (throughRelay in listOf(false, true)) {
+                val relay = if (throughRelay) platformRelay(native) else null
+                relay.use {
+                    openChannel(native, purpose, relay = relay).joined { channel ->
+                        assertEnrollment(channel, purpose)
+                        channel.send(query)
+                        assertContentEquals(query, channel.receive())
+                    }
+                    relay?.let {
+                        assertOpaque(
+                            it.capture(),
+                            marker = "dev.remozio.pending.snapshot".toByteArray(),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun pendingSnapshotPurposeRejectsWrongScopeBeforeApplicationData() = nativeTest {
+        negotiatedPeer().use { native ->
+            rejectWrongEnrollment(native, EnrolledChannelPurpose.PENDING_SNAPSHOT)
+        }
+    }
+
+    @Test
+    fun recoveryPurposeCarriesPreflightAndMaximumTokenOverNativeTlsAndOpaqueRelay() = nativeTest {
+        val purpose = EnrolledChannelPurpose.PUSH_RECOVERY
+        negotiatedPeer(
+                "pushRecovery" to JsonPrimitive(true),
+                "maximumPayloadBytes" to JsonPrimitive(1024),
+            )
+            .use { native ->
+                for (throughRelay in listOf(false, true)) {
+                    val relay = if (throughRelay) platformRelay(native) else null
+                    relay.use {
+                        openChannel(
+                                native,
+                                purpose,
+                                relay = relay,
+                                maximumPayload = PhonePushRecoveryFrame.MAXIMUM_BYTES,
+                            )
+                            .joined { channel ->
+                                assertEnrollment(channel, purpose)
+                                assertNoApprovalCapabilities(channel)
+                                val probe = PhonePushRecoveryFrame.Probe(id(21))
+                                channel.send(probe.encode())
+                                val ready =
+                                    assertIs<PhonePushRecoveryFrame.Ready>(
+                                        PhonePushRecoveryFrame.decode(
+                                            assertNotNull(channel.receive()),
+                                        ),
+                                    )
+                                assertEquals(probe.correlationID, ready.correlationID)
+                                val offer = maximumToken()
+                                val resume = PhonePushRecoveryFrame.Resume(id(22), offer)
+                                assertTrue(resume.encode().size > 1024)
+                                channel.send(resume.encode())
+                                val reply =
+                                    assertIs<PhonePushRecoveryFrame.State>(
+                                        PhonePushRecoveryFrame.decode(
+                                            assertNotNull(channel.receive()),
+                                        ),
+                                    )
+                                assertEquals(resume.correlationID, reply.correlationID)
+                                assertEquals(enrolledScope(), reply.state.metadata.scope)
+                                assertContentEquals(
+                                    MessageDigest.getInstance("SHA-256")
+                                        .digest(offer.token.toByteArray()),
+                                    reply.state.metadata.tokenDigest,
+                                )
+                                assertEquals(
+                                    PhonePushRecoveryPhase.MAPPING_OBSERVED,
+                                    reply.state.phase,
+                                )
+                                assertEquals(4uL, reply.state.observationAgeMilliseconds)
                             }
-                            assertFalse(String(relay.capture(), Charsets.ISO_8859_1).contains("synthetic-negotiated-private"))
-                        } finally { channel.closeAndJoin() }
-                    } finally { session.closeAndJoin() }
+                        relay?.let {
+                            assertOpaque(it.capture(), marker = TOKEN_MARKER.toByteArray())
+                        }
+                    }
+                }
+            }
+    }
+
+    @Test
+    fun recoveryPurposeRefusalPrecedesAnyTokenOverNativeTls() = nativeTest {
+        negotiatedPeer(
+                "pushRecovery" to JsonPrimitive(true),
+                "recoverySupported" to JsonPrimitive(false),
+            )
+            .use { native ->
+                val purpose = EnrolledChannelPurpose.PUSH_RECOVERY
+                openChannel(native, purpose, maximumPayload = PhonePushRecoveryFrame.MAXIMUM_BYTES)
+                    .joined { channel ->
+                        assertEnrollment(channel, purpose)
+                        val probe = PhonePushRecoveryFrame.Probe(id(24))
+                        channel.send(probe.encode())
+                        val outcome =
+                            assertIs<PhonePushRecoveryFrame.Outcome>(
+                                PhonePushRecoveryFrame.decode(assertNotNull(channel.receive())),
+                            )
+                        assertEquals(probe.correlationID, outcome.correlationID)
+                        assertEquals(PhonePushRecoveryFailure.INCOMPATIBLE, outcome.failure)
+                    }
+            }
+    }
+
+    @Test
+    fun registrationPurposeCarriesMaximumTokenDirectlyAndThroughTheRelayWithItsOwnBudget() =
+        nativeTest {
+            val purpose = EnrolledChannelPurpose.PUSH_REGISTRATION
+            negotiatedPeer(
+                    "pushRegistration" to JsonPrimitive(true),
+                    "maximumPayloadBytes" to JsonPrimitive(1024),
+                )
+                .use { native ->
+                    for (throughRelay in listOf(false, true)) {
+                        val relay = if (throughRelay) platformRelay(native) else null
+                        relay.use {
+                            openChannel(
+                                    native,
+                                    purpose,
+                                    relay = relay,
+                                    maximumPayload = PhonePushRegistrationFrame.MAXIMUM_BYTES,
+                                )
+                                .joined { channel ->
+                                    assertEnrollment(channel, purpose)
+                                    assertNoApprovalCapabilities(channel)
+                                    val offer =
+                                        PhonePushRegistrationFrame.Offer(id(25), maximumToken())
+                                    val encoded = offer.encode()
+                                    assertTrue(encoded.size > 1024)
+                                    channel.send(encoded)
+                                    val reply =
+                                        assertIs<PhonePushRegistrationFrame.Outcome>(
+                                            PhonePushRegistrationFrame.decode(
+                                                assertNotNull(channel.receive()),
+                                            ),
+                                        )
+                                    assertEquals(offer.correlationID, reply.correlationID)
+                                    assertEquals(
+                                        PhonePushRegistrationOutcome.INCOMPATIBLE,
+                                        reply.outcome,
+                                    )
+                                }
+                            relay?.let {
+                                assertOpaque(it.capture(), marker = TOKEN_MARKER.toByteArray())
+                            }
+                        }
+                    }
+                }
+        }
+
+    @Test
+    fun registrationPurposeRejectsTheWrongEnrollmentBeforeApplicationData() = nativeTest {
+        negotiatedPeer("pushRegistration" to JsonPrimitive(true)).use { native ->
+            rejectWrongEnrollment(native, EnrolledChannelPurpose.PUSH_REGISTRATION)
+        }
+    }
+
+    @Test
+    fun receiptPurposeCrossesNativeTlsDirectlyAndThroughTheRelay() = nativeTest {
+        val purpose = EnrolledChannelPurpose.PAIRING_RECEIPT
+        negotiatedPeer("receiptRecovery" to JsonPrimitive(true)).use { native ->
+            for (throughRelay in listOf(false, true)) {
+                val relay = if (throughRelay) platformRelay(native) else null
+                relay.use {
+                    openChannel(
+                            native,
+                            purpose,
+                            relay = relay,
+                            maximumPayload = PairingReceiptFrame.MAXIMUM_BYTES,
+                        )
+                        .joined { channel ->
+                            assertEnrollment(channel, purpose)
+                            val query = PairingReceiptFrame.Query(id(26))
+                            channel.send(query.encode())
+                            val reply =
+                                assertIs<PairingReceiptFrame.Response>(
+                                    PairingReceiptFrame.decode(assertNotNull(channel.receive())),
+                                )
+                            assertEquals(query.setupID, reply.setupID)
+                            assertContentEquals(id(8, 64), reply.signature?.copyBytes())
+                        }
                 }
             }
         }
     }
 
-    /** Synthetic echo proves ALPN, pins, scope and encrypted framing. It makes no Root snapshot claim. */
-    @Test fun pendingSnapshotPurposeCrossesNativeTlsDirectlyAndThroughTheRelay(): Unit =
-        Fixture(negotiate = true, commandMessages = true).use { f ->
-            WebSocketTLSRelay(f.port, bridgeClient = false, connectorMode = true).use { relay ->
+    @Test
+    fun signedMessagesReachTheInboxAfterACaptureRefusalThroughTheNegotiatedHttpsRelay(): Unit =
+        negotiatedPeer("commandMessages" to JsonPrimitive(true)).use { f ->
+            val limits = CborLimits(32768, 32, 4096)
+            val key = certificate("command-authority").keyPair
+            fun id(value: Int, count: Int = 16) = ByteArray(count) { value.toByte() }
+            val authority = point(key)
+            val capture = commandCapture()
+            val captures = CommandCaptureBudgetFixture(capture, limits)
+            fun request(requestID: Int, bytes: ByteArray) =
+                IssuedRequestPayload(
+                    RequestContract(RequestKind.COMMAND, 1u, 1u),
+                    id(1),
+                    id(2),
+                    id(requestID),
+                    id(9, 32),
+                    emptySet(),
+                    1000u,
+                    61000u,
+                    bytes,
+                    listOf(CapturedAction(ActionChoice.EXECUTE, ActionScope.CurrentRequest)),
+                    limits,
+                    limits,
+                )
+            fun message(
+                body: ByteArray,
+                type: ApprovalMessageType,
+                purpose: SigningPurpose,
+            ): ByteArray {
+                val signature =
+                    sign(key, SigningInput.make(1u, type, purpose, body, limits, limits))
+                return ApprovalMessage(1u, type, purpose, body, signature).encode(limits.maxBytes)
+            }
+            fun issued(request: IssuedRequestPayload) =
+                message(
+                    request.encode(limits),
+                    ApprovalMessageType.REQUEST,
+                    SigningPurpose.ISSUED_REQUEST,
+                )
+            fun terminal(request: IssuedRequestPayload) =
+                message(
+                    RequestStatusPayload(
+                            id(1),
+                            id(2),
+                            request.requestID,
+                            request.requestDigest(limits, limits),
+                            request.challenge,
+                            2u,
+                            RequestPhase.EXPIRED,
+                            RequestStatusReason.AUTHORIZATION_EXPIRED,
+                            id(10),
+                            60000u,
+                            null,
+                            null,
+                            false,
+                            60000u,
+                            null,
+                        )
+                        .encode(limits),
+                    ApprovalMessageType.STATUS,
+                    SigningPurpose.STATUS,
+                )
+            val refused = request(7, captures.longCapture)
+            CommandRequestInbox(1, 4).use { inbox ->
+                val enrollment = inbox.add(id(1), id(2), authority, captures.receiverLimits)
                 runBlocking {
-                    withTimeout(20_000) {
-                        for (useRelay in listOf(false, true)) {
-                            val scope = ChannelScope(ByteArray(16) { 1 }, ByteArray(16) { 2 }, ByteArray(16) { 3 }, ByteArray(16) { 4 })
-                            val requests = listOf(ChannelRequestCapability(0u, 1u, 1u, emptySet()))
-                            val connector = ApprovalChannelConnector(f.phone.keyManagers, f.mac.certificate.publicKey.encoded,
-                                scope, requests, emptySet(), 65_536, purpose = EnrolledChannelPurpose.PENDING_SNAPSHOT)
-                            val channel = connector.connect(this,
-                                if (useRelay) emptyFlow() else flowOf(ApprovalCarrierRoute { owner ->
-                                    DirectTCPConnector().connect(owner, InetSocketAddress("127.0.0.1", f.port))
-                                }), if (!useRelay) null else ApprovalCarrierRoute { owner ->
-                                    relay.connector.connect(owner, relay.endpoint,
-                                        RelayAccessCredential(relay.endpoint, "synthetic-id", "synthetic-secret"), maximumMessageBytes = 311)
-                                })
-                            try {
-                                assertEquals(EnrolledChannelPurpose.PENDING_SNAPSHOT, channel.purpose)
-                                assertEquals(scope, channel.negotiated.peer.scope)
-                                val query = PendingRequestSnapshotFrame.Query(ByteArray(32) { 21 }, 8u, 32_768u,
-                                    listOf(ByteArray(16) { 9 })).encode()
-                                channel.send(query); assertArrayEquals(query, channel.receive())
-                            } finally { channel.closeAndJoin() }
-                        }
-                        assertFalse(String(relay.capture(), Charsets.ISO_8859_1).contains("dev.remozio.pending.snapshot"))
-                    }
-                }
-            }
-        }
-
-    @Test fun pendingSnapshotPurposeRejectsWrongScopeBeforeApplicationData(): Unit =
-        Fixture(negotiate = true, commandMessages = true).use { f ->
-            runBlocking {
-                withTimeout(10_000) {
-                    val scope = ChannelScope(ByteArray(16) { 1 }, ByteArray(16) { 2 }, ByteArray(16) { 5 }, ByteArray(16) { 4 })
-                    val connector = ApprovalChannelConnector(f.phone.keyManagers, f.mac.certificate.publicKey.encoded,
-                        scope, listOf(ChannelRequestCapability(0u, 1u, 1u, emptySet())), emptySet(), 65_536,
-                        purpose = EnrolledChannelPurpose.PENDING_SNAPSHOT)
-                    var refused = false
-                    try {
-                        connector.connect(this, flowOf(ApprovalCarrierRoute { owner ->
-                            DirectTCPConnector().connect(owner, InetSocketAddress("127.0.0.1", f.port))
-                        }), null).closeAndJoin()
-                    } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-                    catch (_: java.io.IOException) { refused = true }
-                    assertTrue(refused)
-                }
-            }
-        }
-
-    @Test fun recoveryPurposeCarriesPreflightAndMaximumTokenOverNativeTlsAndOpaqueRelay(): Unit =
-        Fixture(negotiate = true, pushRecovery = true, maximumPayloadBytes = 1024).use { f ->
-            WebSocketTLSRelay(f.port, bridgeClient = false, connectorMode = true).use { relay ->
-                runBlocking {
-                    withTimeout(20_000) {
-                        for (useRelay in listOf(false, true)) {
-                            val scope = ChannelScope(ByteArray(16) { 1 }, ByteArray(16) { 2 }, ByteArray(16) { 3 }, ByteArray(16) { 4 })
-                            val connector = ApprovalChannelConnector(f.phone.keyManagers, f.mac.certificate.publicKey.encoded,
-                                scope, emptyList(), emptySet(), PhonePushRecoveryFrame.MAXIMUM_BYTES,
-                                purpose = EnrolledChannelPurpose.PUSH_RECOVERY)
-                            val channel = connector.connect(this,
-                                if (useRelay) emptyFlow() else flowOf(ApprovalCarrierRoute { owner ->
-                                    DirectTCPConnector().connect(owner, InetSocketAddress("127.0.0.1", f.port))
-                                }), if (!useRelay) null else ApprovalCarrierRoute { owner ->
-                                    relay.connector.connect(owner, relay.endpoint,
-                                        RelayAccessCredential(relay.endpoint, "synthetic-id", "synthetic-secret"), maximumMessageBytes = 311)
-                                })
-                            try {
-                                assertEquals(EnrolledChannelPurpose.PUSH_RECOVERY, channel.purpose)
-                                assertTrue(channel.negotiated.peer.requests.isEmpty()); assertTrue(channel.negotiated.peer.auditVersions.isEmpty())
-                                val probeID = ByteArray(16) { 30 }; val resumeID = ByteArray(16) { 31 }
-                                channel.send(PhonePushRecoveryFrame.Probe(probeID).encode())
-                                val ready = PhonePushRecoveryFrame.decode(requireNotNull(channel.receive())) as PhonePushRecoveryFrame.Ready
-                                assertArrayEquals(probeID, ready.correlationID.copyBytes())
-                                val token = "synthetic-private-recovery-token-".repeat(200).take(4096)
-                                channel.send(PhonePushRecoveryFrame.Resume(resumeID, PhonePushTokenOffer(token, "project", "123", "dev.sebastiano.remozio.android")).encode())
-                                val response = PhonePushRecoveryFrame.decode(requireNotNull(channel.receive())) as PhonePushRecoveryFrame.State
-                                assertArrayEquals(resumeID, response.correlationID.copyBytes()); assertEquals(scope, response.state.metadata.scope)
-                                assertArrayEquals(java.security.MessageDigest.getInstance("SHA-256").digest(token.toByteArray()), response.state.metadata.tokenDigest)
-                                assertEquals(PhonePushRecoveryPhase.MAPPING_OBSERVED, response.state.phase)
-                                assertEquals(4uL, response.state.observationAgeMilliseconds)
-                            } finally { channel.closeAndJoin() }
-                        }
-                    }
-                }
-                assertFalse(String(relay.capture(), Charsets.ISO_8859_1).contains("synthetic-private-recovery-token-"))
-            }
-        }
-
-    @Test fun recoveryPurposeRefusalPrecedesAnyTokenOverNativeTls(): Unit =
-        Fixture(negotiate = true, pushRecovery = true, recoverySupported = false).use { f ->
-            runBlocking {
-                withTimeout(10_000) {
-                    val scope = ChannelScope(ByteArray(16) { 1 }, ByteArray(16) { 2 }, ByteArray(16) { 3 }, ByteArray(16) { 4 })
-                    val connector = ApprovalChannelConnector(f.phone.keyManagers, f.mac.certificate.publicKey.encoded,
-                        scope, emptyList(), emptySet(), PhonePushRecoveryFrame.MAXIMUM_BYTES, purpose = EnrolledChannelPurpose.PUSH_RECOVERY)
-                    val channel = connector.connect(this, flowOf(ApprovalCarrierRoute { owner ->
-                        DirectTCPConnector().connect(owner, InetSocketAddress("127.0.0.1", f.port))
-                    }), null)
-                    try {
-                        channel.send(PhonePushRecoveryFrame.Probe(ByteArray(16) { 30 }).encode())
-                        val response = PhonePushRecoveryFrame.decode(requireNotNull(channel.receive())) as PhonePushRecoveryFrame.Outcome
-                        assertEquals(PhonePushRecoveryFailure.INCOMPATIBLE, response.failure)
-                    } finally { channel.closeAndJoin() }
-                }
-            }
-        }
-
-    @Test fun registrationPurposeCarriesMaximumTokenDirectlyAndThroughTheRelayWithItsOwnBudget(): Unit =
-        Fixture(negotiate = true, pushRegistration = true, maximumPayloadBytes = 1024).use { f ->
-            WebSocketTLSRelay(f.port, bridgeClient = false, connectorMode = true).use { relay ->
-                runBlocking {
-                    withTimeout(20_000) {
-                        for (useRelay in listOf(false, true)) {
-                            val scope = ChannelScope(ByteArray(16) { 1 }, ByteArray(16) { 2 }, ByteArray(16) { 3 }, ByteArray(16) { 4 })
-                            val connector = ApprovalChannelConnector(f.phone.keyManagers, f.mac.certificate.publicKey.encoded,
-                                scope, emptyList(), emptySet(), PhonePushRegistrationFrame.MAXIMUM_BYTES,
-                                purpose = EnrolledChannelPurpose.PUSH_REGISTRATION)
-                            val channel = connector.connect(this,
-                                if (useRelay) emptyFlow() else flowOf(ApprovalCarrierRoute { owner ->
-                                    DirectTCPConnector().connect(owner, InetSocketAddress("127.0.0.1", f.port))
-                                }), if (!useRelay) null else ApprovalCarrierRoute { owner ->
-                                    relay.connector.connect(owner, relay.endpoint,
-                                        RelayAccessCredential(relay.endpoint, "synthetic-id", "synthetic-secret"), maximumMessageBytes = 311)
-                                })
-                            try {
-                                assertEquals(EnrolledChannelPurpose.PUSH_REGISTRATION, channel.purpose)
-                                assertTrue(channel.negotiated.peer.requests.isEmpty()); assertTrue(channel.negotiated.peer.auditVersions.isEmpty())
-                                val token = "synthetic-private-provider-token-".repeat(200).take(4096)
-                                val id = ByteArray(16) { 31 }
-                                channel.send(PhonePushRegistrationFrame.Offer(id, PhonePushTokenOffer(token, "project", "123", "dev.sebastiano.remozio.android")).encode())
-                                val response = PhonePushRegistrationFrame.decode(requireNotNull(channel.receive())) as PhonePushRegistrationFrame.Outcome
-                                assertArrayEquals(id, response.correlationID.copyBytes())
-                                assertEquals(PhonePushRegistrationOutcome.INCOMPATIBLE, response.outcome)
-                            } finally { channel.closeAndJoin() }
-                        }
-                    }
-                }
-                assertFalse(String(relay.capture(), Charsets.ISO_8859_1).contains("synthetic-private-provider-token-"))
-            }
-        }
-
-    @Test fun registrationPurposeRejectsTheWrongEnrollmentBeforeApplicationData(): Unit =
-        Fixture(negotiate = true, pushRegistration = true).use { f ->
-            runBlocking {
-                withTimeout(10_000) {
-                    val scope = ChannelScope(ByteArray(16) { 1 }, ByteArray(16) { 2 }, ByteArray(16) { 5 }, ByteArray(16) { 4 })
-                    val connector = ApprovalChannelConnector(f.phone.keyManagers, f.mac.certificate.publicKey.encoded,
-                        scope, emptyList(), emptySet(), PhonePushRegistrationFrame.MAXIMUM_BYTES,
-                        purpose = EnrolledChannelPurpose.PUSH_REGISTRATION)
-                    var refused = false
-                    try {
-                        connector.connect(this, flowOf(ApprovalCarrierRoute { owner ->
-                            DirectTCPConnector().connect(owner, InetSocketAddress("127.0.0.1", f.port))
-                        }), null).closeAndJoin()
-                    } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-                    catch (_: java.io.IOException) { refused = true }
-                    assertTrue(refused)
-                }
-            }
-        }
-
-    @Test fun receiptPurposeCrossesNativeTlsDirectlyAndThroughTheRelay(): Unit =
-        Fixture(negotiate = true, receiptRecovery = true).use { f ->
-            WebSocketTLSRelay(f.port, bridgeClient = false, connectorMode = true).use { relay ->
-                runBlocking {
-                    withTimeout(20_000) {
-                        for (useRelay in listOf(false, true)) {
-                            val scope = ChannelScope(ByteArray(16) { 1 }, ByteArray(16) { 2 }, ByteArray(16) { 3 }, ByteArray(16) { 4 })
-                            val connector = ApprovalChannelConnector(f.phone.keyManagers, f.mac.certificate.publicKey.encoded,
-                                scope, emptyList(), emptySet(), PairingReceiptFrame.MAXIMUM_BYTES,
-                                purpose = EnrolledChannelPurpose.PAIRING_RECEIPT)
-                            val channel = connector.connect(this,
-                                if (useRelay) emptyFlow() else flowOf(ApprovalCarrierRoute { owner ->
-                                    DirectTCPConnector().connect(owner, InetSocketAddress("127.0.0.1", f.port))
-                                }), if (!useRelay) null else ApprovalCarrierRoute { owner ->
-                                    relay.connector.connect(owner, relay.endpoint,
-                                        RelayAccessCredential(relay.endpoint, "synthetic-id", "synthetic-secret"), maximumMessageBytes = 311)
-                                })
-                            try {
-                                assertEquals(EnrolledChannelPurpose.PAIRING_RECEIPT, channel.purpose)
-                                val setupID = ByteArray(16) { 31 }
-                                channel.send(PairingReceiptFrame.Query(setupID).encode())
-                                val response = PairingReceiptFrame.decode(requireNotNull(channel.receive())) as PairingReceiptFrame.Response
-                                assertArrayEquals(setupID, response.setupID.copyBytes())
-                                assertArrayEquals(ByteArray(64) { 8 }, requireNotNull(response.signature).copyBytes())
-                            } finally { channel.closeAndJoin() }
-                        }
-                    }
-                }
-            }
-        }
-
-    @Test fun signedMessagesReachTheInboxAfterACaptureRefusalThroughTheNegotiatedHttpsRelay(): Unit = Fixture(negotiate = true, commandMessages = true).use { f ->
-        val limits = CborLimits(32768, 32, 4096)
-        val key = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
-        fun id(value: Int, count: Int = 16) = ByteArray(count) { value.toByte() }
-        fun scalar(n: java.math.BigInteger) = n.toByteArray().takeLast(32).toByteArray().let { ByteArray(32 - it.size) + it }
-        val point = (key.public as ECPublicKey).w
-        val authority = byteArrayOf(4) + scalar(point.affineX) + scalar(point.affineY)
-        val capture = File(checkNotNull(System.getProperty("remozio.test.commandCapture"))).readBytes()
-        val captures = CommandCaptureBudgetFixture(capture, limits)
-        fun request(requestID: Int, bytes: ByteArray) = IssuedRequestPayload(
-            RequestContract(RequestKind.COMMAND, 1u, 1u), id(1), id(2), id(requestID), id(9, 32),
-            emptySet(), 1000u, 61000u, bytes, listOf(CapturedAction(ActionChoice.EXECUTE, ActionScope.CurrentRequest)), limits, limits)
-        fun message(body: ByteArray, type: ApprovalMessageType, purpose: SigningPurpose): ByteArray {
-            val signature = P256SignatureEncoding.fromDer(Signature.getInstance("SHA256withECDSA").run {
-                initSign(key.private); update(SigningInput.make(1u, type, purpose, body, limits, limits)); sign()
-            })
-            return ApprovalMessage(1u, type, purpose, body, signature).encode(limits.maxBytes)
-        }
-        fun issued(request: IssuedRequestPayload) =
-            message(request.encode(limits), ApprovalMessageType.REQUEST, SigningPurpose.ISSUED_REQUEST)
-        fun terminal(request: IssuedRequestPayload) = message(RequestStatusPayload(id(1), id(2), request.requestID,
-            request.requestDigest(limits, limits), request.challenge, 2u, RequestPhase.EXPIRED,
-            RequestStatusReason.AUTHORIZATION_EXPIRED, id(10), 60000u, null, null, false, 60000u, null).encode(limits),
-            ApprovalMessageType.STATUS, SigningPurpose.STATUS)
-        val refused = request(7, captures.longCapture)
-        CommandRequestInbox(1, 4).use { inbox ->
-            val enrollment = inbox.add(id(1), id(2), authority, captures.receiverLimits)
-            runBlocking {
-                repeat(2) { attempt ->
-                    WebSocketTLSRelay(f.port, bridgeClient = false, connectorMode = true).use { relay ->
-                        withTimeout(10_000) {
-                            val next = request(8 + attempt, captures.shortCapture)
-                            val carrier = relay.connector.connect(this, relay.endpoint,
-                                RelayAccessCredential(relay.endpoint, "synthetic-id", "synthetic-secret"), maximumMessageBytes = 311)
-                            val session = TLSRecordSession(this, f.engine(), carrier, handshakeTimeoutMillis = 4_000)
-                            try {
-                                val channel = NegotiatedTLSChannel.connect(session, ChannelScope(id(1), id(2), id(3), id(4)),
-                                    listOf(ChannelRequestCapability(0u, 1u, 1u, emptySet())), emptySet(), 65536, timeoutMillis = 4_000)
+                    repeat(2) { attempt ->
+                        WebSocketTLSRelay(f.port, bridgeClient = false, connectorMode = true).use {
+                            relay ->
+                            withTimeout(10_000) {
+                                val next = request(8 + attempt, captures.shortCapture)
+                                val carrier =
+                                    relay.connector.connect(
+                                        this,
+                                        relay.endpoint,
+                                        RelayAccessCredential(
+                                            relay.endpoint,
+                                            "synthetic-id",
+                                            "synthetic-secret",
+                                        ),
+                                        maximumMessageBytes = 311,
+                                    )
+                                val session =
+                                    TLSRecordSession(
+                                        this,
+                                        engine(
+                                            alpn =
+                                                EnrolledChannelPurpose.APPROVALS
+                                                    .applicationProtocol,
+                                        ),
+                                        carrier,
+                                        handshakeTimeoutMillis = 4_000,
+                                    )
                                 try {
-                                    val receiver = CommandRequestReceiver.bind(enrollment, channel, id(3), id(4),
-                                        queryRetainedOnStart = false) { ElapsedInstant(0, 100u) }
-                                    val receiving = async { receiver.run() }
+                                    val channel =
+                                        NegotiatedTLSChannel.connect(
+                                            session,
+                                            ChannelScope(id(1), id(2), id(3), id(4)),
+                                            listOf(
+                                                ChannelRequestCapability(0u, 1u, 1u, emptySet()),
+                                            ),
+                                            emptySet(),
+                                            65536,
+                                            timeoutMillis = 4_000,
+                                        )
                                     try {
-                                        channel.send(issued(refused))
-                                        channel.send(terminal(refused))
-                                        channel.send(issued(next))
-                                        val id = CborValue.Bytes(next.requestID)
-                                        val owner = enrollment.requestSessions.first { rows -> rows.any { it.identity.requestID == id } }
-                                            .single { it.identity.requestID == id }
-                                        assertNotNull(owner.snapshot(ElapsedInstant(0, 100u)).capture)
-                                        channel.send(terminal(next))
-                                        owner.revisions.first { it == 2uL }
-                                        assertNull(owner.snapshot(ElapsedInstant(0, 100u)).capture)
-                                        assertEquals(RequestPhase.EXPIRED, owner.snapshot(ElapsedInstant(0, 100u)).status!!.status.phase)
-                                        assertTrue(receiver.captureOmitted)
-                                        assertTrue(receiving.isActive)
-                                        assertEquals(attempt + 1, enrollment.sessions().size)
+                                        val receiver =
+                                            CommandRequestReceiver.bind(
+                                                enrollment,
+                                                channel,
+                                                id(3),
+                                                id(4),
+                                                queryRetainedOnStart = false,
+                                            ) {
+                                                ElapsedInstant(0, 100u)
+                                            }
+                                        val receiving = async { receiver.run() }
+                                        try {
+                                            channel.send(issued(refused))
+                                            channel.send(terminal(refused))
+                                            channel.send(issued(next))
+                                            val id = CborValue.Bytes(next.requestID)
+                                            val owner =
+                                                enrollment.requestSessions
+                                                    .first { rows ->
+                                                        rows.any { it.identity.requestID == id }
+                                                    }
+                                                    .single { it.identity.requestID == id }
+                                            assertNotNull(
+                                                owner.snapshot(ElapsedInstant(0, 100u)).capture,
+                                            )
+                                            channel.send(terminal(next))
+                                            owner.revisions.first { it == 2uL }
+                                            assertNull(
+                                                owner.snapshot(ElapsedInstant(0, 100u)).capture,
+                                            )
+                                            assertEquals(
+                                                RequestPhase.EXPIRED,
+                                                owner
+                                                    .snapshot(ElapsedInstant(0, 100u))
+                                                    .status!!
+                                                    .status
+                                                    .phase,
+                                            )
+                                            assertTrue(receiver.captureOmitted)
+                                            assertTrue(receiving.isActive)
+                                            assertEquals(attempt + 1, enrollment.sessions().size)
+                                        } finally {
+                                            receiver.close()
+                                            receiving.await()
+                                        }
                                     } finally {
-                                        receiver.close()
-                                        receiving.await()
+                                        channel.closeAndJoin()
                                     }
-                                } finally { channel.closeAndJoin() }
-                            } finally { session.closeAndJoin() }
+                                } finally {
+                                    session.closeAndJoin()
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-    }
 
-    @Test fun phoneRepairNoticeIsAcceptedBySwiftAndVisibleInSetupV4() =
-        Fixture(negotiate = true, commandExchange = true, repairNotices = true).use { fixture ->
+    @Test
+    fun phoneRepairNoticeIsAcceptedBySwiftAndVisibleInSetupV4() =
+        commandPeer(repairNotices = true).use { fixture ->
             fun id(byte: Byte) = ByteArray(16) { byte }
             val scope = ChannelScope(id(1), id(2), id(3), id(4))
             val bounds = CborLimits(16_000, 12, 1024)
             val limits = RequestLimits(bounds, bounds, bounds, bounds)
-            val requests = listOf(ChannelRequestCapability(0u, 1u, 1u, setOf(PhoneRepairNoticeFrame.CAPABILITY)))
-            val connector = ApprovalChannelConnector(fixture.phone.keyManagers, fixture.mac.certificate.publicKey.encoded,
-                scope, requests, emptySet(), 16_384)
+            val requests =
+                listOf(
+                    ChannelRequestCapability(0u, 1u, 1u, setOf(PhoneRepairNoticeFrame.CAPABILITY)),
+                )
+            val connector =
+                ApprovalChannelConnector(
+                    keys(phone),
+                    mac.certificate.publicKey.encoded,
+                    scope,
+                    requests,
+                    emptySet(),
+                    16_384,
+                )
             val started = System.nanoTime()
             fun clock() = ElapsedInstant(0, ((System.nanoTime() - started) / 1_000_000).toULong())
             CommandRequestInbox(1, 2).use { inbox ->
-                val enrollment = inbox.add(id(1), id(2), requireNotNull(fixture.routingAuthorityPublicKey), limits)
+                val enrollment =
+                    inbox.add(id(1), id(2), requireNotNull(fixture.authorityPublicKey), limits)
                 runBlocking {
                     withTimeout(15_000) {
-                        val channel = connector.connect(this, flowOf(ApprovalCarrierRoute { owner ->
-                            DirectTCPConnector().connect(owner, InetSocketAddress("127.0.0.1", fixture.port))
-                        }), null)
-                        val receiver = CommandRequestReceiver.bind(enrollment, channel, id(3), id(4),
-                            queryRetainedOnStart = false, clock = ::clock)
+                        val channel =
+                            connector.connect(
+                                this,
+                                flowOf(
+                                    ApprovalCarrierRoute { owner ->
+                                        DirectTCPConnector()
+                                            .connect(
+                                                owner,
+                                                InetSocketAddress("127.0.0.1", fixture.port),
+                                            )
+                                    },
+                                ),
+                                null,
+                            )
+                        val receiver =
+                            CommandRequestReceiver.bind(
+                                enrollment,
+                                channel,
+                                id(3),
+                                id(4),
+                                queryRetainedOnStart = false,
+                                clock = ::clock,
+                            )
                         val reading = async { receiver.run() }
                         try {
                             assertTrue(receiver.supportsPhoneRepairNotices)
-                            val empty = fixture.routingControl("phone-repair-snapshot")
+                            val empty = fixture.controllerResponse("phone-repair-snapshot")
                             assertEquals(4, empty.getValue("version").jsonPrimitive.int)
                             assertEquals(1, empty.getValue("active").jsonPrimitive.int)
                             assertEquals(0, empty.getValue("reason").jsonPrimitive.int)
-                            val session = enrollment.requestSessions.first { it.isNotEmpty() }.single()
+                            val session =
+                                enrollment.requestSessions.first { it.isNotEmpty() }.single()
                             val initial = session.revisions.first { it > 0uL }
-                            val decision = requireNotNull(fixture.routingDecision).private
-                            fun notice(reason: PhoneRepairNoticeFrame.Reason): PhoneRepairNoticeFrame {
-                                val signature = Signature.getInstance("SHA256withECDSA").run {
-                                    initSign(decision)
-                                    update(PhoneRepairNoticeFrame.signingInput(scope, reason))
-                                    P256SignatureEncoding.fromDer(sign())
-                                }
+                            val decision = decision.private
+                            fun notice(
+                                reason: PhoneRepairNoticeFrame.Reason,
+                            ): PhoneRepairNoticeFrame {
+                                val signature =
+                                    Signature.getInstance("SHA256withECDSA").run {
+                                        initSign(decision)
+                                        update(PhoneRepairNoticeFrame.signingInput(scope, reason))
+                                        P256SignatureEncoding.fromDer(sign())
+                                    }
                                 return PhoneRepairNoticeFrame(scope, reason, signature)
                             }
-                            receiver.sendPhoneRepairNotice(notice(PhoneRepairNoticeFrame.Reason.BIOMETRIC_CHANGED))
-                            receiver.sendPhoneRepairNotice(notice(PhoneRepairNoticeFrame.Reason.LEGACY_POLICY))
+                            receiver.sendPhoneRepairNotice(
+                                notice(PhoneRepairNoticeFrame.Reason.BIOMETRIC_CHANGED),
+                            )
+                            receiver.sendPhoneRepairNotice(
+                                notice(PhoneRepairNoticeFrame.Reason.LEGACY_POLICY),
+                            )
                             // A following query proves that Swift has consumed both earlier frames.
-                            channel.send(RequestStatusQuery(session.identity.requestID.copyBytes()).encode())
+                            channel.send(
+                                RequestStatusQuery(session.identity.requestID.copyBytes()).encode(),
+                            )
                             session.revisions.first { it > initial }
-                            val listed = fixture.routingControl("phone-repair-snapshot")
+                            val listed = fixture.controllerResponse("phone-repair-snapshot")
                             assertEquals(4, listed.getValue("version").jsonPrimitive.int)
                             assertEquals(1, listed.getValue("active").jsonPrimitive.int)
                             assertEquals(2, listed.getValue("reason").jsonPrimitive.int)
-                            val command = fixture.routingControl("command-snapshot")
+                            val command = fixture.controllerResponse("command-snapshot")
                             assertEquals(0, command.getValue("consumed").jsonPrimitive.int)
                             assertEquals(0, command.getValue("dispatched").jsonPrimitive.int)
                         } finally {
@@ -709,64 +874,126 @@ class TLSInteropTest {
             }
         }
 
-    @Test fun phoneBuiltDeclineReachesTheNativeRequestExchange() =
+    @Test
+    fun phoneBuiltDeclineReachesTheNativeRequestExchange() =
         nativeCommandDecision(ActionChoice.DECLINE, RequestPhase.DECLINED)
 
-    @Test fun phoneBuiltExecuteAuthorizesWithoutDispatchInTheNativeRequestExchange() =
+    @Test
+    fun phoneBuiltExecuteAuthorizesWithoutDispatchInTheNativeRequestExchange() =
         nativeCommandDecision(ActionChoice.EXECUTE, RequestPhase.AUTHORIZED)
 
-    @Test fun nativeRequestExchangeRejectsADecisionFromAnUnenrolledKey() =
+    @Test
+    fun nativeRequestExchangeRejectsADecisionFromAnUnenrolledKey() =
         nativeCommandDecision(ActionChoice.DECLINE, expectedPhase = null)
 
     private fun nativeCommandDecision(choice: ActionChoice, expectedPhase: RequestPhase?): Unit =
-        Fixture(negotiate = true, commandExchange = true).use { fixture ->
+        commandPeer().use { fixture ->
             fun id(byte: Byte) = ByteArray(16) { byte }
             val scope = ChannelScope(id(1), id(2), id(3), id(4))
             val bodyLimits = CborLimits(16_000, 12, 1024)
             val limits = RequestLimits(bodyLimits, bodyLimits, bodyLimits, bodyLimits)
-            val connector = ApprovalChannelConnector(fixture.phone.keyManagers, fixture.mac.certificate.publicKey.encoded,
-                scope, listOf(ChannelRequestCapability(0u, 1u, 1u, emptySet())), emptySet(), 16_384)
+            val connector =
+                ApprovalChannelConnector(
+                    keys(phone),
+                    mac.certificate.publicKey.encoded,
+                    scope,
+                    listOf(ChannelRequestCapability(0u, 1u, 1u, emptySet())),
+                    emptySet(),
+                    16_384,
+                )
             val started = System.nanoTime()
             fun clock() = ElapsedInstant(0, ((System.nanoTime() - started) / 1_000_000).toULong())
             CommandRequestInbox(1, 2).use { inbox ->
-                val enrollment = inbox.add(id(1), id(2), requireNotNull(fixture.routingAuthorityPublicKey), limits)
+                val enrollment =
+                    inbox.add(id(1), id(2), requireNotNull(fixture.authorityPublicKey), limits)
                 runBlocking {
                     withTimeout(15_000) {
-                        val channel = connector.connect(this, flowOf(ApprovalCarrierRoute { owner ->
-                            DirectTCPConnector().connect(owner, InetSocketAddress("127.0.0.1", fixture.port))
-                        }), null)
+                        val channel =
+                            connector.connect(
+                                this,
+                                flowOf(
+                                    ApprovalCarrierRoute { owner ->
+                                        DirectTCPConnector()
+                                            .connect(
+                                                owner,
+                                                InetSocketAddress("127.0.0.1", fixture.port),
+                                            )
+                                    },
+                                ),
+                                null,
+                            )
                         try {
-                            val receiver = CommandRequestReceiver.bind(enrollment, channel, id(3), id(4),
-                                queryRetainedOnStart = false, clock = ::clock)
+                            val receiver =
+                                CommandRequestReceiver.bind(
+                                    enrollment,
+                                    channel,
+                                    id(3),
+                                    id(4),
+                                    queryRetainedOnStart = false,
+                                    clock = ::clock,
+                                )
                             val receiving = async {
-                                try { receiver.run() }
-                                catch (failure: IOException) { if (expectedPhase != null) throw failure }
+                                try {
+                                    receiver.run()
+                                } catch (failure: IOException) {
+                                    if (expectedPhase != null) throw failure
+                                }
                             }
                             try {
-                                val session = enrollment.requestSessions.first { it.isNotEmpty() }.single()
+                                val session =
+                                    enrollment.requestSessions.first { it.isNotEmpty() }.single()
                                 val initialRevision = session.revisions.first { it > 0uL }
                                 val requestID = session.identity.requestID.copyBytes()
                                 channel.send(RequestStatusQuery(requestID).encode())
                                 val queryRevision = session.revisions.first { it > initialRevision }
-                                val pending = requireNotNull(session.snapshot(clock()).status).status
-                                assertTrue(pending.phase in setOf(RequestPhase.QUEUED, RequestPhase.PRESENTED))
+                                val pending =
+                                    requireNotNull(session.snapshot(clock()).status).status
+                                assertTrue(
+                                    pending.phase in
+                                        setOf(RequestPhase.QUEUED, RequestPhase.PRESENTED),
+                                )
 
                                 val execute = choice == ActionChoice.EXECUTE
                                 val keyID: Byte = if (execute) 7 else 6
-                                val purpose = if (execute) SigningPurpose.BIOMETRIC_AUTHORIZATION else SigningPurpose.CANCELLATION
-                                val enrolledKey = requireNotNull(if (execute) fixture.routingBiometric else fixture.routingDecision)
-                                val signingKey = if (expectedPhase != null) enrolledKey.private else KeyPairGenerator.getInstance("EC")
-                                    .apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair().private
+                                val purpose =
+                                    if (execute) SigningPurpose.BIOMETRIC_AUTHORIZATION
+                                    else SigningPurpose.CANCELLATION
+                                val enrolledKey = if (execute) biometric else decision
+                                val signingKey =
+                                    if (expectedPhase != null) enrolledKey.private
+                                    else certificate("unregistered-decision").keyPair.private
                                 val action = CapturedAction(choice, ActionScope.CurrentRequest)
-                                val message = session.withPendingDecision(clock(), id(3), id(keyID), action) { decision ->
-                                    val body = decision.encode(limits.body)
-                                    val signature = Signature.getInstance("SHA256withECDSA").run {
-                                        initSign(signingKey)
-                                        update(SigningInput.make(1u, ApprovalMessageType.DECISION, purpose, body, limits.body, limits.signing))
-                                        P256SignatureEncoding.fromDer(sign())
+                                val message =
+                                    session.withPendingDecision(
+                                        clock(),
+                                        id(3),
+                                        id(keyID),
+                                        action,
+                                    ) { decision ->
+                                        val body = decision.encode(limits.body)
+                                        val signature =
+                                            Signature.getInstance("SHA256withECDSA").run {
+                                                initSign(signingKey)
+                                                update(
+                                                    SigningInput.make(
+                                                        1u,
+                                                        ApprovalMessageType.DECISION,
+                                                        purpose,
+                                                        body,
+                                                        limits.body,
+                                                        limits.signing,
+                                                    ),
+                                                )
+                                                P256SignatureEncoding.fromDer(sign())
+                                            }
+                                        ApprovalMessage(
+                                            1u,
+                                            ApprovalMessageType.DECISION,
+                                            purpose,
+                                            body,
+                                            signature,
+                                        )
                                     }
-                                    ApprovalMessage(1u, ApprovalMessageType.DECISION, purpose, body, signature)
-                                }
                                 receiver.sendDecision(message.encode(limits.body.maxBytes))
 
                                 if (expectedPhase == null) {
@@ -774,628 +1001,1223 @@ class TLSInteropTest {
                                     assertEquals(queryRevision, session.revisions.value)
                                 } else {
                                     session.revisions.first { it > queryRevision }
-                                    val observed = requireNotNull(session.snapshot(clock()).status).status
+                                    val observed =
+                                        requireNotNull(session.snapshot(clock()).status).status
                                     assertEquals(expectedPhase, observed.phase)
-                                    assertArrayEquals(requestID, observed.requestID)
-                                    assertArrayEquals(id(3), observed.decisionPhoneID)
+                                    assertContentEquals(requestID, observed.requestID)
+                                    assertContentEquals(id(3), observed.decisionPhoneID)
                                 }
-                                val snapshot = fixture.routingControl("command-snapshot")
+                                val snapshot = fixture.controllerResponse("command-snapshot")
                                 val consumed = if (expectedPhase == null) 0 else 1
-                                assertEquals(consumed, snapshot.getValue("receipt").jsonPrimitive.int)
-                                assertEquals(consumed, snapshot.getValue("consumed").jsonPrimitive.int)
+                                assertEquals(
+                                    consumed,
+                                    snapshot.getValue("receipt").jsonPrimitive.int,
+                                )
+                                assertEquals(
+                                    consumed,
+                                    snapshot.getValue("consumed").jsonPrimitive.int,
+                                )
                                 assertEquals(0, snapshot.getValue("dispatched").jsonPrimitive.int)
                             } finally {
                                 receiver.close()
                                 receiving.await()
                             }
-                        } finally { channel.closeAndJoin() }
+                        } finally {
+                            channel.closeAndJoin()
+                        }
                     }
                 }
             }
         }
 
-    @Test fun negotiatedNativeHostRejectsWrongEnrollmentScope(): Unit = Fixture(negotiate = true).use { f ->
-        runBlocking {
-            withTimeout(8_000) {
-                val socket = Socket("127.0.0.1", f.port).apply { soTimeout = 4_000 }
-                val session = TLSRecordSession(this, f.engine(), SocketRecords(socket), handshakeTimeoutMillis = 4_000)
-                try {
-                    val wrong = ChannelScope(ByteArray(16), ByteArray(16), ByteArray(16), ByteArray(16))
-                    var rejected = false
-                    try { NegotiatedTLSChannel.connect(session, wrong, emptyList(), emptySet(), 65_536, timeoutMillis = 4_000) }
-                    catch (_: IOException) { rejected = true }
-                    assertTrue(rejected)
-                } finally { session.closeAndJoin() }
-                assertTrue(socket.isClosed)
+    @Test
+    fun negotiatedNativeHostRejectsWrongEnrollmentScope() = nativeTest {
+        negotiatedPeer().use { native ->
+            val raw = Socket()
+            val carrier = DirectTCPConnector { raw }.connect(this, endpoint(native.port))
+            val tls = engine(alpn = EnrolledChannelPurpose.APPROVALS.applicationProtocol)
+            TLSRecordSession(this, tls, carrier, IO_WAIT).joined { session ->
+                session.awaitOpen()
+                val wrongScope = ChannelScope(id(0), id(0), id(0), id(0))
+                assertFailsWith<IOException> {
+                    NegotiatedTLSChannel.connect(
+                        session,
+                        wrongScope,
+                        emptyList(),
+                        emptySet(),
+                        65_536,
+                        timeoutMillis = IO_WAIT,
+                    )
+                }
             }
+            assertTrue(raw.isClosed)
         }
     }
 
-    @Test fun nativeListenerBindsEachTransportIdentityToItsOwnScope(): Unit = Fixture(negotiate = true, twoPhones = true).use { f ->
-        runBlocking {
-            withTimeout(20_000) {
-                for ((identity, phoneID) in listOf(f.phone to 3, requireNotNull(f.secondPhone) to 5)) {
-                    for (claimedPhone in listOf(phoneID, if (phoneID == 3) 5 else 3)) {
-                        val socket = Socket("127.0.0.1", f.port).apply { soTimeout = 4_000 }
-                        val session = TLSRecordSession(this, f.engine(identity = identity), SocketRecords(socket), handshakeTimeoutMillis = 4_000)
-                        try {
-                            val scope = ChannelScope(ByteArray(16) { 1 }, ByteArray(16) { 2 }, ByteArray(16) { claimedPhone.toByte() }, ByteArray(16) { 4 })
-                            if (claimedPhone == phoneID) {
-                                val channel = NegotiatedTLSChannel.connect(session, scope, emptyList(), emptySet(), 65_536, timeoutMillis = 4_000)
-                                channel.send(byteArrayOf(1, 2, 3)); assertArrayEquals(byteArrayOf(1, 2, 3), channel.receive())
-                                channel.closeAndJoin()
-                            } else {
-                                var rejected = false
-                                try { NegotiatedTLSChannel.connect(session, scope, emptyList(), emptySet(), 65_536, timeoutMillis = 4_000) }
-                                catch (_: IOException) { rejected = true }
-                                assertTrue(rejected)
-                            }
-                        } finally { session.closeAndJoin() }
+    @Test
+    fun nativeListenerBindsEachTransportIdentityToItsOwnScope() = nativeTest {
+        negotiatedPeer(
+                "secondPeerPublicKey" to
+                    JsonPrimitive(encode(otherPhone.certificate.publicKey.encoded)),
+            )
+            .use { native ->
+                for ((identity, ownPhone, otherID) in
+                    listOf(Triple(phone, 3, 5), Triple(otherPhone, 5, 3))) {
+                    openChannel(native, identity = identity, scope = enrolledScope(ownPhone))
+                        .joined { channel ->
+                            assertEquals(enrolledScope(ownPhone), channel.negotiated.peer.scope)
+                            channel.send(MARKER)
+                            assertContentEquals(MARKER, channel.receive())
+                        }
+                    assertFailsWith<IOException> {
+                        openChannel(native, identity = identity, scope = enrolledScope(otherID))
                     }
                 }
             }
-        }
     }
 
-    @Test fun nativeListenerRejectsExcessConnectionsBeforeStartingHandshake(): Unit = Fixture(negotiate = true, maximumConnections = 1).use { f ->
-        f.connect(f.port).use { first ->
-            first.startHandshake()
-            f.connect(f.port).use { excess ->
-                excess.soTimeout = 1_000
-                try { excess.startHandshake(); fail("An excess connection completed TLS") }
-                catch (timeout: java.net.SocketTimeoutException) { throw AssertionError("Excess connection was not closed promptly", timeout) }
-                catch (_: IOException) { }
+    @Test
+    fun nativeListenerRejectsExcessConnectionsBeforeStartingHandshake() {
+        negotiatedPeer("maximumConnections" to JsonPrimitive(1)).use { native ->
+            socket(native.port, alpn = EnrolledChannelPurpose.APPROVALS.applicationProtocol).use {
+                first ->
+                first.startHandshake()
+                assertEquals("TLSv1.3", first.session.protocol)
+                val failure =
+                    assertFailsWith<IOException> {
+                        socket(
+                                native.port,
+                                alpn = EnrolledChannelPurpose.APPROVALS.applicationProtocol,
+                            )
+                            .use { it.startHandshake() }
+                    }
+                assertFalse(failure is SocketTimeoutException)
             }
         }
     }
 
-    @Test fun nativeListenerCloseAbortsAnExistingHandshakeAndStopsAccepting(): Unit = Fixture(negotiate = true).use { f ->
-        f.connect(f.port).use { socket ->
-            socket.startHandshake()
-            socket.soTimeout = 1_000
-            f.stopNativeListener()
-            try { assertEquals(-1, socket.inputStream.read()) }
-            catch (timeout: java.net.SocketTimeoutException) { throw AssertionError("Listener close left an active channel", timeout) }
-            catch (_: IOException) { }
-        }
-        try { f.connect(f.port).use { it.startHandshake(); fail("Stopped listener accepted a connection") } }
-        catch (timeout: java.net.SocketTimeoutException) { throw AssertionError("Stopped listener retained pending I/O", timeout) }
-        catch (_: IOException) { }
-    }
-
-    @Test fun nativeListenerRejectsUnknownIdentityAndWrongProtocol(): Unit = Fixture(negotiate = true).use { f ->
-        for (mode in 0..2) {
-            f.connect(f.port, identity = if (mode == 0) f.mac else f.phone).use { socket ->
-                if (mode == 1) socket.sslParameters = socket.sslParameters.apply { applicationProtocols = arrayOf("wrong/1") }
-                if (mode == 2) socket.enabledProtocols = arrayOf("TLSv1.2")
-                assertThrows(IOException::class.java) { socket.startHandshake(); exchange(socket, byteArrayOf(1)) }
+    @Test
+    fun nativeListenerCloseAbortsAnExistingHandshakeAndStopsAccepting() {
+        negotiatedPeer().use { native ->
+            socket(native.port, alpn = EnrolledChannelPurpose.APPROVALS.applicationProtocol).use {
+                active ->
+                active.startHandshake()
+                native.closeListener()
+                noEcho { if (active.inputStream.read() == -1) null else byteArrayOf(1) }
+                val failure =
+                    assertFailsWith<IOException> {
+                        socket(
+                                native.port,
+                                alpn = EnrolledChannelPurpose.APPROVALS.applicationProtocol,
+                            )
+                            .use { it.startHandshake() }
+                    }
+                assertFalse(failure is SocketTimeoutException)
             }
         }
     }
 
-    private class SocketRecords(private val socket: Socket) : EncryptedRecordTransport {
-        override val maximumMessageBytes = 311
-        override suspend fun send(ciphertext: ByteArray): Unit = withContext(Dispatchers.IO) {
-            require(ciphertext.size <= maximumMessageBytes)
-            socket.outputStream.write(ciphertext)
-            socket.outputStream.flush()
+    @Test
+    fun nativeListenerRejectsUnknownIdentityAndWrongProtocol() {
+        negotiatedPeer().use { native ->
+            val alpn = EnrolledChannelPurpose.APPROVALS.applicationProtocol
+            noEcho { socket(native.port, identity = mac, alpn = alpn).use { exchange(it, MARKER) } }
+            noEcho { socket(native.port, alpn = WRONG_ALPN).use { exchange(it, MARKER) } }
+            noEcho {
+                socket(native.port, version = "TLSv1.2", alpn = alpn).use { exchange(it, MARKER) }
+            }
         }
-        override suspend fun receive(): ByteArray? = withContext(Dispatchers.IO) {
-            val bytes = ByteArray(127)
-            val count = socket.inputStream.read(bytes)
-            if (count < 0) null else bytes.copyOf(count)
-        }
-        override fun close() { socket.close() }
     }
 
-    @Test fun engineUsesWebSocketDirectlyWithoutAClientSocketBridge(): Unit = Fixture().use { f ->
-        WebSocketTLSRelay(f.port, bridgeClient = false).use { relay ->
-            f.engine().use { engine ->
-                EngineWebSocketFixture(relay, engine).use { driver ->
-                    driver.handshake()
-                    val payload = "synthetic-direct-engine-request".repeat(2_000).toByteArray()
-                    assertArrayEquals(payload, driver.exchange(payload))
-                    assertTrue(relay.outerAuthenticated.get())
-                    assertFalse(String(relay.capture(), Charsets.ISO_8859_1).contains("synthetic-direct-engine-request"))
+    private suspend fun CoroutineScope.rejectWrongEnrollment(
+        native: NativePeer,
+        purpose: EnrolledChannelPurpose,
+    ) {
+        assertFailsWith<IOException> { openChannel(native, purpose, scope = enrolledScope(5)) }
+        val cancelled = CancellationException("Synthetic caller cancellation")
+        val connector =
+            ApprovalChannelConnector(
+                keys(phone),
+                mac.certificate.publicKey.encoded,
+                enrolledScope(),
+                emptyList(),
+                emptySet(),
+                65_536,
+                purpose = purpose,
+            )
+        val propagated =
+            assertFailsWith<CancellationException> {
+                connector.connect(
+                    this,
+                    kotlinx.coroutines.flow.flow { throw cancelled },
+                    relay = null,
+                )
+            }
+        assertEquals(cancelled.message, propagated.message)
+    }
+
+    private suspend fun CoroutineScope.openChannel(
+        native: NativePeer,
+        purpose: EnrolledChannelPurpose = EnrolledChannelPurpose.APPROVALS,
+        identity: HeldCertificate = phone,
+        scope: ChannelScope = enrolledScope(),
+        relay: WebSocketTLSRelay? = null,
+        requests: List<ChannelRequestCapability> = emptyList(),
+        auditVersions: Set<ULong> = emptySet(),
+        maximumPayload: Int = 65_536,
+    ): NegotiatedTLSChannel {
+        val engine = engine(identity = identity, alpn = purpose.applicationProtocol)
+        val carrier =
+            if (relay != null) relay.connect(this)
+            else DirectTCPConnector().connect(this, endpoint(native.port), timeoutMillis = IO_WAIT)
+        val session = TLSRecordSession(this, engine, carrier, IO_WAIT)
+        try {
+            return NegotiatedTLSChannel.connect(
+                session,
+                scope,
+                requests,
+                auditVersions,
+                maximumPayload,
+                timeoutMillis = IO_WAIT,
+                purpose = purpose,
+            )
+        } catch (failure: Throwable) {
+            withContext(NonCancellable) { withTimeout(IO_WAIT) { session.closeAndJoin() } }
+            throw failure
+        }
+    }
+
+    private suspend fun <T> NegotiatedTLSChannel.joined(
+        block: suspend (NegotiatedTLSChannel) -> T,
+    ): T =
+        try {
+            withTimeout(IO_WAIT) { block(this@joined) }
+        } finally {
+            withContext(NonCancellable) { withTimeout(IO_WAIT) { closeAndJoin() } }
+        }
+
+    private fun assertEnrollment(channel: NegotiatedTLSChannel, purpose: EnrolledChannelPurpose) {
+        assertEquals(purpose, channel.purpose)
+        assertEquals(1uL, channel.negotiated.envelopeVersion)
+        assertEquals(ChannelRole.MAC, channel.negotiated.peer.role)
+        assertEquals(enrolledScope(), channel.negotiated.peer.scope)
+    }
+
+    private fun assertNoApprovalCapabilities(channel: NegotiatedTLSChannel) {
+        assertTrue(channel.localRequests.isEmpty())
+        assertTrue(channel.localAuditVersions.isEmpty())
+        assertTrue(channel.negotiated.peer.requests.isEmpty())
+        assertTrue(channel.negotiated.peer.auditVersions.isEmpty())
+    }
+
+    @Test
+    fun routingStatusUsesNativeTlsRootSignaturesAndAnOpaqueRelay() = nativeTest {
+        journalPeer().use { native ->
+            val record = enrollment(native)
+            val direct = assertIs<PhoneRoutingResult.Verified>(routing(native, record) { status() })
+            assertRouting(direct, RoutingStatusOutcome.STATUS, RoutingStatusMode.PRESENT, 1u)
+            assertEquals(RoutingStatusReason.MANUAL_PRESENT, direct.response.state.reason)
+            assertTrue(direct.isFresh(1_000))
+            platformRelay(native).use { relay ->
+                val carried =
+                    assertIs<PhoneRoutingResult.Verified>(
+                        routing(native, record, relay) { status() },
+                    )
+                assertRouting(carried, RoutingStatusOutcome.STATUS, RoutingStatusMode.PRESENT, 1u)
+                assertEquals(RoutingStatusReason.MANUAL_PRESENT, carried.response.state.reason)
+                assertTrue(carried.isFresh(1_000))
+                relay.assertAccessHeaders()
+                assertOpaque(relay.capture(), marker = "dev.remozio.phone.routing".toByteArray())
+            }
+            assertEquals(1, native.control().routingEvents)
+        }
+    }
+
+    @Test
+    fun routingAwayAndHistoricalReceiptUseTheDurableRootJournal() = nativeTest {
+        journalPeer().use { native ->
+            val record = enrollment(native)
+            val challenge = signedChallenge(native, record)
+            val away =
+                assertIs<PhoneRoutingResult.Verified>(
+                    routing(native, record) { apply(challenge.first, challenge.second) },
+                )
+            assertRouting(
+                away,
+                RoutingStatusOutcome.APPLIED,
+                RoutingStatusMode.AWAY,
+                2u,
+                applied = 2u,
+            )
+            val present = native.control("present")
+            assertEquals(3uL, present.revision)
+            val repeat =
+                assertIs<PhoneRoutingResult.Verified>(
+                    routing(native, record) { apply(challenge.first, challenge.second) },
+                )
+            assertRouting(
+                repeat,
+                RoutingStatusOutcome.APPLIED,
+                RoutingStatusMode.PRESENT,
+                3u,
+                applied = 2u,
+            )
+            val after = native.control()
+            assertEquals(present, after)
+            assertEquals(3, after.routingEvents)
+        }
+    }
+
+    @Test
+    fun routingStaleControlReturnsSignedConflictWithoutAnotherAuditWrite() = nativeTest {
+        journalPeer().use { native ->
+            val record = enrollment(native)
+            val first = signedChallenge(native, record)
+            val second = signedChallenge(native, record)
+            assertFalse(first.first.bytes(record).contentEquals(second.first.bytes(record)))
+            val applied =
+                assertIs<PhoneRoutingResult.Verified>(
+                    routing(native, record) { apply(first.first, first.second) },
+                )
+            assertRouting(
+                applied,
+                RoutingStatusOutcome.APPLIED,
+                RoutingStatusMode.AWAY,
+                2u,
+                applied = 2u,
+            )
+            val conflict =
+                assertIs<PhoneRoutingResult.Verified>(
+                    routing(native, record) { apply(second.first, second.second) },
+                )
+            assertRouting(conflict, RoutingStatusOutcome.CONFLICT, RoutingStatusMode.AWAY, 2u)
+            assertEquals(2, native.control().routingEvents)
+        }
+    }
+
+    @Test
+    fun routingExpiredRootChallengeCannotChangeMode() = nativeTest {
+        journalPeer().use { native ->
+            val record = enrollment(native)
+            val challenge = signedChallenge(native, record)
+            val before = native.control("expire")
+            assertFailsWith<IOException> {
+                routing(native, record) { apply(challenge.first, challenge.second) }
+            }
+            val after = native.control()
+            assertEquals(1uL, after.revision)
+            assertEquals(1, after.routingEvents)
+            assertEquals(before, after)
+        }
+    }
+
+    @Test
+    fun routingRequiresBothRootSupportAndTheEnrolledAuthorityPin() = nativeTest {
+        journalPeer().use { native ->
+            val wrongRoot = enrollment(native, authority = point(otherPhone.keyPair))
+            assertFailsWith<IOException> { routing(native, wrongRoot) { status() } }
+            assertEquals(1, native.control().routingEvents)
+        }
+        journalPeer(supported = false).use { native ->
+            openChannel(native).joined { assertEnrollment(it, EnrolledChannelPurpose.APPROVALS) }
+            assertFailsWith<IOException> { routing(native, enrollment(native)) { status() } }
+            assertEquals(1, native.control().routingEvents)
+        }
+    }
+
+    @Test
+    fun routingControllerClosureJoinsTheNativeTransportWithoutAnApplicationReply() = nativeTest {
+        journalPeer().use { native ->
+            routing(native, enrollment(native)) {
+                native.stop()
+                assertFailsWith<IOException> { status() }
+            }
+        }
+    }
+
+    @Test
+    fun auditNativeJournalSyncsBoundedPagesDirectlyAndThroughAnOpaqueRelay() = nativeTest {
+        journalPeer(audit = true).use { native ->
+            val seeded = native.control("audit-seed")
+            assertTrue(seeded.head > 8u)
+            val record = enrollment(native)
+            for (throughRelay in listOf(false, true)) {
+                AuditRound(record).use { round ->
+                    val queries = drainAudit(native, round, throughRelay)
+                    val state = round.sync.state.value
+                    assertEquals(AuditSyncPhase.COMPLETE, state.phase)
+                    assertEquals(round.clock(), state.lastCompletedAt)
+                    val epoch = state.history.epochs.single()
+                    assertEquals((1uL..seeded.head).toList(), epoch.records.map { it.sequence })
+                    assertTrue(epoch.gaps.isEmpty())
+                    assertEquals(seeded.head, epoch.highestObservedHead)
+                    assertTrue(round.storage.writes > 2)
+                    assertTrue(assertNotNull(round.storage.ciphertext).isNotEmpty())
+                    assertEquals(round.storage.writes, queries)
                 }
+                assertEquals(seeded, native.control())
             }
         }
     }
 
-    @Test fun directWebSocketCannotOverrideTheEnginePin(): Unit = Fixture().use { f ->
-        WebSocketTLSRelay(f.port, bridgeClient = false).use { relay ->
-            f.engine(pin = f.phone.certificate).use { engine ->
-                EngineWebSocketFixture(relay, engine).use { driver ->
-                    assertThrows(IOException::class.java) { driver.handshake() }
-                    assertEquals(TLSClientState.FAILED, engine.state())
-                    assertTrue(relay.outerAuthenticated.get())
+    @Test
+    fun auditFullyPrunedNativeJournalPreservesItsExplicitRetentionGap() = nativeTest {
+        journalPeer(audit = true).use { native ->
+            val seeded = native.control("audit-seed")
+            val pruned = native.control("audit-prune")
+            assertEquals(seeded.head, pruned.head)
+            AuditRound(enrollment(native)).use { round ->
+                drainAudit(native, round)
+                val state = round.sync.state.value
+                assertEquals(AuditSyncPhase.COMPLETE, state.phase)
+                assertNotNull(state.lastCompletedAt)
+                val epoch = state.history.epochs.single()
+                assertEquals(seeded.head, epoch.highestRetainedAfter)
+                assertTrue(epoch.records.isEmpty())
+                assertEquals(
+                    listOf(AuditHistoryGap(0u, seeded.head, belowRetentionBoundary = true)),
+                    epoch.gaps,
+                )
+            }
+        }
+    }
+
+    @Test
+    fun auditWrongEnrolledRootCannotWriteEvidenceFromAValidNativeTlsPeer() = nativeTest {
+        journalPeer(audit = true).use { native ->
+            AuditRound(enrollment(native, authority = point(otherPhone.keyPair))).use { round ->
+                val query = assertIs<AuditHistoryQuery>(round.sync.next())
+                val reply =
+                    audit(native, round) { assertIs<PhoneAuditResult.Unverified>(exchange(query)) }
+                val rejection =
+                    assertFailsWith<AuditPageException> {
+                        reply.acceptInto(round.sync, round.record)
+                    }
+                assertEquals(AuditPageRejection.INVALID_SIGNATURE, rejection.reason)
+                assertEquals(AuditSyncFailure.INVALID_RESPONSE, round.sync.state.value.failure)
+                assertNoAuditEvidence(round)
+            }
+        }
+    }
+
+    @Test
+    fun auditUnsupportedRootCannotCompleteOrReplaceEvidence() = nativeTest {
+        journalPeer(audit = true, supported = false).use { native ->
+            openChannel(native).joined { assertEnrollment(it, EnrolledChannelPurpose.APPROVALS) }
+            AuditRound(enrollment(native)).use { round ->
+                val query = assertIs<AuditHistoryQuery>(round.sync.next())
+                assertFailsWith<IOException> { audit(native, round) { exchange(query) } }
+                round.sync.transportFailed(query)
+                assertEquals(AuditSyncFailure.TRANSPORT, round.sync.state.value.failure)
+                assertNoAuditEvidence(round)
+            }
+        }
+    }
+
+    @Test
+    fun auditRevokedEnrollmentCannotFetchTheNextPageOrEraseEarlierEvidence() = nativeTest {
+        journalPeer(audit = true).use { native ->
+            native.control("audit-seed")
+            AuditRound(enrollment(native)).use { round ->
+                val discovery = assertIs<AuditHistoryQuery>(round.sync.next())
+                val reply =
+                    audit(native, round) {
+                        assertIs<PhoneAuditResult.Unverified>(exchange(discovery))
+                    }
+                reply.acceptInto(round.sync, round.record)
+                val before = round.sync.state.value.history.proofs.single()
+                assertEquals(1, round.storage.writes)
+                assertEquals(AuditEvidenceKind.HISTORY_STATUS, before.kind)
+                val page = assertIs<AuditPageQuery>(round.sync.next())
+                native.control("audit-revoke")
+                assertFailsWith<IOException> { audit(native, round) { exchange(page) } }
+                round.sync.transportFailed(page)
+                val state = round.sync.state.value
+                assertEquals(AuditSyncPhase.FAILED, state.phase)
+                assertEquals(AuditSyncFailure.TRANSPORT, state.failure)
+                assertEquals(1, round.storage.writes)
+                val after = state.history.proofs.single()
+                assertEquals(before.canonicalBody, after.canonicalBody)
+                assertEquals(before.signature, after.signature)
+                assertNull(state.lastCompletedAt)
+            }
+        }
+    }
+
+    @Test
+    fun auditQueryExpiryAfterNativeReplyCannotAdvanceTheCache() = nativeTest {
+        journalPeer(audit = true).use { native ->
+            AuditRound(enrollment(native)).use { round ->
+                val query = assertIs<AuditHistoryQuery>(round.sync.next())
+                val reply =
+                    audit(native, round) { assertIs<PhoneAuditResult.Unverified>(exchange(query)) }
+                round.now += 5_000u
+                val rejection =
+                    assertFailsWith<AuditPageException> {
+                        reply.acceptInto(round.sync, round.record)
+                    }
+                assertEquals(AuditPageRejection.EXPIRED_QUERY, rejection.reason)
+                assertNoAuditEvidence(round)
+            }
+        }
+    }
+
+    @Test
+    fun auditControllerClosureJoinsTheNativeTransportWithoutAHistoryReply() = nativeTest {
+        journalPeer(audit = true).use { native ->
+            AuditRound(enrollment(native)).use { round ->
+                val query = assertIs<AuditHistoryQuery>(round.sync.next())
+                audit(native, round) {
+                    native.stop()
+                    assertFailsWith<IOException> { exchange(query) }
                 }
+                round.sync.transportFailed(query)
+                assertEquals(AuditSyncFailure.TRANSPORT, round.sync.state.value.failure)
+                assertNoAuditEvidence(round)
             }
         }
     }
 
-    @Test fun directWebSocketRejectsOuterTrustFailureBeforeInnerBytes(): Unit = Fixture().use { f ->
-        WebSocketTLSRelay(f.port, trustOuter = false, bridgeClient = false).use { relay ->
-            f.engine().use { engine ->
-                EngineWebSocketFixture(relay, engine).use { driver ->
-                    assertThrows(IOException::class.java) { driver.handshake() }
-                    assertFalse(relay.outerAuthenticated.get())
-                    assertEquals(0, relay.capture().size)
-                    assertEquals(TLSClientState.NEW, engine.state())
-                }
-            }
-        }
+    private fun journalPeer(audit: Boolean = false, supported: Boolean = true) =
+        peer(
+            phone,
+            (if (audit) "audit" else "routing") to JsonPrimitive(true),
+            (if (audit) "auditSupported" else "routingSupported") to JsonPrimitive(supported),
+            "maximumPayloadBytes" to JsonPrimitive(1024),
+            "decisionPublicKey" to JsonPrimitive(encode(point(decision))),
+            "biometricPublicKey" to JsonPrimitive(encode(point(biometric))),
+        )
+
+    private fun enrollment(
+        native: NativePeer,
+        authority: ByteArray = checkNotNull(native.authorityPublicKey),
+    ): StoredPhoneEnrollment {
+        fun reference(role: EnrollmentKeyRole, value: Int, bytes: ByteArray) =
+            EnrollmentKeyReference(
+                role,
+                id(value),
+                "remozio.${role.aliasPart}.v1.${"%02x".format(value).repeat(16)}",
+                bytes,
+            )
+        return StoredPhoneEnrollment(
+            PhoneEnrollment(
+                id(18),
+                id(1),
+                id(2),
+                id(3),
+                id(4),
+                "Native TLS fixture",
+                authority,
+                mac.certificate.publicKey.encoded,
+                reference(EnrollmentKeyRole.TRANSPORT, 5, phone.certificate.publicKey.encoded),
+                reference(EnrollmentKeyRole.DECISION, 6, point(decision)),
+                reference(EnrollmentKeyRole.BIOMETRIC, 7, point(biometric)),
+                id(5, 32),
+                null,
+            ),
+            EnrollmentPhase.ACTIVE,
+        )
     }
 
-    @Test fun directWebSocketTamperingCannotProduceAnEngineReply(): Unit = Fixture().use { f ->
-        WebSocketTLSRelay(f.port, bridgeClient = false).use { relay ->
-            f.engine().use { engine ->
-                EngineWebSocketFixture(relay, engine).use { driver ->
-                    driver.handshake(); relay.tamper.set(true)
-                    assertThrows(IOException::class.java) { driver.exchange("synthetic-direct-tamper".toByteArray()) }
-                    assertTrue(relay.outerAuthenticated.get()); assertTrue(relay.changed.get())
-                }
-            }
-        }
+    private fun assertRouting(
+        result: PhoneRoutingResult.Verified,
+        outcome: RoutingStatusOutcome,
+        mode: RoutingStatusMode,
+        revision: ULong,
+        applied: ULong? = null,
+    ) {
+        assertEquals(enrolledScope(), result.response.scope)
+        assertEquals(outcome, result.response.outcome)
+        assertEquals(mode, result.response.state.mode)
+        assertEquals(revision, result.response.state.revision)
+        assertEquals(applied, result.response.appliedRevision)
     }
 
-    private fun routingRecord(f: Fixture, wrongRoot: Boolean = false): StoredPhoneEnrollment {
-        fun id(n: Int) = ByteArray(16) { n.toByte() }
-        fun local(role: EnrollmentKeyRole, public: ByteArray, keyID: Int) = EnrollmentKeyReference(role, id(keyID),
-            "remozio.${role.aliasPart}.v1.${"%032x".format(keyID)}", public)
-        val decision = requireNotNull(f.routingDecision); val biometric = requireNotNull(f.routingBiometric)
-        val authority = if (wrongRoot) KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }
-            .generateKeyPair().public.encoded.takeLast(65).toByteArray() else requireNotNull(f.routingAuthorityPublicKey)
-        return StoredPhoneEnrollment(PhoneEnrollment(id(9), id(1), id(2), id(3), id(4), "Synthetic routing host", authority,
-            f.mac.certificate.publicKey.encoded, local(EnrollmentKeyRole.TRANSPORT, f.phone.certificate.publicKey.encoded, 10),
-            local(EnrollmentKeyRole.DECISION, decision.public.encoded.takeLast(65).toByteArray(), 6),
-            local(EnrollmentKeyRole.BIOMETRIC, biometric.public.encoded.takeLast(65).toByteArray(), 7), ByteArray(32) { 5 }, null), EnrollmentPhase.ACTIVE)
+    private suspend fun CoroutineScope.signedChallenge(
+        native: NativePeer,
+        record: StoredPhoneEnrollment,
+    ): Pair<PhoneRoutingChallenge, ByteArray> {
+        val result =
+            assertIs<PhoneRoutingResult.Verified>(routing(native, record) { challenge(1u) })
+        assertRouting(result, RoutingStatusOutcome.CHALLENGE, RoutingStatusMode.PRESENT, 1u)
+        val challenge = assertNotNull(result.challenge)
+        return challenge to challenge.sign(record.enrollment) { sign(decision, it) }
     }
-    private suspend fun routingChannel(f: Fixture, parent: kotlinx.coroutines.CoroutineScope, record: StoredPhoneEnrollment,
-                                       relay: WebSocketTLSRelay? = null): PhoneRoutingChannel {
-        val e = record.enrollment
-        val connector = ApprovalChannelConnector(f.phone.keyManagers, f.mac.certificate.publicKey.encoded,
-            ChannelScope(e.macID.copyBytes(), e.accountID.copyBytes(), e.phoneID.copyBytes(), e.epoch.copyBytes()),
-            emptyList(), emptySet(), PhoneRoutingFrame.MAXIMUM_BYTES, purpose = EnrolledChannelPurpose.ROUTING)
-        val carrier = connector.connect(parent, if (relay != null) emptyFlow() else flowOf(ApprovalCarrierRoute { owner ->
-            DirectTCPConnector().connect(owner, InetSocketAddress("127.0.0.1", f.port))
-        }), relay?.let { selected -> ApprovalCarrierRoute { owner -> selected.connector.connect(owner, selected.endpoint,
-            RelayAccessCredential(selected.endpoint, "synthetic-id", "synthetic-secret"), maximumMessageBytes = 311) } })
-        return PhoneRoutingChannel.bind(record, carrier, f::routingElapsedNanos, 5000)
-    }
-    private fun routingSignature(f: Fixture, record: StoredPhoneEnrollment, challenge: PhoneRoutingChallenge): ByteArray =
-        challenge.sign(record.enrollment) { input -> Signature.getInstance("SHA256withECDSAinP1363Format").run {
-            initSign(requireNotNull(f.routingDecision).private); update(input); sign()
-        } }
 
-    @Test fun routingStatusUsesNativeTlsRootSignaturesAndAnOpaqueRelay(): Unit = Fixture(routing = true).use { f ->
-        val record = routingRecord(f)
-        for (useRelay in listOf(false, true)) WebSocketTLSRelay(f.port, bridgeClient = false, connectorMode = true).use { relay ->
-            runBlocking { withTimeout(15_000) {
-                val channel = routingChannel(f, this, record, if (useRelay) relay else null)
+    private suspend fun <T> CoroutineScope.routing(
+        native: NativePeer,
+        record: StoredPhoneEnrollment,
+        relay: WebSocketTLSRelay? = null,
+        block: suspend PhoneRoutingChannel.() -> T,
+    ): T =
+        openChannel(
+                native,
+                EnrolledChannelPurpose.ROUTING,
+                relay = relay,
+                maximumPayload = PhoneRoutingFrame.MAXIMUM_BYTES,
+            )
+            .joined { channel ->
+                val wire =
+                    PhoneRoutingChannel.bind(
+                        record,
+                        channel,
+                        { 1_000_000L },
+                        timeoutMillis = IO_WAIT,
+                    )
                 try {
-                    val result = channel.status() as PhoneRoutingResult.Verified
-                    assertEquals(RoutingStatusMode.PRESENT, result.response.state.mode); assertEquals(1uL, result.response.state.revision)
-                    assertEquals(RoutingStatusReason.MANUAL_PRESENT, result.response.state.reason); assertTrue(result.isFresh(5000))
-                } finally { channel.closeAndJoin() }
-            } }
-            if (useRelay) {
-                val request = relay.connectorRequest()
-                assertEquals("synthetic-id", request.headers["CF-Access-Client-Id"])
-                assertEquals("synthetic-secret", request.headers["CF-Access-Client-Secret"])
-                assertEquals(dev.remozio.phone.transport.WebSocketUpgrade.PROTOCOL, request.headers["Sec-WebSocket-Protocol"])
-                assertTrue(relay.capture().isNotEmpty())
-                assertFalse(String(relay.capture(), Charsets.ISO_8859_1).contains("dev.remozio.phone.routing"))
+                    wire.block()
+                } finally {
+                    withContext(NonCancellable) { withTimeout(IO_WAIT) { wire.closeAndJoin() } }
+                }
             }
-        }
-        assertEquals(1, f.routingControl("snapshot").getValue("routingEvents").jsonPrimitive.int)
-    }
-    @Test fun routingAwayAndHistoricalReceiptUseTheDurableRootJournal(): Unit = Fixture(routing = true).use { f ->
-        val record = routingRecord(f)
-        runBlocking { withTimeout(20_000) {
-            val preparedChannel = routingChannel(f, this, record)
-            val prepared = try { preparedChannel.challenge(1u) as PhoneRoutingResult.Verified } finally { preparedChannel.closeAndJoin() }
-            val challenge = requireNotNull(prepared.challenge); val signature = routingSignature(f, record, challenge)
-            val apply = routingChannel(f, this, record)
-            val applied = try { apply.apply(challenge, signature) as PhoneRoutingResult.Verified } finally { apply.closeAndJoin() }
-            assertEquals(RoutingStatusMode.AWAY, applied.response.state.mode); assertEquals(2uL, applied.response.appliedRevision)
-            val present = f.routingControl("present"); assertEquals(3, present.getValue("revision").jsonPrimitive.int)
-            // Explicit duplicate probes the retained receipt. Neither channel nor owner retries an application operation.
-            val duplicate = routingChannel(f, this, record)
-            val historical = try { duplicate.apply(challenge, signature) as PhoneRoutingResult.Verified } finally { duplicate.closeAndJoin() }
-            assertEquals(RoutingStatusMode.PRESENT, historical.response.state.mode); assertEquals(3uL, historical.response.state.revision)
-            assertEquals(2uL, historical.response.appliedRevision)
-            val after = f.routingControl("snapshot")
-            assertEquals(present.getValue("head"), after.getValue("head")); assertEquals(3, after.getValue("routingEvents").jsonPrimitive.int)
-        } }
-    }
-    @Test fun routingStaleControlReturnsSignedConflictWithoutAnotherAuditWrite(): Unit = Fixture(routing = true).use { f ->
-        val record = routingRecord(f)
-        runBlocking { withTimeout(20_000) {
-            val challenges = (0..1).map {
-                val wire = routingChannel(f, this, record)
-                try { requireNotNull((wire.challenge(1u) as PhoneRoutingResult.Verified).challenge) } finally { wire.closeAndJoin() }
-            }
-            val signatures = challenges.map { routingSignature(f, record, it) }
-            for (index in 0..1) {
-                val wire = routingChannel(f, this, record)
-                val result = try { wire.apply(challenges[index], signatures[index]) as PhoneRoutingResult.Verified } finally { wire.closeAndJoin() }
-                assertEquals(if (index == 0) RoutingStatusOutcome.APPLIED else RoutingStatusOutcome.CONFLICT, result.response.outcome)
-                assertEquals(RoutingStatusMode.AWAY, result.response.state.mode); assertEquals(2uL, result.response.state.revision)
-            }
-            assertEquals(2, f.routingControl("snapshot").getValue("routingEvents").jsonPrimitive.int)
-        } }
-    }
-    @Test fun routingExpiredRootChallengeCannotChangeMode(): Unit = Fixture(routing = true).use { f ->
-        val record = routingRecord(f)
-        runBlocking { withTimeout(15_000) {
-            val prepare = routingChannel(f, this, record)
-            val challenge = try { requireNotNull((prepare.challenge(1u) as PhoneRoutingResult.Verified).challenge) } finally { prepare.closeAndJoin() }
-            val signature = routingSignature(f, record, challenge); f.routingControl("expire")
-            val apply = routingChannel(f, this, record)
-            try { apply.apply(challenge, signature); fail("Expired control changed routing") } catch (_: IOException) {} finally { apply.closeAndJoin() }
-            val state = f.routingControl("snapshot"); assertEquals(1, state.getValue("revision").jsonPrimitive.int)
-            assertEquals(1, state.getValue("routingEvents").jsonPrimitive.int)
-        } }
-    }
-    @Test fun routingRequiresBothRootSupportAndTheEnrolledAuthorityPin(): Unit = Unit.also {
-        for (unsupported in listOf(false, true)) Fixture(routing = true, routingSupported = !unsupported).use { f ->
-            val record = routingRecord(f, wrongRoot = !unsupported)
-            runBlocking { withTimeout(15_000) {
-                var channel: PhoneRoutingChannel? = null
+
+    private suspend fun <T> CoroutineScope.audit(
+        native: NativePeer,
+        round: AuditRound,
+        relay: WebSocketTLSRelay? = null,
+        block: suspend PhoneAuditChannel.() -> T,
+    ): T =
+        openChannel(
+                native,
+                EnrolledChannelPurpose.AUDIT,
+                relay = relay,
+                auditVersions = setOf(1uL),
+                maximumPayload = PhoneAuditFrame.MAXIMUM_BYTES,
+            )
+            .joined { channel ->
+                val wire =
+                    PhoneAuditChannel.bind(
+                        round.record,
+                        channel,
+                        round::clock,
+                        timeoutMillis = IO_WAIT,
+                    )
                 try {
-                    channel = routingChannel(f, this, record); channel.status(); fail("Unsupported or untrusted Root established routing")
-                } catch (_: IOException) {} finally { channel?.closeAndJoin() }
-            } }
-            assertEquals(1, f.routingControl("snapshot").getValue("routingEvents").jsonPrimitive.int)
+                    wire.block()
+                } finally {
+                    withContext(NonCancellable) { withTimeout(IO_WAIT) { wire.closeAndJoin() } }
+                }
+            }
+
+    private suspend fun CoroutineScope.drainAudit(
+        native: NativePeer,
+        round: AuditRound,
+        throughRelay: Boolean = false,
+    ): Int {
+        var count = 0
+        while (true) {
+            if (round.sync.state.value.phase == AuditSyncPhase.PAUSED) round.sync.resume()
+            val query = round.sync.next() ?: return count
+            val relay = if (throughRelay) platformRelay(native) else null
+            relay.use {
+                val reply =
+                    audit(native, round, relay) {
+                        assertIs<PhoneAuditResult.Unverified>(exchange(query))
+                    }
+                assertSame(query, reply.query)
+                reply.acceptInto(round.sync, round.record)
+                if (relay != null) {
+                    relay.assertAccessHeaders()
+                    val capture = relay.capture()
+                    assertOpaque(capture, marker = "dev.remozio.phone.audit".toByteArray())
+                    assertOpaque(capture, marker = "dev.remozio.audit".toByteArray())
+                }
+                count++
+            }
         }
     }
-    @Test fun routingControllerClosureJoinsTheNativeTransportWithoutAnApplicationReply(): Unit = Fixture(routing = true).use { f ->
-        val record = routingRecord(f)
-        runBlocking { withTimeout(10_000) {
-            val channel = routingChannel(f, this, record)
-            try {
-                f.closeControllerPipe(); assertTrue(withContext(Dispatchers.IO) { f.waitForPeerExit() })
-                assertEquals(0, f.peerExitCode)
-                try { channel.status(); fail("Closed fixture returned routing") } catch (_: IOException) {}
-            } finally { channel.closeAndJoin() }
-        } }
+
+    private fun assertNoAuditEvidence(round: AuditRound) {
+        assertEquals(0, round.storage.writes)
+        assertNull(round.storage.ciphertext)
+        assertTrue(round.sync.state.value.history.proofs.isEmpty())
+        assertNull(round.sync.state.value.lastCompletedAt)
     }
 
-    private fun exchange(socket: SSLSocket, payload: ByteArray): ByteArray {
-        DataOutputStream(socket.outputStream).apply { writeInt(payload.size); write(payload); flush() }
-        val input = DataInputStream(socket.inputStream)
-        val count = input.readInt()
-        require(count in 0..65_536)
-        return ByteArray(count).also { input.readFully(it) }
+    private class AuditRound(val record: StoredPhoneEnrollment) : AutoCloseable {
+        val storage = CiphertextStorage()
+        var now = 100uL
+
+        fun clock() = ElapsedInstant(1, now)
+
+        private val bound = CborLimits(65_536, 16, 8192)
+        private val key =
+            javax.crypto.KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        private val cache =
+            EncryptedAuditCache.open(
+                storage,
+                AuditArchiveCipher(key, bound.maxBytes),
+                AuditCacheBinding(id(1), id(2), record.enrollment.authorityPublicKey.copyBytes()),
+                AuditPageLimits(bound, bound, bound, 8, bound, bound),
+                AuditEvidenceLimits(64, 1_000_000, 128, 16),
+                bound,
+            )
+        val sync =
+            AuditSyncSession(cache, responseBudget = 2, queryLifetimeMs = 5_000u, clock = ::clock)
+                .apply { start() }
+
+        override fun close() = sync.close()
     }
 
-    private class Identity(val path: Path) {
-        val store = KeyStore.getInstance("PKCS12").apply {
-            Files.newInputStream(path).use { load(it, PASSWORD.toCharArray()) }
-        }
-        val certificate = store.getCertificate("fixture") as X509Certificate
-        val clientManager = ClientTLSKeyManager(store.getKey("fixture", PASSWORD.toCharArray()) as PrivateKey, arrayOf(certificate))
-        val keyManagers = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
-            init(store, PASSWORD.toCharArray())
-        }.keyManagers
-    }
-
-    private class AuditStorage : AuditCiphertextStorage {
+    private class CiphertextStorage : AuditCiphertextStorage {
         var ciphertext: ByteArray? = null
+            private set
+
         var writes = 0
-        override fun read(maximumBytes: Int) = ciphertext?.copyOf()?.also { require(it.size <= maximumBytes) }
-        override fun replace(ciphertext: ByteArray) { this.ciphertext = ciphertext.copyOf(); writes++ }
-        override fun close() = Unit
-    }
-    private inner class AuditClient(val fixture: Fixture, val record: StoredPhoneEnrollment = routingRecord(fixture)) : AutoCloseable {
-        val storage = AuditStorage()
-        var advanced = 0uL
-        fun now() = ElapsedInstant(1, fixture.routingElapsedNanos().toULong() / 1_000_000uL + advanced)
-        private val limits = CborLimits(1_048_576, 8, 131_072)
-        val cache = EncryptedAuditCache.open(storage,
-            AuditArchiveCipher(KeyGenerator.getInstance("AES").apply { init(256) }.generateKey(), limits.maxBytes),
-            AuditCacheBinding(record.enrollment.macID.copyBytes(), record.enrollment.accountID.copyBytes(), record.enrollment.authorityPublicKey.copyBytes()),
-            AuditPageLimits(limits, CborLimits(4096, 4, 64), CborLimits(1_050_624, 8, 32), 2048,
-                CborLimits(16_384, 8, 256), CborLimits(4096, 4, 64)), AuditEvidenceLimits(128, 4_194_304, 512, 16), limits)
-        val session = AuditSyncSession(cache, 2, 5000u, ::now).also { it.start() }
-        suspend fun open(parent: kotlinx.coroutines.CoroutineScope, relay: WebSocketTLSRelay? = null): PhoneAuditChannel {
-            val e = record.enrollment
-            val connector = ApprovalChannelConnector(fixture.phone.keyManagers, fixture.mac.certificate.publicKey.encoded,
-                ChannelScope(e.macID.copyBytes(), e.accountID.copyBytes(), e.phoneID.copyBytes(), e.epoch.copyBytes()),
-                emptyList(), setOf(1u), PhoneAuditFrame.MAXIMUM_BYTES, purpose = EnrolledChannelPurpose.AUDIT)
-            val carrier = connector.connect(parent, if (relay != null) emptyFlow() else flowOf(ApprovalCarrierRoute { owner ->
-                DirectTCPConnector().connect(owner, InetSocketAddress("127.0.0.1", fixture.port))
-            }), relay?.let { selected -> ApprovalCarrierRoute { owner -> selected.connector.connect(owner, selected.endpoint,
-                RelayAccessCredential(selected.endpoint, "synthetic-id", "synthetic-secret"), maximumMessageBytes = 311) } })
-            return PhoneAuditChannel.bind(record, carrier, ::now)
-        }
-        suspend fun exchange(parent: kotlinx.coroutines.CoroutineScope, query: AuditQuery, relay: WebSocketTLSRelay? = null): PhoneAuditResult.Unverified {
-            val wire = open(parent, relay)
-            return try { wire.exchange(query) as PhoneAuditResult.Unverified } finally { wire.closeAndJoin() }
-        }
-        suspend fun drain(parent: kotlinx.coroutines.CoroutineScope, useRelay: Boolean = false,
-                          inspectRelay: (WebSocketTLSRelay) -> Unit = {}) {
-            repeat(32) {
-                when (session.state.value.phase) {
-                    AuditSyncPhase.COMPLETE -> return
-                    AuditSyncPhase.PAUSED -> session.resume()
-                    AuditSyncPhase.SYNCING -> session.next()?.let { query ->
-                        if (useRelay) WebSocketTLSRelay(fixture.port, bridgeClient = false, connectorMode = true).use { relay ->
-                            exchange(parent, query, relay).acceptInto(session, record)
-                            inspectRelay(relay)
-                        } else { exchange(parent, query).acceptInto(session, record) }
-                    }
-                    else -> error("Native audit sync failed: " + session.state.value.phase)
-                }
-            }
-            error("Native audit sync exceeded its response bound")
-        }
-        override fun close() = session.close()
-    }
-    @Test fun auditNativeJournalSyncsBoundedPagesDirectlyAndThroughAnOpaqueRelay(): Unit = Fixture(audit = true, maximumPayloadBytes = 1024).use { f ->
-        val before = f.routingControl("audit-seed")
-        val head = before.getValue("head").jsonPrimitive.int
-        assertTrue(head > 8)
-        for (useRelay in listOf(false, true)) AuditClient(f).use { client ->
-            var relayExchanges = 0
-            runBlocking { withTimeout(20_000) { client.drain(this, useRelay) { relay ->
-                val request = relay.connectorRequest()
-                assertEquals("synthetic-id", request.headers["CF-Access-Client-Id"])
-                assertEquals("synthetic-secret", request.headers["CF-Access-Client-Secret"])
-                assertEquals(dev.remozio.phone.transport.WebSocketUpgrade.PROTOCOL, request.headers["Sec-WebSocket-Protocol"])
-                assertTrue(relay.capture().isNotEmpty())
-                assertFalse(String(relay.capture(), Charsets.ISO_8859_1).contains("dev.remozio.phone.audit"))
-                assertFalse(String(relay.capture(), Charsets.ISO_8859_1).contains("dev.remozio.audit"))
-                relayExchanges++
-            } } }
-            val state = client.session.state.value
-            assertEquals(AuditSyncPhase.COMPLETE, state.phase); assertNotNull(state.lastCompletedAt)
-            val epoch = state.history.epochs.single()
-            assertEquals((1..head).map(Int::toULong), epoch.records.map { it.sequence }); assertTrue(epoch.gaps.isEmpty())
-            assertTrue(client.storage.writes > 2); assertNotNull(client.storage.ciphertext)
-            assertEquals(if (useRelay) client.storage.writes else 0, relayExchanges)
-        }
-        val after = f.routingControl("snapshot")
-        assertEquals(before.getValue("head"), after.getValue("head"))
-        assertEquals(before.getValue("revision"), after.getValue("revision"))
-    }
-    @Test fun auditFullyPrunedNativeJournalPreservesItsExplicitRetentionGap(): Unit = Fixture(audit = true).use { f ->
-        val seeded = f.routingControl("audit-seed"); f.routingControl("audit-prune")
-        AuditClient(f).use { client ->
-            runBlocking { withTimeout(15_000) { client.drain(this) } }
-            val epoch = client.session.state.value.history.epochs.single()
-            assertEquals(AuditSyncPhase.COMPLETE, client.session.state.value.phase)
-            assertTrue(epoch.records.isEmpty())
-            assertEquals(listOf(AuditHistoryGap(0u, seeded.getValue("head").jsonPrimitive.int.toULong(), true)), epoch.gaps)
-        }
-    }
-    @Test fun auditWrongEnrolledRootCannotWriteEvidenceFromAValidNativeTlsPeer(): Unit = Fixture(audit = true).use { f ->
-        AuditClient(f, routingRecord(f, wrongRoot = true)).use { client ->
-            runBlocking { withTimeout(15_000) {
-                val query = requireNotNull(client.session.next()); val reply = client.exchange(this, query)
-                try { reply.acceptInto(client.session, client.record); fail("Wrong Root key wrote history") } catch (_: IllegalArgumentException) {}
-            } }
-            assertEquals(0, client.storage.writes); assertTrue(client.cache.snapshot().proofs.isEmpty())
-            assertNull(client.session.state.value.lastCompletedAt)
-        }
-    }
-    @Test fun auditUnsupportedRootCannotCompleteOrReplaceEvidence(): Unit = Fixture(audit = true, auditSupported = false).use { f ->
-        AuditClient(f).use { client ->
-            runBlocking { withTimeout(15_000) {
-                val query = requireNotNull(client.session.next())
-                try { client.exchange(this, query); fail("Unsupported Root served audit") } catch (_: IOException) {}
-                client.session.transportFailed(query)
-            } }
-            assertEquals(0, client.storage.writes); assertNull(client.session.state.value.lastCompletedAt)
-        }
-    }
-    @Test fun auditRevokedEnrollmentCannotFetchTheNextPageOrEraseEarlierEvidence(): Unit = Fixture(audit = true).use { f ->
-        AuditClient(f).use { client ->
-            runBlocking { withTimeout(15_000) {
-                val discovery = requireNotNull(client.session.next())
-                client.exchange(this, discovery).acceptInto(client.session, client.record)
-                val before = client.cache.snapshot().proofs.size; assertEquals(1, before)
-                f.routingControl("audit-revoke")
-                val query = requireNotNull(client.session.next())
-                try { client.exchange(this, query); fail("Revoked phone fetched a page") } catch (_: IOException) {}
-                client.session.transportFailed(query)
-                assertEquals(before, client.cache.snapshot().proofs.size); assertEquals(1, client.storage.writes)
-            } }
-            assertNull(client.session.state.value.lastCompletedAt)
-        }
-    }
-    @Test fun auditQueryExpiryAfterNativeReplyCannotAdvanceTheCache(): Unit = Fixture(audit = true).use { f ->
-        AuditClient(f).use { client ->
-            runBlocking { withTimeout(15_000) {
-                val query = requireNotNull(client.session.next()); val reply = client.exchange(this, query)
-                client.advanced += 5000u
-                try { reply.acceptInto(client.session, client.record); fail("Expired query wrote history") } catch (_: IllegalArgumentException) {}
-            } }
-            assertEquals(0, client.storage.writes); assertNull(client.session.state.value.lastCompletedAt)
-        }
-    }
-    @Test fun auditControllerClosureJoinsTheNativeTransportWithoutAHistoryReply(): Unit = Fixture(audit = true).use { f ->
-        AuditClient(f).use { client ->
-            runBlocking { withTimeout(15_000) {
-                val query = requireNotNull(client.session.next()); val wire = client.open(this)
-                f.closeControllerPipe(); assertTrue(f.waitForPeerExit()); assertEquals(0, f.peerExitCode)
-                try { wire.exchange(query); fail("Closed fixture returned audit") } catch (_: IOException) {}
-                finally { wire.closeAndJoin() }
-            } }
-            assertEquals(0, client.storage.writes); assertNull(client.session.state.value.lastCompletedAt)
-        }
-    }
+            private set
 
-    private class Fixture(private val phoneStartDate: String? = null, private val negotiate: Boolean = false, private val commandMessages: Boolean = false, private val twoPhones: Boolean = false, private val maximumConnections: Int = 8, private val receiptRecovery: Boolean = false, private val pushRegistration: Boolean = false, private val pushRecovery: Boolean = false, private val recoverySupported: Boolean = true, private val maximumPayloadBytes: Int = 65_536, private val routing: Boolean = false, private val routingSupported: Boolean = true, private val audit: Boolean = false, private val auditSupported: Boolean = true, private val commandExchange: Boolean = false, private val repairNotices: Boolean = false) : AutoCloseable {
-        private val directory = Files.createTempDirectory("remozio-tls-", PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
-        val mac: Identity
-        val phone: Identity
-        val secondPhone: Identity?
-        private val process: Process
-        val port: Int
-        val routingAuthorityPublicKey: ByteArray?
-        val routingDecision = if (routing || audit || commandExchange) routingKey() else null
-        val routingBiometric = if (routing || audit || commandExchange) routingKey() else null
-        private val routingStarted = System.nanoTime()
-        fun routingElapsedNanos(): Long = System.nanoTime() - routingStarted
-        private lateinit var controllerReader: java.io.BufferedReader
-        private lateinit var controllerWriter: java.io.BufferedWriter
-        private fun routingKey() = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
-        init {
-            var child: Process? = null
-            try {
-                mac = generate("mac")
-                phone = generate("phone")
-                secondPhone = if (twoPhones) generate("second-phone") else null
-                val peer = requireNotNull(System.getProperty("remozio.test.tlsPeer")) { "Build the native TLS peer first" }
-                child = ProcessBuilder(peer, mac.path.toString()).redirectError(directory.resolve("peer.log").toFile()).start()
-                process = child
-                controllerWriter = process.outputStream.bufferedWriter()
-                controllerReader = process.inputStream.bufferedReader()
-                controllerWriter.also {
-                    val second = secondPhone?.let { identity -> ",\"secondPeerPublicKey\":\"" + Base64.getEncoder().encodeToString(identity.certificate.publicKey.encoded) + "\"" } ?: ""
-                    val routingFields = if (routing || audit || commandExchange) ",\"routing\":" + routing + ",\"routingSupported\":" + routingSupported + ",\"decisionPublicKey\":\"" +
-                        Base64.getEncoder().encodeToString(requireNotNull(routingDecision).public.encoded.takeLast(65).toByteArray()) +
-                        "\",\"biometricPublicKey\":\"" + Base64.getEncoder().encodeToString(requireNotNull(routingBiometric).public.encoded.takeLast(65).toByteArray()) + "\"" else ""
-                    val commandField = if (commandExchange) {
-                        val capture = File(checkNotNull(System.getProperty("remozio.test.commandCapture"))).readBytes()
-                        ",\"commandCapture\":\"" + Base64.getEncoder().encodeToString(capture) + "\""
-                    } else ""
-                    it.write("{\"peerPublicKey\":\"" + Base64.getEncoder().encodeToString(phone.certificate.publicKey.encoded) + "\",\"negotiate\":" + negotiate + ",\"commandMessages\":" + commandMessages + ",\"maximumConnections\":" + maximumConnections + ",\"receiptRecovery\":" + receiptRecovery + ",\"pushRegistration\":" + pushRegistration + ",\"pushRecovery\":" + pushRecovery + ",\"recoverySupported\":" + recoverySupported + ",\"maximumPayloadBytes\":" + maximumPayloadBytes + second + routingFields + ",\"audit\":" + audit + ",\"auditSupported\":" + auditSupported + commandField + ",\"repairNotices\":" + repairNotices + "}\n")
-                    it.flush()
-                }
-                val reader = Executors.newSingleThreadExecutor()
-                try {
-                    val line = reader.submit<String?> { controllerReader.readLine() }.get(10, TimeUnit.SECONDS)
-                    val ready = Json.parseToJsonElement(requireNotNull(line) { "TLS peer did not start" }).jsonObject
-                    port = ready.getValue("port").jsonPrimitive.int
-                    routingAuthorityPublicKey = ready["authorityPublicKey"]?.jsonPrimitive?.content?.let { Base64.getDecoder().decode(it) }
-                    require(port in 1..65_535)
-                } finally { reader.shutdownNow() }
-            } catch (failure: Throwable) {
-                child?.destroyForcibly()?.waitFor(3, TimeUnit.SECONDS)
-                retainRoutingEvidence()
-                clean()
-                throw failure
-            }
+        private var closed = false
+
+        override fun read(maximumBytes: Int): ByteArray? =
+            ciphertext?.copyOf()?.also { require(it.size <= maximumBytes) }
+
+        override fun replace(ciphertext: ByteArray) {
+            check(!closed)
+            this.ciphertext = ciphertext.copyOf()
+            writes++
         }
-        private fun generate(name: String): Identity {
-            val path = directory.resolve("$name.p12")
-            val keytool = Path.of(System.getProperty("java.home"), "bin", "keytool").toString()
-            val arguments = mutableListOf(keytool, "-genkeypair", "-alias", "fixture", "-keyalg", "EC", "-groupname", "secp256r1",
-                "-dname", "CN=synthetic-$name", "-validity", "1", "-storetype", "PKCS12", "-keystore", path.toString(),
-                "-storepass", PASSWORD, "-keypass", PASSWORD, "-noprompt")
-            if (name == "phone" && phoneStartDate != null) arguments.addAll(listOf("-startdate", phoneStartDate))
-            val command = ProcessBuilder(arguments)
-                .redirectErrorStream(true).redirectOutput(directory.resolve("$name-keytool.log").toFile()).start()
-            if (!command.waitFor(15, TimeUnit.SECONDS)) { command.destroyForcibly(); error("Synthetic certificate generation timed out") }
-            check(command.exitValue() == 0) { "Synthetic certificate generation failed" }
-            Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-------"))
-            return Identity(path)
-        }
-        fun engine(pin: X509Certificate = mac.certificate, protocol: String = if (negotiate) "remozio/1" else "remozio-experiment/1", budget: Int = 65_536, identity: Identity = phone) =
-            PinnedTLSClient(arrayOf(identity.clientManager), pin.publicKey.encoded, protocol, budget)
-        fun connect(port: Int, identity: Identity? = phone, serverPin: X509Certificate = mac.certificate): SSLSocket {
-            val context = SSLContext.getInstance("TLSv1.3")
-            val trust = object : X509TrustManager {
-                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-                override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) = verify(chain)
-                override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) = verify(chain)
-                private fun verify(chain: Array<X509Certificate>) {
-                    if (chain.isEmpty() || !chain[0].encoded.contentEquals(serverPin.encoded)) throw CertificateException("Wrong synthetic peer pin")
-                    chain[0].checkValidity()
-                }
-            }
-            context.init(identity?.keyManagers ?: emptyArray(), arrayOf<TrustManager>(trust), null)
-            return (context.socketFactory.createSocket("127.0.0.1", port) as SSLSocket).apply {
-                soTimeout = 4_000
-                enabledProtocols = arrayOf("TLSv1.3")
-                sslParameters = sslParameters.apply { applicationProtocols = arrayOf(if (negotiate) "remozio/1" else "remozio-experiment/1") }
-            }
-        }
-        fun routingControl(command: String): JsonObject {
-            controllerWriter.write("{\"command\":\"" + command + "\"}\n"); controllerWriter.flush()
-            val reader = Executors.newSingleThreadExecutor()
-            return try {
-                val line = reader.submit<String?> { controllerReader.readLine() }.get(10, TimeUnit.SECONDS)
-                Json.parseToJsonElement(requireNotNull(line)).jsonObject
-            } finally { reader.shutdownNow() }
-        }
-        fun stopNativeListener() { process.outputStream.write(115); process.outputStream.flush() }
-        fun closeControllerPipe() { process.outputStream.close() }
-        fun waitForPeerExit(): Boolean = process.waitFor(3, TimeUnit.SECONDS)
-        val peerExitCode: Int get() = process.exitValue()
+
         override fun close() {
-            mac.clientManager.close()
-            phone.clientManager.close()
-            secondPhone?.clientManager?.close()
-            process.outputStream.close()
-            process.destroy()
-            if (!process.waitFor(3, TimeUnit.SECONDS)) { process.destroyForcibly(); process.waitFor(3, TimeUnit.SECONDS) }
-            retainRoutingEvidence()
-            clean()
+            closed = true
         }
-        private fun retainRoutingEvidence() {
-            if (!routing && !audit) return
-            val property = if (audit) "remozio.test.auditTransportEvidence" else "remozio.test.routingEvidence"
-            val destination = System.getProperty(property)?.let(Path::of) ?: return
-            Files.createDirectories(destination)
-            val log = directory.resolve("peer.log")
-            if (Files.exists(log) && Files.size(log) <= 1_048_576) Files.copy(log, destination.resolve(directory.fileName.toString() + ".log"))
-        }
-        private fun clean() { Files.walk(directory).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) } } }
     }
 
-    private class Relay(upstreamPort: Int) : AutoCloseable {
-        private val listener = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
-        val port: Int = listener.localPort
+    private fun peer(
+        identity: HeldCertificate = phone,
+        vararg setup: Pair<String, JsonElement>,
+    ): NativePeer {
+        val evidenceProperty =
+            when {
+                testName.methodName.startsWith("routing") -> "remozio.test.routingEvidence"
+                testName.methodName.startsWith("audit") -> "remozio.test.auditTransportEvidence"
+                else -> null
+            }
+        return NativePeer(
+            mac,
+            identity,
+            setup.toList(),
+            evidenceProperty?.let(System::getProperty),
+            testName.methodName,
+        )
+    }
+
+    private fun commandCapture(): ByteArray =
+        Files.readAllBytes(Path.of(checkNotNull(System.getProperty("remozio.test.commandCapture"))))
+
+    private fun commandPeer(repairNotices: Boolean = false) =
+        negotiatedPeer(
+            "commandCapture" to JsonPrimitive(encode(commandCapture())),
+            "decisionPublicKey" to JsonPrimitive(encode(point(decision))),
+            "biometricPublicKey" to JsonPrimitive(encode(point(biometric))),
+            "repairNotices" to JsonPrimitive(repairNotices),
+        )
+
+    private fun negotiatedPeer(vararg setup: Pair<String, JsonElement>) =
+        peer(phone, "negotiate" to JsonPrimitive(true), *setup)
+
+    private fun engine(
+        identity: HeldCertificate = phone,
+        server: HeldCertificate = mac,
+        alpn: String = EXPERIMENT_ALPN,
+        handshakeBudget: Int = 65_536,
+    ) = PinnedTLSClient(keys(identity), server.certificate.publicKey.encoded, alpn, handshakeBudget)
+
+    private fun socket(
+        port: Int,
+        identity: HeldCertificate? = phone,
+        server: HeldCertificate = mac,
+        version: String = "TLSv1.3",
+        alpn: String = EXPERIMENT_ALPN,
+    ): SSLSocket {
+        val serverPin = server.certificate.encoded
+        val trust =
+            object : X509TrustManager {
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+
+                override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {
+                    throw CertificateException("Client fixture trusts only servers")
+                }
+
+                override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
+                    if (
+                        chain.isEmpty() || !MessageDigest.isEqual(serverPin, chain.first().encoded)
+                    ) {
+                        throw CertificateException("Unexpected Mac identity")
+                    }
+                    chain.first().checkValidity()
+                }
+            }
+        val context = SSLContext.getInstance("TLS")
+        context.init(identity?.let(::keys) ?: emptyArray(), arrayOf<TrustManager>(trust), null)
+        return (context.socketFactory.createSocket(loopback, port) as SSLSocket).apply {
+            bounded()
+            enabledProtocols = arrayOf(version)
+            sslParameters = sslParameters.apply { applicationProtocols = arrayOf(alpn) }
+        }
+    }
+
+    private fun readFrame(socket: SSLSocket): ByteArray? {
+        val input = DataInputStream(socket.inputStream)
+        val first = input.read()
+        if (first < 0) return null
+        val size = (first shl 24) or (input.readUnsignedByte() shl 16) or input.readUnsignedShort()
+        assertTrue(size in 0..65_536, "Unexpected echo size")
+        return ByteArray(size).also(input::readFully)
+    }
+
+    private fun exchange(socket: SSLSocket, payload: ByteArray): ByteArray? {
+        DataOutputStream(socket.outputStream).apply {
+            writeInt(payload.size)
+            write(payload)
+            flush()
+        }
+        return readFrame(socket)
+    }
+
+    private fun noEcho(block: () -> ByteArray?) {
+        try {
+            assertNull(block())
+        } catch (failure: IOException) {
+            assertFalse(
+                failure is SocketTimeoutException,
+                "No reply arrived before the socket deadline",
+            )
+        }
+    }
+
+    private suspend fun TLSRecordSession.exchange(payload: ByteArray): ByteArray {
+        val request = frame(payload)
+        for (offset in request.indices step CHUNK_BYTES) {
+            send(request.copyOfRange(offset, minOf(request.size, offset + CHUNK_BYTES)))
+        }
+        val reply = ByteArrayOutputStream()
+        while (reply.size() < request.size) {
+            reply.write(assertNotNull(receive(), "Native peer closed before completing the frame"))
+            assertTrue(reply.size() <= request.size, "Native peer exceeded the expected frame")
+        }
+        return decodedFrame(reply.toByteArray(), payload.size)
+    }
+
+    private class EngineSocket(
+        private val socket: Socket,
+        private val tls: PinnedTLSClient,
+        readLimit: Int,
+    ) {
+        private val buffer = ByteArray(readLimit)
+        val plaintext = ByteArrayOutputStream()
+
+        fun handshake() {
+            deliver(tls.start(), expectPlaintext = false)
+            while (tls.state() == TLSClientState.HANDSHAKING) read(expectPlaintext = false)
+            if (tls.state() != TLSClientState.OPEN)
+                throw SSLException("Native peer closed during handshake")
+        }
+
+        fun exchange(payload: ByteArray): ByteArray {
+            val request = frame(payload)
+            var sent = 0
+            while (sent < request.size) {
+                val batch =
+                    tls.send(request.copyOfRange(sent, minOf(sent + CHUNK_BYTES, request.size)))
+                sent += batch.consumedPlaintextBytes
+                deliver(batch, expectPlaintext = true)
+                if (batch.consumedPlaintextBytes == 0) read(expectPlaintext = true)
+            }
+            while (plaintext.size() < request.size) read(expectPlaintext = true)
+            return decodedFrame(plaintext.toByteArray(), payload.size)
+        }
+
+        private fun read(expectPlaintext: Boolean) {
+            val count =
+                try {
+                    socket.inputStream.read(buffer)
+                } catch (failure: SocketTimeoutException) {
+                    throw failure
+                } catch (_: IOException) {
+                    tls.endOfInput()
+                    throw SSLException("Native peer terminated the TLS record stream")
+                }
+            if (count < 0) {
+                tls.endOfInput()
+                throw SSLException("Native peer terminated the TLS record stream")
+            }
+            deliver(tls.receive(buffer.copyOf(count)), expectPlaintext)
+            if (tls.state() == TLSClientState.PEER_CLOSED && plaintext.size() == 0) {
+                throw SSLException("Native peer closed without a reply")
+            }
+        }
+
+        private fun deliver(batch: TLSClientProgress, expectPlaintext: Boolean) {
+            if (!expectPlaintext)
+                assertTrue(batch.plaintext.isEmpty(), "Handshake produced plaintext")
+            socket.outputStream.apply {
+                batch.encrypted.forEach { write(it.copyBytes()) }
+                flush()
+            }
+            batch.plaintext.forEach { plaintext.write(it.copyBytes()) }
+        }
+    }
+
+    private class TcpRelay(upstreamPort: Int) : AutoCloseable {
+        private val listener = ServerSocket(0, 1, loopback)
+        private val workers = Executors.newFixedThreadPool(2)
+        private val sockets = CopyOnWriteArrayList<Socket>()
+        private val capture = ByteArrayOutputStream()
+        private val closing = AtomicBoolean(false)
+        val port: Int
+            get() = listener.localPort
+
         val tamper = AtomicBoolean(false)
         val changed = AtomicBoolean(false)
-        private val recorded = ByteArrayOutputStream()
-        private val workers = Executors.newFixedThreadPool(3)
-        @Volatile private var incoming: Socket? = null
-        @Volatile private var upstream: Socket? = null
+
         init {
             workers.submit {
                 try {
-                    val client = listener.accept().also { incoming = it }
-                    val server = Socket("127.0.0.1", upstreamPort).also { upstream = it }
-                    client.soTimeout = 5_000; server.soTimeout = 5_000
-                    workers.submit { copy(client, server, true) }
-                    workers.submit { copy(server, client, false) }
-                } catch (_: IOException) { }
+                    val client = listener.accept()
+                    val upstream = Socket()
+                    sockets += client
+                    sockets += upstream
+                    if (closing.get()) return@submit
+                    upstream.connect(endpoint(upstreamPort), IO_WAIT.toInt())
+                    workers.submit { forward(upstream, client, 127, mayTamper = false) }
+                    forward(client, upstream, 97, mayTamper = true)
+                } catch (_: IOException) {
+                    sockets.forEach { runCatching { it.close() } }
+                }
             }
         }
-        private fun copy(from: Socket, to: Socket, alter: Boolean) {
+
+        private fun forward(
+            source: Socket,
+            target: Socket,
+            fragmentBytes: Int,
+            mayTamper: Boolean,
+        ) {
             try {
-                val buffer = ByteArray(4_096)
+                val buffer = ByteArray(4096)
                 while (true) {
-                    val count = from.inputStream.read(buffer)
-                    if (count < 0) break
-                    if (alter && count > 0 && tamper.compareAndSet(true, false)) {
-                        buffer[count - 1] = (buffer[count - 1].toInt() xor 1).toByte(); changed.set(true)
+                    val size = source.inputStream.read(buffer)
+                    if (size == -1) {
+                        target.shutdownOutput()
+                        break
                     }
-                    synchronized(recorded) {
-                        check(recorded.size() + count <= 1_048_576)
-                        recorded.write(buffer, 0, count)
+                    if (mayTamper && tamper.compareAndSet(true, false)) {
+                        buffer[size - 1] = (buffer[size - 1].toInt() xor 1).toByte()
+                        changed.set(true)
                     }
-                    var offset = 0
-                    while (offset < count) {
-                        val length = minOf(97, count - offset)
-                        to.outputStream.write(buffer, offset, length); offset += length
+                    synchronized(capture) {
+                        check(capture.size() + size <= 1_048_576)
+                        capture.write(buffer, 0, size)
                     }
-                    to.outputStream.flush()
+                    for (offset in 0 until size step fragmentBytes) {
+                        target.outputStream.write(
+                            buffer,
+                            offset,
+                            minOf(fragmentBytes, size - offset),
+                        )
+                    }
+                    target.outputStream.flush()
                 }
-            } catch (_: IOException) { }
-            finally { runCatching { from.close() }; runCatching { to.close() } }
+            } catch (_: IOException) {
+                sockets.forEach { runCatching { it.close() } }
+            }
         }
-        fun capture(): ByteArray = synchronized(recorded) { recorded.toByteArray() }
+
+        fun capture(): ByteArray = synchronized(capture) { capture.toByteArray() }
+
         override fun close() {
-            listener.close(); incoming?.close(); upstream?.close()
-            workers.shutdownNow(); check(workers.awaitTermination(6, TimeUnit.SECONDS)) { "Relay cleanup timed out" }
+            closing.set(true)
+            listener.close()
+            sockets.forEach { runCatching { it.close() } }
+            workers.shutdownNow()
+            assertTrue(
+                workers.awaitTermination(IO_WAIT, TimeUnit.MILLISECONDS),
+                "TCP relay workers did not stop",
+            )
+            sockets.forEach { runCatching { it.close() } }
         }
     }
 
-    private companion object { const val PASSWORD = "synthetic-only" }
+    private class NativePeer(
+        mac: HeldCertificate,
+        phone: HeldCertificate,
+        setup: List<Pair<String, JsonElement>>,
+        private val evidence: String?,
+        private val name: String,
+    ) : AutoCloseable {
+        private val directory =
+            Files.createTempDirectory("remozio-native-tls-", fileMode("rwx------"))
+        private val log = directory.resolve("peer.log")
+        private val reader = Executors.newSingleThreadExecutor()
+        private var child: Process? = null
+        private val process: Process
+            get() = checkNotNull(child)
+
+        private val controller
+            get() = process.outputStream
+
+        private lateinit var output: java.io.BufferedReader
+        private var stopped = false
+        val port: Int
+        val authorityPublicKey: ByteArray?
+        private val evidenceName = "$name-${directory.fileName}.log"
+
+        init {
+            try {
+                val identity =
+                    Files.createFile(directory.resolve("identity.p12"), fileMode("rw-------"))
+                val password = "synthetic-only".toCharArray()
+                val store =
+                    KeyStore.getInstance("PKCS12").apply {
+                        load(null, password)
+                        setKeyEntry(
+                            "fixture",
+                            mac.keyPair.private,
+                            password,
+                            arrayOf(mac.certificate),
+                        )
+                    }
+                Files.newOutputStream(identity).use { store.store(it, password) }
+                child =
+                    ProcessBuilder(
+                            checkNotNull(System.getProperty("remozio.test.tlsPeer")),
+                            identity.toString(),
+                        )
+                        .redirectError(log.toFile())
+                        .start()
+                output = process.inputStream.bufferedReader()
+                write(
+                    buildJsonObject {
+                        put("peerPublicKey", encode(phone.certificate.publicKey.encoded))
+                        setup.forEach { (key, value) -> put(key, value) }
+                    },
+                )
+                val ready = read()
+                port = ready.getValue("port").jsonPrimitive.int
+                assertTrue(port in 1..65_535)
+                authorityPublicKey =
+                    ready["authorityPublicKey"]
+                        ?.jsonPrimitive
+                        ?.content
+                        ?.let(Base64.getDecoder()::decode)
+            } catch (failure: Throwable) {
+                try {
+                    close()
+                } catch (cleanup: Throwable) {
+                    failure.addSuppressed(cleanup)
+                }
+                throw failure
+            }
+        }
+
+        private fun write(message: JsonObject) {
+            controller.write((message.toString() + "\n").toByteArray())
+            controller.flush()
+        }
+
+        private fun read(): JsonObject {
+            val line =
+                reader.submit<String?> { output.readLine() }.get(READY_WAIT, TimeUnit.MILLISECONDS)
+            return Json.parseToJsonElement(
+                    checkNotNull(line) { "Native peer closed its response pipe" },
+                )
+                .jsonObject
+        }
+
+        fun controllerResponse(command: String): JsonObject {
+            write(buildJsonObject { put("command", command) })
+            return read()
+        }
+
+        fun control(command: String = "snapshot"): JournalStatus {
+            val response = controllerResponse(command)
+            return JournalStatus(
+                response.getValue("revision").jsonPrimitive.content.toULong(),
+                response.getValue("routingEvents").jsonPrimitive.int,
+                response.getValue("head").jsonPrimitive.content.toULong(),
+            )
+        }
+
+        fun closeListener() {
+            controller.write('s'.code)
+            controller.flush()
+        }
+
+        fun stop() {
+            if (stopped) return
+            controller.close()
+            val exited = process.waitFor(IO_WAIT, TimeUnit.MILLISECONDS)
+            if (!exited) {
+                process.destroyForcibly()
+                process.waitFor(IO_WAIT, TimeUnit.MILLISECONDS)
+            }
+            stopped = true
+            assertTrue(exited, "Native peer did not exit after controller EOF")
+            assertEquals(0, process.exitValue(), "Native peer exit status")
+        }
+
+        override fun close() {
+            try {
+                if (child != null) stop()
+            } finally {
+                try {
+                    if (child?.isAlive == true) {
+                        process.destroyForcibly()
+                        check(process.waitFor(IO_WAIT, TimeUnit.MILLISECONDS))
+                    }
+                    reader.shutdownNow()
+                    if (::output.isInitialized) output.close()
+                    check(reader.awaitTermination(IO_WAIT, TimeUnit.MILLISECONDS)) {
+                        "Native controller reader did not stop"
+                    }
+                } finally {
+                    try {
+                        if (evidence != null && Files.exists(log)) {
+                            val target =
+                                Files.createDirectories(Path.of(evidence)).resolve(evidenceName)
+                            val bytes =
+                                Files.newInputStream(log).use {
+                                    it.readNBytes(MAX_PEER_LOG_BYTES + 1)
+                                }
+                            check(bytes.size <= MAX_PEER_LOG_BYTES) {
+                                "Native peer log exceeded its evidence limit"
+                            }
+                            Files.write(target, bytes)
+                        }
+                    } finally {
+                        check(directory.toFile().deleteRecursively()) {
+                            "Native fixture directory could not be removed"
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private data class JournalStatus(val revision: ULong, val routingEvents: Int, val head: ULong)
+
+    private companion object {
+        const val IO_WAIT = 5_000L
+        const val READY_WAIT = 10_000L
+        const val CHUNK_BYTES = 32_768
+        const val MAX_PEER_LOG_BYTES = 1_048_576
+        const val EXPERIMENT_ALPN = "remozio-experiment/1"
+        const val WRONG_ALPN = "synthetic-unrelated/1"
+        const val ACCESS_ID = "synthetic-client-id"
+        const val ACCESS_SECRET = "synthetic-client-secret"
+        val loopback: InetAddress = InetAddress.getByName("127.0.0.1")
+        val phone: HeldCertificate by lazy { certificate("phone") }
+        val mac: HeldCertificate by lazy { certificate("mac") }
+        val decision: KeyPair by lazy { certificate("decision").keyPair }
+        val biometric: KeyPair by lazy { certificate("biometric").keyPair }
+        val otherPhone: HeldCertificate by lazy { certificate("second-phone") }
+        const val TOKEN_MARKER = "synthetic-provider-token-opaque-marker"
+
+        fun id(n: Int, bytes: Int = 16) = ByteArray(bytes) { n.toByte() }
+
+        fun enrolledScope(phoneID: Int = 3) = ChannelScope(id(1), id(2), id(phoneID), id(4))
+
+        fun maximumToken() =
+            PhonePushTokenOffer(
+                TOKEN_MARKER.padEnd(4096, 'z'),
+                "synthetic",
+                "123",
+                "dev.remozio.fixture",
+            )
+
+        fun point(key: KeyPair): ByteArray {
+            val point = (key.public as ECPublicKey).w
+            fun scalar(n: java.math.BigInteger): ByteArray {
+                val unsigned = n.toByteArray().takeLast(32).toByteArray()
+                return ByteArray(32 - unsigned.size) + unsigned
+            }
+            return byteArrayOf(4) + scalar(point.affineX) + scalar(point.affineY)
+        }
+
+        fun sign(key: KeyPair, input: ByteArray): ByteArray =
+            Signature.getInstance("SHA256withECDSAinP1363Format").run {
+                initSign(key.private)
+                update(input)
+                sign()
+            }
+
+        val MARKER = "disposable native TLS payload marker".toByteArray()
+
+        fun certificate(name: String, from: Long? = null, until: Long? = null): HeldCertificate =
+            HeldCertificate.Builder()
+                .ecdsa256()
+                .commonName("remozio-synthetic-$name")
+                .apply {
+                    if (from != null && until != null) validityInterval(from, until)
+                }
+                .build()
+
+        fun keys(identity: HeldCertificate): Array<KeyManager> =
+            arrayOf(HandshakeCertificates.Builder().heldCertificate(identity).build().keyManager)
+
+        fun endpoint(port: Int) = InetSocketAddress(loopback, port)
+
+        fun <T : Socket> T.bounded(): T = apply {
+            soTimeout = IO_WAIT.toInt()
+            tcpNoDelay = true
+        }
+
+        fun fileMode(permissions: String) =
+            PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString(permissions))
+
+        fun encode(bytes: ByteArray): String = Base64.getEncoder().encodeToString(bytes)
+
+        fun frame(payload: ByteArray): ByteArray =
+            ByteBuffer.allocate(4 + payload.size).putInt(payload.size).put(payload).array()
+
+        fun largePayload(): ByteArray =
+            ByteArray(60_000) { (it % 239).toByte() }.apply { MARKER.copyInto(this, 200) }
+
+        fun decodedFrame(bytes: ByteArray, expectedSize: Int): ByteArray {
+            assertEquals(4 + expectedSize, bytes.size)
+            val buffer = ByteBuffer.wrap(bytes)
+            assertEquals(expectedSize, buffer.int)
+            return ByteArray(expectedSize).also { buffer.get(it) }
+        }
+
+        fun assertOpaque(capture: ByteArray, minimum: Int = 0, marker: ByteArray = MARKER) {
+            assertTrue(capture.size > minimum, "Relay captured too little ciphertext")
+            assertFalse(
+                capture
+                    .toString(Charsets.ISO_8859_1)
+                    .contains(marker.toString(Charsets.ISO_8859_1)),
+                "Relay captured an end-to-end plaintext marker",
+            )
+        }
+
+        fun nativeTest(block: suspend CoroutineScope.() -> Unit): Unit = runBlocking {
+            withTimeout(20_000, block)
+        }
+
+        suspend fun <T> TLSRecordSession.joined(block: suspend (TLSRecordSession) -> T): T =
+            try {
+                block(this)
+            } finally {
+                withContext(NonCancellable) { withTimeout(IO_WAIT) { closeAndJoin() } }
+            }
+
+        fun platformRelay(native: NativePeer) =
+            WebSocketTLSRelay(native.port, bridgeClient = false, connectorMode = true)
+
+        suspend fun WebSocketTLSRelay.connect(parent: CoroutineScope): EncryptedRecordTransport =
+            connector.connect(
+                parent,
+                endpoint,
+                RelayAccessCredential(endpoint, ACCESS_ID, ACCESS_SECRET),
+                timeoutMillis = IO_WAIT,
+                maximumMessageBytes = 311,
+            )
+
+        fun WebSocketTLSRelay.assertAccessHeaders() {
+            val headers = connectorRequest().headers
+            assertEquals(ACCESS_ID, headers["CF-Access-Client-Id"])
+            assertEquals(ACCESS_SECRET, headers["CF-Access-Client-Secret"])
+            assertEquals(WebSocketUpgrade.PROTOCOL, headers["Sec-WebSocket-Protocol"])
+        }
+    }
 }
