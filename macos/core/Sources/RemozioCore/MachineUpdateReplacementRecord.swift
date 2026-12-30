@@ -16,32 +16,32 @@ struct MachineUpdateReplacementRecord: Codable, Equatable, Sendable, CustomStrin
     let admissionDigest: Data
     let policyDigest: Data
     let installedParent: String
-    let installedAncestry: [PreparationFileIdentity]
+    let installedAncestry: [UpdateAdmissionLockIdentity]
     let installedName: String
-    let previousIdentity: PreparationFileIdentity
+    let previousIdentity: UpdateAdmissionLockIdentity
     let preparedParent: String
-    let preparedAncestry: [PreparationFileIdentity]
+    let preparedAncestry: [UpdateAdmissionLockIdentity]
     let preparedName: String
-    let preparedIdentity: PreparationFileIdentity
+    let preparedIdentity: UpdateAdmissionLockIdentity
     let phase: Phase
     var description: String { "MachineUpdateReplacementRecord(redacted)" }
 
     init(activation: MachineUpdateActivationRecord, inventory: InstallationInventory, candidate: UpdateSchedulingCandidateRecord,
          policy: AuthorityCodePolicy, installed: ReleaseDestinationLease, prepared: ReleaseDestinationLease,
-         previousIdentity: PreparationFileIdentity) throws {
+         previousIdentity: UpdateAdmissionLockIdentity) throws {
         guard activation.phase == .activationStarted, candidate.selected,
               try activation.candidateDigest == MachineUpdateActivationRecord.digest(candidate.encoded),
               activation.inventoryDigest == MachineUpdateActivationRecord.digest(inventory.canonicalBytes),
               let preparedIdentity = candidate.preparation.copyIdentity else {
             throw MachineUpdateReplacementError.wrongPhase
         }
-        formatVersion = 1; revision = UUID(); activationAttempt = activation.attemptID
+        formatVersion = 2; revision = UUID(); activationAttempt = activation.attemptID
         candidateDigest = activation.candidateDigest; inventoryDigest = activation.inventoryDigest
         admissionDigest = activation.admissionDigest; policyDigest = try MachineUpdateActivationRecord.digest(policy.bytes)
-        installedParent = installed.path; installedAncestry = try installed.preparationAncestry()
+        installedParent = installed.path; installedAncestry = try installed.storedAncestry()
         installedName = URL(fileURLWithPath: inventory.bundlePath).lastPathComponent
         self.previousIdentity = previousIdentity
-        preparedParent = prepared.path; preparedAncestry = try prepared.preparationAncestry()
+        preparedParent = prepared.path; preparedAncestry = try prepared.storedAncestry()
         preparedName = candidate.preparation.bundleName; self.preparedIdentity = preparedIdentity; phase = .prepared
         try requireScope(activation: activation, inventory: inventory, candidate: candidate)
         try validate()
@@ -75,8 +75,8 @@ struct MachineUpdateReplacementRecord: Codable, Equatable, Sendable, CustomStrin
     }
     func requireParents(installed: ReleaseDestinationLease, prepared: ReleaseDestinationLease) throws {
         guard installed.path == installedParent, prepared.path == preparedParent,
-              try installed.preparationAncestry() == installedAncestry,
-              try prepared.preparationAncestry() == preparedAncestry else { throw MachineUpdateReplacementError.changedBinding }
+              try installed.storedAncestry() == installedAncestry,
+              try prepared.storedAncestry() == preparedAncestry else { throw MachineUpdateReplacementError.changedBinding }
     }
     private func validate() throws {
         func path(_ value: String) -> Bool {
@@ -87,11 +87,11 @@ struct MachineUpdateReplacementRecord: Codable, Equatable, Sendable, CustomStrin
         func name(_ value: String) -> Bool {
             value.hasSuffix(".app") && value.utf8.count <= 255 && !value.contains("/") && !value.utf8.contains(0)
         }
-        guard formatVersion == 1, [candidateDigest, inventoryDigest, admissionDigest, policyDigest].allSatisfy({ $0.count == 32 }),
+        guard formatVersion == 2, [candidateDigest, inventoryDigest, admissionDigest, policyDigest].allSatisfy({ $0.count == 32 }),
               path(installedParent), path(preparedParent), name(installedName), name(preparedName),
-              [installedAncestry, preparedAncestry].allSatisfy({ (1...64).contains($0.count) && $0.allSatisfy { $0.inode > 0 } }),
-              previousIdentity.inode > 0, preparedIdentity.inode > 0, previousIdentity != preparedIdentity,
-              previousIdentity.device == preparedIdentity.device,
+              [installedAncestry, preparedAncestry].allSatisfy({ (1...64).contains($0.count) && $0.allSatisfy(\.isValid) }),
+              previousIdentity.isValid, preparedIdentity.isValid, previousIdentity != preparedIdentity,
+              previousIdentity.volumeUUID == preparedIdentity.volumeUUID,
               installedParent != preparedParent || installedName != preparedName else { throw PreparationStoreError.corruptRecord }
     }
     var encoded: Data { get throws {
@@ -110,7 +110,7 @@ struct MachineUpdateReplacementRecord: Codable, Equatable, Sendable, CustomStrin
     static var requirements: [RetainedReleaseFormat] { get throws {
         try [AuthorityCodeRole.authority, .setupController].flatMap { role in
             try [RetainedReleaseFormat(role: role, name: "authority.installation-preparation", readVersions: [18], writeVersions: [18]),
-                 RetainedReleaseFormat(role: role, name: formatName, readVersions: [1], writeVersions: [1])]
+                 RetainedReleaseFormat(role: role, name: formatName, readVersions: [2], writeVersions: [2])]
         }
     } }
 }

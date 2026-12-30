@@ -38,8 +38,8 @@ final class MachineUpdateAdmissionRecoveryValueTests: XCTestCase {
             registration = try .init(macID: mac, installationID: installation, machine: files.identity,
                 accounts: [.init(accountID: account, identity: accountIdentity)], designatedOwner: nil)
             let preparation = try PreparationIntentRecord(id: UUID(), revision: UUID(),
-                parent: files.activity.directory.path, ancestry: [.init(device: 1, inode: 10)],
-                phase: .copyRecorded, copyIdentity: .init(device: 1, inode: 11), copyDigest: Data(repeating: 6, count: 32))
+                parent: files.activity.directory.path, ancestry: [.init(testVolume: 1, fileID: 10)],
+                phase: .copyRecorded, copyIdentity: .init(testVolume: 1, fileID: 11), copyDigest: Data(repeating: 6, count: 32))
             let candidate = try UpdateSchedulingCandidateRecord(macID: mac, installationID: installation,
                 inventoryRevision: inventory.revision, preparation: preparation, generation: 7)
             record = try .init(candidate: candidate, inventory: inventory, admission: registration)

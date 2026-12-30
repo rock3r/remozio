@@ -188,7 +188,7 @@ final class RetainedSetupImportAcknowledgementTests: XCTestCase {
     func testProtectedRowChangeRefusesEvenWhenTheValueOnlyComparisonWouldAccept() throws {
         try fixture { s in
             let extra = try PreparationIntentRecord(id: UUID(), revision: UUID(), parent: "/private/tmp/retained-import-unused",
-                ancestry: [.init(device: 1, inode: 1)], phase: .intent)
+                ancestry: [.init(testVolume: 1, fileID: 1)], phase: .intent)
             let id = extra.id.uuidString.replacingOccurrences(of: "-", with: "")
             let revision = extra.revision.uuidString.replacingOccurrences(of: "-", with: "")
             s.onCommit = {

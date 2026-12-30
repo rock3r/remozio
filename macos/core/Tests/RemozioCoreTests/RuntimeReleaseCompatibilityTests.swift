@@ -25,14 +25,14 @@ final class RuntimeReleaseCompatibilityTests: XCTestCase {
     }
     private func recordedCopy(_ f: RuntimeActivationFixture, _ destination: ReleaseDestinationLease,
                               signed: SignedReleaseEvidence) throws -> PreparationIntentRecord {
-        let intent = try f.machine.begin(parent: destination.path, ancestry: destination.preparationAncestry())
+        let intent = try f.machine.begin(parent: destination.path, ancestry: destination.storedAncestry())
         let copy = URL(fileURLWithPath: destination.path).appendingPathComponent(intent.bundleName)
         try FileManager.default.createDirectory(at: copy, withIntermediateDirectories: false)
         XCTAssertEqual(chmod(copy.path, 0o755), 0)
         let file = copy.appendingPathComponent("owned-file"); try Data("fixture".utf8).write(to: file)
         XCTAssertEqual(chmod(file.path, 0o644), 0)
         return try f.machine.recordCopy(id: intent.id, expectedRevision: intent.revision,
-            identity: destination.preparationCopyIdentity(name: intent.bundleName), digest: DurableReleasePreparation.digest(signed))
+            identity: destination.storedCopyIdentity(name: intent.bundleName), digest: DurableReleasePreparation.digest(signed))
     }
     func testUnpublishedAndUnenrolledNativeReferencesStillRequireTheCompleteNativeReaderFamily() throws {
         let f = try RuntimeActivationFixture(nativeConsumerHosts: true)

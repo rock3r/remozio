@@ -1661,7 +1661,7 @@ public final class PreparationIntentStore {
         }
     }
     func records() throws -> [PreparationIntentRecord] { try transaction(write: false) { try loadAll() } }
-    func begin(parent: String, ancestry: [PreparationFileIdentity]) throws -> PreparationIntentRecord {
+    func begin(parent: String, ancestry: [UpdateAdmissionLockIdentity]) throws -> PreparationIntentRecord {
         try transaction(write: true) {
             let retained = try loadAll()
             guard retained.count < maximumRecords, retained.count < 4096 else { throw PreparationStoreError.capacity }
@@ -1675,7 +1675,7 @@ public final class PreparationIntentStore {
             return value
         }
     }
-    func recordCopy(id: UUID, expectedRevision: UUID, identity: PreparationFileIdentity,
+    func recordCopy(id: UUID, expectedRevision: UUID, identity: UpdateAdmissionLockIdentity,
                     digest: Data) throws -> PreparationIntentRecord {
         try change(id: id, expectedRevision: expectedRevision, phase: .copyRecorded, identity: identity, digest: digest)
     }
@@ -1696,7 +1696,7 @@ public final class PreparationIntentStore {
         }
     }
     private func change(id: UUID, expectedRevision: UUID, phase: PreparationRecordPhase,
-                        identity: PreparationFileIdentity?, digest: Data?) throws -> PreparationIntentRecord {
+                        identity: UpdateAdmissionLockIdentity?, digest: Data?) throws -> PreparationIntentRecord {
         try transaction(write: true) {
             guard let previous = try loadAll().first(where: { $0.id == id }) else { throw PreparationStoreError.notFound }
             guard previous.revision == expectedRevision else { throw PreparationStoreError.staleRevision }

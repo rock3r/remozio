@@ -101,7 +101,7 @@ final class MachineUpdateActivationTests: XCTestCase {
         XCTAssertThrowsError(try f.machine.select(f.candidate.preparation, replacing: f.candidate))
         XCTAssertThrowsError(try f.machine.store.writeInventory(inventory, expectedRevision: inventory.revision))
         XCTAssertThrowsError(try f.machine.store.begin(parent: f.machine.destination.path,
-            ancestry: f.machine.destination.preparationAncestry()))
+            ancestry: f.machine.destination.storedAncestry()))
         XCTAssertEqual(try f.machine.store.machineUpdateActivation(), record)
         XCTAssertEqual(try f.machine.store.updateCandidate(), f.candidate)
     }
