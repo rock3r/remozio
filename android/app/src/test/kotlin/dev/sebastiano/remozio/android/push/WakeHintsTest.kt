@@ -116,6 +116,10 @@ class WakeHintsTest {
         assertEquals(listOf(WakeStep.REQUEST_SHOWN to 2_300L), f.times); f.times.clear()
         f.hints.received(mac); f.wait(mac); advanceTimeBy(4_000); f.hints.requestAlerted(mac)
         assertEquals(listOf(WakeStep.UNKNOWN_REQUEST_SHOWN to 5_000L, WakeStep.REQUEST_SHOWN to 9_000L), f.times); f.times.clear()
+        // The Mac never answers this wake, so an hour later the next one counts from its own arrival.
+        f.hints.received(mac); f.wait(mac); advanceTimeBy(3_600_000); f.hints.received(mac); f.wait(mac); f.hints.finished(mac)
+        assertEquals(listOf(WakeStep.UNKNOWN_REQUEST_SHOWN to 5_000L, WakeStep.UNKNOWN_REQUEST_SHOWN to 5_000L, WakeStep.NOTHING_NEW to 5_000L), f.times)
+        f.times.clear()
         // A finished fetch counts once. Work without a usable arrival time does not count.
         f.hints.received(other); val empty = launch { f.wait(other) }; advanceTimeBy(700); f.hints.finished(other); f.hints.finished(other); empty.join()
         assertEquals(listOf(WakeStep.NOTHING_NEW to 700L), f.times); f.times.clear()

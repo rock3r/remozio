@@ -313,7 +313,7 @@
 "Turn on both choices above to start setup." = "Turn on both choices above to start setup.";
 "Turn on the first choice above to continue." = "Turn on the first choice above to continue.";
 "Turn on the second choice above to continue." = "Turn on the second choice above to continue.";
-"Let a paired phone approve commands for these users" = "Let a paired phone approve commands for these users";
+"Let a paired phone approve commands that run as these users" = "Let a paired phone approve commands that run as these users";
 "The limits in your sudoers file do not apply." = "The limits in your sudoers file do not apply.";
 "Keep this Mac’s connection key in a private file" = "Keep this Mac’s connection key in a private file";
 "Anyone who can read the file can use this key. The key that signs requests stays in hardware." = "Anyone who can read the file can use this key. The key that signs requests stays in hardware.";
