@@ -24,6 +24,8 @@
         <service android:name=".push.RemozioMessagingService" android:exported="false">
             <intent-filter><action android:name="com.google.firebase.MESSAGING_EVENT" /></intent-filter>
         </service>
+        <!-- Only an activity restarts the app. -->
+        <service android:name="com.jakewharton.processphoenix.PhoenixService" tools:node="remove" />
         <!-- Only Android itself can bind the tile. -->
         <service
             android:name=".push.RequestsTileService"

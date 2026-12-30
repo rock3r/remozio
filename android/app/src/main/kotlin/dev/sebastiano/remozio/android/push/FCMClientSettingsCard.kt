@@ -16,6 +16,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.sebastiano.remozio.android.RemozioApplication
+import dev.sebastiano.remozio.android.AppRestart
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.ui.Section
 import kotlinx.coroutines.Dispatchers
@@ -52,7 +53,7 @@ internal fun FCMClientSettingsCard() {
                 result = when (imported) {
                     PushConfigurationResult.IMPORTED -> R.string.fcm_imported
                     PushConfigurationResult.UNCHANGED -> R.string.fcm_unchanged
-                    PushConfigurationResult.RESTART_REQUIRED -> R.string.fcm_restart_required
+                    PushConfigurationResult.RESTART_REQUIRED -> null // The status above says it.
                     PushConfigurationResult.INVALID -> R.string.fcm_invalid_configuration
                     PushConfigurationResult.FAILED -> R.string.fcm_action_failed
                 }
@@ -69,6 +70,9 @@ internal fun FCMClientSettingsCard() {
         Text(stringResource(status.label()), style = MaterialTheme.typography.titleMedium,
             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
         if (status == PushClientStatus.INITIALIZING) CircularProgressIndicator()
+        if (status == PushClientStatus.RESTART_REQUIRED) {
+            Button(enabled = !busy, onClick = { AppRestart.intoNotificationSetup(context) }) { Text(stringResource(R.string.app_restart)) }
+        }
         Text(stringResource(R.string.registration_lifecycle_hint))
         Button(enabled = !busy, onClick = {
             try { import.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) }

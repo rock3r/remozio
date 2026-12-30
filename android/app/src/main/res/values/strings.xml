@@ -502,9 +502,10 @@
     <string name="fcm_unconfigured">No push provider configured</string>
     <string name="fcm_disabled">Firebase connection is off</string>
     <string name="fcm_initializing">Connecting to Firebase…</string>
-    <string name="fcm_client_ready">Firebase client registered</string>
+    <string name="fcm_client_ready">Connected to Firebase</string>
     <string name="fcm_registration_failed">Could not register with Firebase. Check your connection and retry.</string>
-    <string name="fcm_restart_required">Saved. To use the new Firebase project, force stop Remozio in Android settings, then open it again.</string>
+    <string name="fcm_restart_required">Restart Remozio to use the new Firebase project</string>
+    <string name="app_restart">Restart Remozio</string>
     <string name="fcm_unavailable">Push configuration is unavailable. Retry or import a valid client file.</string>
     <string name="fcm_imported">Firebase client configuration saved.</string>
     <string name="fcm_unchanged">This client file is already configured. Your connection setting stays unchanged.</string>
@@ -523,12 +524,12 @@
     <string name="fcm_delivery_capacity">Too many checks were waiting. Open Remozio to see waiting requests.</string>
     <string name="fcm_delivery_ignored">The last wake finished without a new alert.</string>
     <string name="registration_status_title">Notification setup for each Mac</string>
-    <string name="registration_status_reason">Registration status does not show whether a Mac is online or a notification will arrive.</string>
+    <string name="registration_status_reason">Each Mac sends a message through Firebase to check that it reaches this phone. This does not check whether Android shows notifications.</string>
     <string name="registration_provider_pending">Waiting for notification provider setup</string>
     <string name="registration_pending">Registration has not been checked yet</string>
     <string name="registration_mapping_observed">Delivery setup was recently confirmed</string>
     <string name="registration_proof_committed">Ready to receive notifications</string>
-    <string name="registration_waiting_challenge">Waiting for phone verification</string>
+    <string name="registration_waiting_challenge">Waiting for the check message from this Mac</string>
     <string name="registration_recovery_required">Checking a previous verification attempt</string>
     <string name="registration_retry_pending">Setup is unavailable; it can retry in the background</string>
     <string name="registration_incompatible">Registration is not enabled on this Mac</string>
