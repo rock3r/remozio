@@ -17,7 +17,7 @@ final class RelayConnectorSetupPublicationTests: XCTestCase {
             let runtime = try RuntimeMaterialReference(materialID: old.materialID, services: old.services,
                 materialDigest: old.materialDigest, transportPublicKeyInfo: old.transportPublicKeyInfo, gateway: old.gateway,
                 serviceActivity: .init(services: old.services, identities: [
-                    .transport: .init(device: 1, inode: 100), .gateway: .init(device: 1, inode: 101)]))
+                    .transport: .init(testVolume: 1, fileID: 100), .gateway: .init(testVolume: 1, fileID: 101)]))
             reference = try RelayRunCredentialMaterial(expected: base.expected, plan: base.plan, created: base.created,
                 runtime: runtime, account: base.account, inventory: base.inventory, credential: base.credential).reference
             context = .init(account: base.account, inventory: base.inventory, expected: base.expected, plan: base.plan,

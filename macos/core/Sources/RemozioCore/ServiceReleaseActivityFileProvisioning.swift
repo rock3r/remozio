@@ -7,11 +7,11 @@ enum ServiceReleaseActivityFileProvisioning {
     enum Mode { case createIfAbsent, requireExisting }
     enum Stage { case staged(ServiceAccountRole), published(ServiceAccountRole) }
     struct Result: Equatable {
-        let identities: [ServiceAccountRole: PreparationFileIdentity]
+        let identities: [ServiceAccountRole: UpdateAdmissionLockIdentity]
         let createdRoles: Set<ServiceAccountRole>
     }
     static func prepare(account: AccountPreparationIntent, services: ServiceAccountPlan, mode: Mode,
-                        expected: [ServiceAccountRole: PreparationFileIdentity]?,
+                        expected: [ServiceAccountRole: UpdateAdmissionLockIdentity]?,
                         verifyCurrent: @escaping () throws -> Void, verifyBoundary: () throws -> Void = {},
                         verifyReadback: (() throws -> Void)? = nil) throws -> Result {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
@@ -31,7 +31,7 @@ enum ServiceReleaseActivityFileProvisioning {
     }
     // Same-owner fixtures prove publication mechanics, not Root ownership transfer or dedicated-group access.
     static func prepare(parent: ProtectedSetupDirectory, owner: uid_t, groups: [ServiceAccountRole: gid_t], mode: Mode,
-                        expected: [ServiceAccountRole: PreparationFileIdentity]?, verifyCurrent: @escaping () throws -> Void,
+                        expected: [ServiceAccountRole: UpdateAdmissionLockIdentity]?, verifyCurrent: @escaping () throws -> Void,
                         verifyBoundary: () throws -> Void = {}, verifyReadback: (() throws -> Void)? = nil,
                         didStage: (Stage) throws -> Void = { _ in }) throws -> Result {
         guard getuid() == owner, geteuid() == owner, Set(groups.keys) == Set(ServiceAccountPlan.roles),
@@ -47,7 +47,7 @@ enum ServiceReleaseActivityFileProvisioning {
         }
         return try parent.withSharedDirectory { parentFD in
             try verify()
-            var identities: [ServiceAccountRole: PreparationFileIdentity] = [:], created = Set<ServiceAccountRole>()
+            var identities: [ServiceAccountRole: UpdateAdmissionLockIdentity] = [:], created = Set<ServiceAccountRole>()
             for role in ServiceAccountPlan.roles {
                 let group = groups[role]!, name = ServiceReleaseActivityBarrier.fileName(role)
                 let fd = openat(parentFD, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
@@ -118,15 +118,15 @@ enum ServiceReleaseActivityFileProvisioning {
             try verify(); return .init(identities: identities, createdRoles: created)
         }
     }
-    private static func inspect(_ fd: Int32, parent: Int32, name: String, owner: uid_t, group: gid_t) throws -> PreparationFileIdentity {
+    private static func inspect(_ fd: Int32, parent: Int32, name: String, owner: uid_t, group: gid_t) throws -> UpdateAdmissionLockIdentity {
         var held = stat(), named = stat()
         guard fstat(fd, &held) == 0, fstatat(parent, name, &named, AT_SYMLINK_NOFOLLOW) == 0 else { throw JournalLeaseError.system(errno) }
-        guard held.st_dev == named.st_dev, held.st_ino == named.st_ino else { throw JournalLeaseError.identityChanged }
+        try UpdateAdmissionLockIdentity.requireSameFile(held, named)
         guard held.st_gid == group, held.st_mode & 0o7777 == 0o440, held.st_size == 0 else { throw JournalLeaseError.unsafeMetadata }
         let flags = fcntl(fd, F_GETFD)
         guard flags >= 0, flags & FD_CLOEXEC != 0 else { throw JournalLeaseError.unsafeMetadata }
         try ProtectedStorageMetadata.validate(fd, held, directory: false, privateObject: false, owner: owner, ancestorOwner: owner)
-        return .init(device: UInt32(bitPattern: held.st_dev), inode: held.st_ino)
+        return try .read(from: fd)
     }
     private static func exclusive(_ fd: Int32) throws {
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw errno == EWOULDBLOCK ? JournalLeaseError.busy : JournalLeaseError.system(errno) }

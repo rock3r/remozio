@@ -1956,7 +1956,7 @@ final class MachineUpdateReplacementTests: XCTestCase {
         try store.retainServiceAccountPlan(services)
         try store.completeServiceAccountPlan(services)
         let activity = try ServiceReleaseActivityReference(services: services,
-            identities: [.transport: .init(device: 1, inode: 102), .gateway: .init(device: 1, inode: 103)])
+            identities: [.transport: .init(testVolume: 1, fileID: 102), .gateway: .init(testVolume: 1, fileID: 103)])
         let now = Date()
         let material = try RuntimePreparationMaterial.create(services: services, notValidBefore: now.addingTimeInterval(-60),
             notValidAfter: now.addingTimeInterval(600), serviceActivity: activity, auditDeliveryVersion: 1)

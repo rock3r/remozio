@@ -341,7 +341,7 @@ final class IdleCheckCostTests: XCTestCase {
             let barrier = try ServiceReleaseActivityBarrier(
                 directory: ReleaseDestinationLease(anchor: root.path, relativeDirectory: LightCheck.services, owner: getuid()),
                 role: .transport, owner: getuid(), group: info.st_gid, reader: getuid(),
-                expected: .init(device: UInt32(bitPattern: info.st_dev), inode: info.st_ino), exclusiveAllowed: false,
+                expected: .read(from: fd), exclusiveAllowed: false,
                 verifyCurrent: { try check.validate() }, verifyPolling: { try check.validate() })
             let token = try barrier.acquireShared()
             defer { token.close() }

@@ -75,7 +75,7 @@ final class RuntimePreparationMaterialTests: XCTestCase {
     func testLostReplyRetainsExplicitAuditSelectionAndRejectsADowngradedReferenceWithoutRekeying() throws {
         try fixture { _, account, services, directory in
             let now = Date(), activity = try ServiceReleaseActivityReference(services: services,
-                identities: [.transport: .init(device: 1, inode: 10), .gateway: .init(device: 1, inode: 11)])
+                identities: [.transport: .init(testVolume: 1, fileID: 10), .gateway: .init(testVolume: 1, fileID: 11)])
             let selected = try RuntimePreparationMaterial.create(services: services, notValidBefore: now.addingTimeInterval(-60),
                 notValidAfter: now.addingTimeInterval(600), serviceActivity: activity, auditDeliveryVersion: 1)
             var creations = 0

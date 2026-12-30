@@ -11,7 +11,7 @@ struct TransportConsumerMetadataFixture {
         retained = try .init()
         let r = retained.runtime
         let activity = try ServiceReleaseActivityReference(services: r.services, identities: [
-            .transport: .init(device: 1, inode: 100), .gateway: .init(device: 1, inode: 101)])
+            .transport: .init(testVolume: 1, fileID: 100), .gateway: .init(testVolume: 1, fileID: 101)])
         let reference = try RuntimePreparationMaterial(materialID: r.material.materialID, services: r.services,
             transportIdentity: r.material.transportIdentity, transportPublicKeyInfo: r.material.transportPublicKeyInfo,
             gateway: r.material.gateway, serviceActivity: activity).reference

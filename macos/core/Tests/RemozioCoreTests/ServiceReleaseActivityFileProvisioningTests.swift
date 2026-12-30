@@ -16,7 +16,7 @@ final class ServiceReleaseActivityFileProvisioningTests: XCTestCase {
         defer { parent.close() }; try body(root, parent)
     }
     private func prepare(_ parent: ProtectedSetupDirectory, mode: P.Mode = .createIfAbsent,
-                         expected: [ServiceAccountRole: PreparationFileIdentity]? = nil,
+                         expected: [ServiceAccountRole: UpdateAdmissionLockIdentity]? = nil,
                          verify: @escaping () throws -> Void = {}, stage: (P.Stage) throws -> Void = { _ in }) throws -> P.Result {
         try P.prepare(parent: parent, owner: getuid(), groups: [.transport: getgid(), .gateway: getgid()], mode: mode,
             expected: expected, verifyCurrent: verify, didStage: stage)
@@ -24,9 +24,9 @@ final class ServiceReleaseActivityFileProvisioningTests: XCTestCase {
     private func path(_ parent: ProtectedSetupDirectory, _ role: ServiceAccountRole) -> String {
         parent.path + "/" + ServiceReleaseActivityBarrier.fileName(role)
     }
-    private func identity(_ path: String) throws -> PreparationFileIdentity {
-        var value = stat(); guard lstat(path, &value) == 0 else { throw JournalLeaseError.system(errno) }
-        return .init(device: UInt32(bitPattern: value.st_dev), inode: value.st_ino)
+    private func identity(_ path: String) throws -> UpdateAdmissionLockIdentity {
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC); guard fd >= 0 else { throw JournalLeaseError.system(errno) }
+        defer { _ = Darwin.close(fd) }; return try .read(from: fd)
     }
     func testCreatesBothReadOnlyGroupFilesAndRetainsTheirExactIdentities() throws {
         try fixture { _, parent in

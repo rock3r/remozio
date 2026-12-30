@@ -9,8 +9,8 @@ final class ServiceReleaseActivityReferenceTests: XCTestCase {
     private struct Interrupted: Error {}
     private let loose = try! CBORLimits(maxBytes: 65536, maxDepth: 8, maxItems: 128)
     private func activity(_ services: ServiceAccountPlan, inode: UInt64 = 20) throws -> ServiceReleaseActivityReference {
-        try .init(services: services, identities: [.transport: .init(device: UInt32.max, inode: inode),
-            .gateway: .init(device: UInt32.max, inode: UInt64.max)])
+        try .init(services: services, identities: [.transport: .init(testVolume: 1, fileID: inode),
+            .gateway: .init(testVolume: 1, fileID: UInt64.max)])
     }
     private func extended(_ original: RuntimePreparationMaterial, activity: ServiceReleaseActivityReference) throws -> RuntimePreparationMaterial {
         try .init(materialID: original.materialID, services: original.services, transportIdentity: original.transportIdentity,
@@ -35,8 +35,8 @@ final class ServiceReleaseActivityReferenceTests: XCTestCase {
     func testCanonicalReferenceBindsTheCompleteServicePlanAndBothRoles() throws {
         let f = try RuntimeActivationFixture(), a = try activity(f.services)
         XCTAssertEqual(try ServiceReleaseActivityReference.decode(a.encoded), a)
-        XCTAssertEqual(a.identity(for: .transport), .init(device: UInt32.max, inode: 20))
-        XCTAssertEqual(a.identity(for: .gateway), .init(device: UInt32.max, inode: UInt64.max))
+        XCTAssertEqual(a.identity(for: .transport), .init(testVolume: 1, fileID: 20))
+        XCTAssertEqual(a.identity(for: .gateway), .init(testVolume: 1, fileID: UInt64.max))
         XCTAssertEqual(a.identities.count, 2); XCTAssertNoThrow(try a.validate(services: f.services))
         XCTAssertEqual(String(reflecting: a), "ServiceReleaseActivityReference(redacted)")
         let other = try ServiceAccountPlan(account: f.account, planID: AccountPreparationIntent.randomID(), claims: f.services.claims)
@@ -45,17 +45,18 @@ final class ServiceReleaseActivityReferenceTests: XCTestCase {
     }
     func testMissingZeroAndAliasedRoleIdentitiesAreRejected() throws {
         let f = try RuntimeActivationFixture(), a = try activity(f.services)
-        for identities: [ServiceAccountRole: PreparationFileIdentity] in [[:], [.transport: a.transport],
-            [.transport: a.transport, .gateway: a.transport], [.transport: .init(device: 1, inode: 0), .gateway: a.gateway],
-            [.transport: a.transport, .gateway: .init(device: 1, inode: 0)]] {
+        for identities: [ServiceAccountRole: UpdateAdmissionLockIdentity] in [[:], [.transport: a.transport],
+            [.transport: a.transport, .gateway: a.transport], [.transport: .init(testVolume: 1, fileID: 0), .gateway: a.gateway],
+            [.transport: a.transport, .gateway: .init(testVolume: 1, fileID: 0)]] {
             XCTAssertThrowsError(try ServiceReleaseActivityReference(services: f.services, identities: identities))
         }
     }
     func testClosedReferenceRejectsWrongPurposeVersionShapeAndNumbers() throws {
         let f = try RuntimeActivationFixture(), a = try activity(f.services), original = try fields(a.encoded)
-        for (key, value): (UInt64, CBORValue) in [(0, .unsigned(2)), (1, .text("remozio-runtime-file-material")),
-            (2, .bytes(Data())), (3, .array([.unsigned(UInt64(UInt32.max) + 1), .unsigned(1)])),
-            (3, .array([.unsigned(1), .unsigned(0)])), (3, .array([.unsigned(1)])),
+        for (key, value): (UInt64, CBORValue) in [(0, .unsigned(1)), (0, .unsigned(3)), (1, .text("remozio-runtime-file-material")),
+            (2, .bytes(Data())), (3, .array([.unsigned(1), .unsigned(20)])),
+            (3, .array([.bytes(Data(count: 16)), .unsigned(20)])), (3, .array([.bytes(Data(repeating: 1, count: 15)), .unsigned(20)])),
+            (3, .array([.bytes(Data(repeating: 1, count: 16)), .unsigned(0)])), (3, .array([.bytes(Data(repeating: 1, count: 16))])),
             (4, original[3]!), (5, .null)] {
             var copy = original; copy[key] = value
             XCTAssertThrowsError(try ServiceReleaseActivityReference.decode(DeterministicCBOR.encode(.map(copy), limits: loose)))

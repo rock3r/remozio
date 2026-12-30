@@ -29,7 +29,7 @@ enum NativeHostReleaseFixture {
             }
             if [.authority, .transport, .notificationGateway, .setupController].contains(code.role) {
                 formats.append(try .init(name: RuntimeMaterialReference.formatName, readers: materialVersions, writers: code.role == .setupController ? materialVersions : []))
-                formats.append(try .init(name: ServiceReleaseActivityReference.formatName, readers: [1], writers: code.role == .setupController ? [1] : []))
+                formats.append(try .init(name: ServiceReleaseActivityReference.formatName, readers: [2], writers: code.role == .setupController ? [2] : []))
                 formats.append(try .init(name: GatewaySettingsConsumerHostConfiguration.formatName, readers: [1],
                     writers: code.role == .setupController ? [1] : []))
                 formats.append(try .init(name: GatewayRuntimeSettingsFenceReleaseValidation.formatName, readers: [1, 2],
@@ -107,7 +107,7 @@ final class NativeHostActivationTests: XCTestCase, @unchecked Sendable {
         let current = try ServiceAccountPlan.decode(DeterministicCBOR.encode(.map(services), limits: limits))
         let old = try f.material.reference
         let activity = try ServiceReleaseActivityReference(services: current,
-            identities: [.transport: .init(device: 1, inode: 100), .gateway: .init(device: 1, inode: 101)])
+            identities: [.transport: .init(testVolume: 1, fileID: 100), .gateway: .init(testVolume: 1, fileID: 101)])
         let reference = try RuntimeMaterialReference(materialID: old.materialID, services: current, materialDigest: old.materialDigest,
             transportPublicKeyInfo: old.transportPublicKeyInfo, gateway: old.gateway, serviceActivity: activity)
         return try .init(reference: reference, bundlePath: f.plan.bundlePath, policy: f.plan.host.codePolicy)
