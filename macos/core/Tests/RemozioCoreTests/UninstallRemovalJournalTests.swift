@@ -95,7 +95,7 @@ final class UninstallRemovalJournalTests: XCTestCase {
         }
 
         let denied = UninstallRemovalExecution(journal: journal, verify: {}, requirePermission: {},
-            inspect: { _, _ in .exact }, perform: { effect, _ in
+            inspect: { effect, _ in effect == .retireDomain(plan.preview.dedicatedAccounts[0]) ? .absent : .exact }, perform: { effect, _ in
                 XCTAssertEqual(effect, .deleteUser(plan.preview.dedicatedAccounts[0]))
                 throw NSError(domain: "com.apple.OpenDirectory", code: 4001)
             })
@@ -110,7 +110,9 @@ final class UninstallRemovalJournalTests: XCTestCase {
         XCTAssertEqual(try reopened.position(for: retained), .init(next: 2, hasIntent: true))
         var absent = false
         let recovered = UninstallRemovalExecution(journal: reopened, verify: {}, requirePermission: {},
-            inspect: { _, _ in absent ? .absent : .exact }, perform: { effect, _ in
+            inspect: { effect, _ in
+                absent || effect == .retireDomain(retained.preview.dedicatedAccounts[0]) ? .absent : .exact
+            }, perform: { effect, _ in
                 XCTAssertEqual(effect, .deleteUser(retained.preview.dedicatedAccounts[0]))
                 absent = true
             })
@@ -259,7 +261,10 @@ final class UninstallRemovalJournalTests: XCTestCase {
         XCTAssertEqual(try record(missing).inspect(), .absent)
         XCTAssertEqual(try record(retained).inspect(), .exact)
         let execution = UninstallRemovalExecution(journal: reopened, verify: {}, requirePermission: {},
-            inspect: { effect, _ in try target(effect).inspect() },
+            inspect: { effect, _ in
+                if case .retireDomain = effect { return .absent }
+                return try target(effect).inspect()
+            },
             perform: { effect, _ in try target(effect).remove(verifyForDeletion: {}) })
         XCTAssertEqual(try execution.advance(recovered), .advanced(userIndex))
         XCTAssertEqual(try execution.advance(recovered), .advanced(groupIndex))
@@ -291,6 +296,8 @@ final class UninstallRemovalJournalTests: XCTestCase {
 
         var userPresent = true
         var authorities = [";DisabledUser;"]
+        // A restart can create the domain again before the first deletion and before its retry.
+        var domainPresent = true
         func record(resuming: Bool) -> UninstallServiceAccountRecord {
             .init(wasPresent: true, readState: { userPresent ? .retained : .absent }, verifyAbsent: {}, verifyRetained: {
                 try NativeServiceAccountDirectory.validateAuthenticationAuthority(resumingRemoval: resuming) { authorities }
@@ -305,9 +312,11 @@ final class UninstallRemovalJournalTests: XCTestCase {
         }
         func worker(_ journal: UninstallRemovalJournal) -> UninstallRemovalExecution {
             .init(journal: journal, verify: {}, requirePermission: {}, inspect: { effect, resuming in
+                if effect == .retireDomain(account) { return domainPresent ? .exact : .absent }
                 XCTAssertEqual(effect, userEffect)
                 return try record(resuming: resuming).inspect()
             }, perform: { effect, resuming in
+                if effect == .retireDomain(account) { domainPresent = false; return }
                 XCTAssertEqual(effect, userEffect)
                 try record(resuming: resuming).remove(verifyForDeletion: {})
             })
@@ -316,6 +325,8 @@ final class UninstallRemovalJournalTests: XCTestCase {
         XCTAssertThrowsError(try worker(journal).advance(plan)) { XCTAssertEqual($0 as? Fault, .interrupted) }
         XCTAssertTrue(userPresent)
         XCTAssertTrue(authorities.isEmpty)
+        XCTAssertFalse(domainPresent)
+        domainPresent = true
         XCTAssertThrowsError(try record(resuming: false).inspect()) {
             XCTAssertEqual($0 as? ServiceAccountProvisioningError, .conflictingRecord)
         }
@@ -327,6 +338,7 @@ final class UninstallRemovalJournalTests: XCTestCase {
         XCTAssertEqual(try reopened.position(for: recovered), .init(next: userIndex, hasIntent: true))
         XCTAssertEqual(try worker(reopened).advance(recovered), .advanced(userIndex))
         XCTAssertFalse(userPresent)
+        XCTAssertFalse(domainPresent)
         XCTAssertEqual(try reopened.position(for: recovered), .init(next: userIndex + 1, hasIntent: false))
     }
 
