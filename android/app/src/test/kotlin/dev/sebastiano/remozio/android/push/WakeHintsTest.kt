@@ -16,9 +16,11 @@ class WakeHintsTest {
         var result = WakeNotificationResult.POSTED
         val shown = mutableSetOf<CborValue.Bytes>()
         val live = mutableSetOf<CborValue.Bytes>()
+        val times = mutableListOf<Pair<WakeStep, Long>>()
         private fun name(id: CborValue.Bytes) = if (id == mac) "mac" else "other"
         val hints = WakeHints({ scheduler.currentTime }, { events += "checking ${name(it)}"; WakeNotificationResult.POSTED },
-            { id, alert -> events += (if (alert) "alert " else "silent ") + name(id); result }, { events += "clear ${name(it)}" }, { it in shown }, { it in live })
+            { id, alert -> events += (if (alert) "alert " else "silent ") + name(id); result }, { events += "clear ${name(it)}" }, { it in shown }, { it in live },
+            measured = { step, millis -> times += step to millis })
         private val time = { scheduler.currentTime }
         suspend fun wait(id: CborValue.Bytes) { hints.alongside(id, time()) { true } }
     }
@@ -105,6 +107,20 @@ class WakeHintsTest {
         assertEquals(start, currentTime)
         val f = Fixture(testScheduler); f.hints.received(mac); f.hints.alongside(mac, start - 2_000) { true }
         assertEquals(start + 3_000, currentTime)
+    }
+
+    @Test fun timesCountFromTheArrivalAndIncludeALateAnswer() = runTest {
+        advanceTimeBy(1_000); val f = Fixture(testScheduler)
+        f.hints.received(mac); val quick = launch { f.wait(mac) }
+        advanceTimeBy(2_300); f.hints.requestAlerted(mac); quick.join()
+        assertEquals(listOf(WakeStep.REQUEST_SHOWN to 2_300L), f.times); f.times.clear()
+        f.hints.received(mac); f.wait(mac); advanceTimeBy(4_000); f.hints.requestAlerted(mac)
+        assertEquals(listOf(WakeStep.UNKNOWN_REQUEST_SHOWN to 5_000L, WakeStep.REQUEST_SHOWN to 9_000L), f.times); f.times.clear()
+        // A finished fetch counts once. Work without a usable arrival time does not count.
+        f.hints.received(other); val empty = launch { f.wait(other) }; advanceTimeBy(700); f.hints.finished(other); f.hints.finished(other); empty.join()
+        assertEquals(listOf(WakeStep.NOTHING_NEW to 700L), f.times); f.times.clear()
+        listOf(0L, currentTime + 50_000).forEach { f.hints.received(other); f.hints.alongside(other, it) { true } }
+        f.hints.finished(other); assertTrue(f.times.isEmpty())
     }
 
     @Test fun aFailedScheduleDoesNotCancelTheAlert() = runTest {

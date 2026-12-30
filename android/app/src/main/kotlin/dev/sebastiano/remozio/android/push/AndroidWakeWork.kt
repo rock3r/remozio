@@ -21,6 +21,18 @@ internal const val WAKE_SNAPSHOT_MILLIS = 30_000L
 private const val WAKE_BACKOFF_SECONDS = 10L
 private const val WAKE_RECONCILE_MINUTES = 15L
 
+/**
+ * On an idle phone, a push opens the network for a few seconds only. An expedited job that needs a network keeps it open
+ * for the whole fetch. Android gives nothing to an expedited job that does not name the network.
+ */
+internal fun wakeFetchRequest(generation: UUID, enrollment: String, vararg tags: String): OneTimeWorkRequest =
+    OneTimeWorkRequestBuilder<WakeSnapshotWorker>()
+        .setInputData(workDataOf(WAKE_GENERATION to generation.toString(), WAKE_ENROLLMENT to enrollment))
+        .apply { tags.forEach(::addTag) }
+        .setConstraints(Constraints(requiredNetworkType = NetworkType.CONNECTED))
+        .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, WAKE_BACKOFF_SECONDS, TimeUnit.SECONDS)
+        .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST).build()
+
 /** Independent revision guards have no prerequisite that an older worker can cancel. */
 internal class AndroidWakeWork(
     context: Context,
@@ -64,10 +76,7 @@ internal class AndroidWakeWork(
         for (ticket in this) {
             val admitted = provider.withCurrent(generation) {
                 val fields = PushData.Wake(ByteArray(32), ticket.tag.copyBytes()).encode()
-                val request = OneTimeWorkRequestBuilder<WakeSnapshotWorker>()
-                    .setInputData(workDataOf(WAKE_GENERATION to generation.toString(), WAKE_ENROLLMENT to fields["enrollment_v1"]))
-                    .addTag(FETCH_TAG).addTag(generationTag(generation))
-                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, WAKE_BACKOFF_SECONDS, TimeUnit.SECONDS).build()
+                val request = wakeFetchRequest(generation, checkNotNull(fields["enrollment_v1"]), FETCH_TAG, generationTag(generation))
                 val name = "remozio.wake." + generation + "." + ticket.tag.hex() + "." + ticket.revision.hex()
                 guards.admit(name to request)
             } ?: return true

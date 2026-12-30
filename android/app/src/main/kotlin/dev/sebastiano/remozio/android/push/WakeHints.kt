@@ -10,6 +10,9 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
+/** What the user sees after a wake. The time since the message arrived goes with it. */
+internal enum class WakeStep { REQUEST_SHOWN, NOTHING_NEW, UNKNOWN_REQUEST_SHOWN }
+
 /**
  * Decides when a wake becomes a generic alert. A wake first shows a silent note. The alert follows unless the
  * authenticated fetch finishes or a request alerts. A connection that looks live proves nothing, because its
@@ -30,6 +33,7 @@ internal class WakeHints(
     private val shownRequestWaitMillis: Long = 20_000,
     private val alertIntervalMillis: Long = 30_000,
     private val requestCoversWakeMillis: Long = 10_000,
+    private val measured: (WakeStep, Long) -> Unit = { _, _ -> },
 ) {
     private val waiting = MutableStateFlow<Set<CborValue.Bytes>>(emptySet())
     private val quiet = mutableSetOf<CborValue.Bytes>()
@@ -37,6 +41,7 @@ internal class WakeHints(
     private val requests = mutableMapOf<CborValue.Bytes, Long>()
     private val ends = mutableMapOf<CborValue.Bytes, Long>()
     private val explained = mutableSetOf<CborValue.Bytes>()
+    private val arrivals = mutableMapOf<CborValue.Bytes, Long>()
 
     init { require(waitMillis > 0 && shownRequestWaitMillis >= waitMillis && alertIntervalMillis > 0 && requestCoversWakeMillis > 0) }
 
@@ -67,12 +72,15 @@ internal class WakeHints(
     /** A request alerted the user. It answers the wake that waits, or else the next one. */
     @Synchronized
     fun requestAlerted(recordID: CborValue.Bytes) {
-        if (recordID in waiting.value || recordID in alerted) finished(recordID) else requests[recordID] = clock()
+        if (recordID in waiting.value || recordID in alerted) finish(recordID, WakeStep.REQUEST_SHOWN) else requests[recordID] = clock()
     }
 
     /** The complete pending set arrived, or the pairing is gone. */
     @Synchronized
-    fun finished(recordID: CborValue.Bytes) {
+    fun finished(recordID: CborValue.Bytes) = finish(recordID, WakeStep.NOTHING_NEW)
+
+    private fun finish(recordID: CborValue.Bytes, step: WakeStep) {
+        arrivals.remove(recordID)?.let { measured(step, clock() - it) }
         waiting.value -= recordID
         quiet -= recordID
         explained -= recordID
@@ -91,11 +99,18 @@ internal class WakeHints(
     }
 
     private suspend fun alertUnlessFinished(recordID: CborValue.Bytes, receivedAt: Long) {
+        arrived(recordID, receivedAt)
         val elapsed = clock() - receivedAt
         // A negative value means that the phone restarted.
         val wait = if (elapsed < 0) 0 else (waitFor(recordID) - elapsed).coerceAtLeast(0)
         withTimeoutOrNull(wait) { waiting.first { recordID !in it } }
         alertIfWaiting(recordID)
+    }
+
+    /** Work without a usable arrival time is not measured. The first of several wakes counts. */
+    @Synchronized
+    private fun arrived(recordID: CborValue.Bytes, receivedAt: Long) {
+        if (recordID in waiting.value && receivedAt in 1..clock()) arrivals.putIfAbsent(recordID, receivedAt)
     }
 
     @Synchronized
@@ -107,7 +122,9 @@ internal class WakeHints(
         waiting.value -= recordID
         quiet -= recordID
         // A connection that is still open brings every new request itself.
-        if (explained.remove(recordID) && connected(recordID)) return
+        if (explained.remove(recordID) && connected(recordID)) { arrivals -= recordID; return }
+        // The arrival stays, so that a later answer of the Mac is measured too.
+        arrivals[recordID]?.let { measured(WakeStep.UNKNOWN_REQUEST_SHOWN, clock() - it) }
         val now = clock()
         val alert = alerted[recordID]?.let { now - it >= alertIntervalMillis } ?: true
         if (showGeneric(recordID, alert) == WakeNotificationResult.POSTED && alert) alerted[recordID] = now
