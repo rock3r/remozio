@@ -237,7 +237,7 @@ struct OrdinarySetupContent: View {
             } else {
                 TargetUserPicker(users: users, selection: $targets)
             }
-            Toggle("Let a paired phone approve commands for these users", isOn: $policyAccepted)
+            Toggle("Let a paired phone approve commands that run as these users", isOn: $policyAccepted)
             Text("The limits in your sudoers file do not apply.")
                 .font(.caption).foregroundStyle(.secondary)
             Toggle("Keep this Mac’s connection key in a private file", isOn: $custodyAccepted)

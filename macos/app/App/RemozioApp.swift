@@ -312,7 +312,7 @@ private struct AccountSetupSheet: View {
                         }
                     } else {
                         TargetUserPicker(users: users, selection: $targets).disabled(controls.working || !controls.loaded)
-                        Toggle("Let a paired phone approve commands for these users", isOn: $accepted)
+                        Toggle("Let a paired phone approve commands that run as these users", isOn: $accepted)
                             .fixedSize(horizontal: false, vertical: true).disabled(controls.working || !controls.loaded)
                     }
                     if controls.working { ProgressView("Preparing account setup…").controlSize(.small) }
