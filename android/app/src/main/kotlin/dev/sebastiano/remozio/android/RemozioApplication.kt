@@ -184,6 +184,8 @@ class RemozioApplication : Application() {
     }
     override fun onCreate() {
         super.onCreate()
+        // The short-lived process of AppRestart must not open the files that the app itself owns.
+        if (getProcessName() != packageName) return
         scope.launch { AndroidNotificationSetup(this@RemozioApplication).prepare() }
         scope.launch(Dispatchers.IO) { widget.run() }
         pushClient.restore()

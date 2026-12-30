@@ -76,6 +76,7 @@ dependencies {
     implementation(libs.play.services.code.scanner)
     implementation(libs.firebase.messaging)
     implementation(libs.play.services.cloud.messaging)
+    implementation(libs.process.phoenix)
     implementation(libs.androidx.work.runtime.ktx)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)

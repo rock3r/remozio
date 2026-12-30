@@ -102,12 +102,12 @@ class MainActivity : ComponentActivity() {
             requestNavigation.initialIntentHandled = true
             CommandNotificationIntents.receive(intent, requestNavigation.navigation)
         }
-        setContent { RemozioTheme { RemozioScreen(pairing, this, requestNavigation.navigation) } }
+        setContent { RemozioTheme { RemozioScreen(pairing, this, requestNavigation.navigation, AppRestart.showsNotificationSetup(intent)) } }
     }
 }
 
 @Composable
-private fun RemozioScreen(pairing: PairingViewModel, activity: ComponentActivity, navigation: CommandInboxNavigation) {
+private fun RemozioScreen(pairing: PairingViewModel, activity: ComponentActivity, navigation: CommandInboxNavigation, notificationSetup: Boolean) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val routing = (LocalContext.current.applicationContext as RemozioApplication).foregroundRouting
     // An update check follows its own interval, whichever tab is open.
@@ -116,8 +116,8 @@ private fun RemozioScreen(pairing: PairingViewModel, activity: ComponentActivity
     LaunchedEffect(routing, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { routing.runForeground() }
     }
-    var destination by rememberSaveable { mutableIntStateOf(0) }
-    var settingsPage by rememberSaveable { mutableStateOf<SettingsPage?>(null) }
+    var destination by rememberSaveable { mutableIntStateOf(if (notificationSetup) 3 else 0) }
+    var settingsPage by rememberSaveable { mutableStateOf(if (notificationSetup) SettingsPage.ADVANCED else null) }
     val route by navigation.state.collectAsStateWithLifecycle()
     val setup by pairing.state.collectAsStateWithLifecycle()
     val hidden by pairing.hidden.collectAsStateWithLifecycle()
