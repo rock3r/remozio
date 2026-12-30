@@ -118,7 +118,7 @@ struct RenderSetupPreview {
             }
             let retrying = name == "retrying", reading = name == "reading"
             let firstRun = name == "choices" || name == "unavailable" || retrying || reading
-            let view = OrdinarySetupContent(ownerName: "Taylor", ownerUID: 501,
+            let view = OrdinarySetupContent(ownerName: "Taylor", users: SampleModel.users,
                 savedTargets: firstRun ? nil : [0], rows: rows,
                 notice: notice, working: working, retrying: retrying, reading: reading, completed: name == "done", continuing: !firstRun,
                 canStart: !working && notice != .unavailable && notice != .retained,
@@ -126,7 +126,7 @@ struct RenderSetupPreview {
                     : retrying ? "Setup progress is not available yet. Remozio is trying again."
                     : notice == .unavailable ? "Setup progress is unavailable. Refresh to try again."
                     : notice == .retained ? OrdinarySetupContent.importedSetup : nil,
-                canCancel: working && !reading, canClose: !working || reading, targets: .constant("0"),
+                canCancel: working && !reading, canClose: !working || reading, targets: .constant([0]),
                 policyAccepted: .constant(true), custodyAccepted: .constant(true),
                 onRefresh: {}, onStart: {}, onCancel: {}, onClose: {})
             let host = NSHostingView(rootView: view.background(.background).environment(\.colorScheme, .light))

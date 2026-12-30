@@ -250,28 +250,29 @@ private struct AccountSetupSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var controls = MacAccountSetupControls()
     @State private var fileCustodyAccepted = false
-    @State private var targets = "0"
+    @State private var users = [MacTargetUser.root]
+    @State private var targets: Set<UInt32> = [0]
     @State private var accepted = false
     @State private var work: Task<Void, Never>?
     private var request: AccountEnrollmentRequest? {
         if let progress = controls.progress {
             return try? .init(allowedTargetUIDs: progress.allowedTargetUIDs, independentPolicyDisclosureAccepted: true)
         }
-        guard let values = SetupTargetUIDs.parse(targets) else { return nil }
-        return try? .init(allowedTargetUIDs: values, independentPolicyDisclosureAccepted: accepted)
+        guard !targets.isEmpty else { return nil }
+        return try? .init(allowedTargetUIDs: targets, independentPolicyDisclosureAccepted: accepted)
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     Text("Set up command approvals").sheetTitle()
-                    Text("Remozio uses its own command policy. It does not inherit sudoers restrictions.")
-                    Text("A paired phone can approve commands for this Mac account as the target users selected below.")
+                    Text("The limits in your sudoers file do not apply to commands that you approve with Remozio.")
+                    Text("A paired phone can approve commands from this Mac account. They run as the users below.")
                         .foregroundStyle(.secondary)
                     if let progress = controls.progress {
                         VStack(alignment: .leading, spacing: 12) {
-                            Text("Saved target UIDs").font(.headline)
-                            Text(verbatim: progress.allowedTargetUIDs.sorted().map(String.init).joined(separator: ", "))
+                            Text("Commands may run as").font(.headline)
+                            Text(verbatim: TargetUserPicker.names(progress.allowedTargetUIDs, among: users))
                                 .textSelection(.enabled)
                             Label("Command permissions saved", systemImage: "checkmark.circle")
                             Label(progress.keyPrepared ? "Authority key prepared" : "Authority key pending",
@@ -288,10 +289,10 @@ private struct AccountSetupSheet: View {
                                 Label(controls.runtime?.configurationPublished == true ? "Runtime files prepared" : "Runtime files pending",
                                       systemImage: controls.runtime?.configurationPublished == true ? "checkmark.circle" : "circle")
                                 if controls.runtime?.configurationPublished != true {
-                                    Text("The transport TLS key will use a private file. Remozio keeps the authority key in hardware. File access can expose the transport key.")
-                                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                                    Toggle("I accept private file storage for the transport TLS key", isOn: $fileCustodyAccepted)
+                                    Toggle("Keep this Mac’s connection key in a private file", isOn: $fileCustodyAccepted)
                                         .fixedSize(horizontal: false, vertical: true).disabled(controls.working || !controls.loaded)
+                                    Text("Anyone who can read the file can use this key. The key that signs requests stays in hardware.")
+                                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                                 }
                             }
                             if importingSetupFile {
@@ -310,10 +311,8 @@ private struct AccountSetupSheet: View {
                             }
                         }
                     } else {
-                        TextField("Allowed target UIDs", text: $targets).disabled(controls.working || !controls.loaded)
-                        Text("0 is root. Separate multiple UIDs with commas.")
-                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        Toggle("I accept the separate Remozio command policy for these target users", isOn: $accepted)
+                        TargetUserPicker(users: users, selection: $targets).disabled(controls.working || !controls.loaded)
+                        Toggle("Let a paired phone approve commands that run as these users", isOn: $accepted)
                             .fixedSize(horizontal: false, vertical: true).disabled(controls.working || !controls.loaded)
                     }
                     if controls.working { ProgressView("Preparing account setup…").controlSize(.small) }
@@ -359,6 +358,7 @@ private struct AccountSetupSheet: View {
         .padding(24).frame(width: 540)
         .fixedSize(horizontal: false, vertical: true)
         .task { await controls.refresh() }
+        .task { users = await MacTargetUser.current() }
         .onDisappear { work?.cancel() }
     }
     private func run(_ operation: @escaping @MainActor () async -> Void) {

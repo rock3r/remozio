@@ -481,10 +481,10 @@ struct PairingSheetContent: View {
             }
         case .registeredOnMac:
             Label("The phone is saved on this Mac", systemImage: "checkmark.circle").font(.headline)
-            Text("The reply to your phone was lost. On the phone, open Macs and choose Check pairing.")
+            Text("The reply to your phone was lost. On the phone, open Macs and choose Check again.")
         case .outcomeUnknown:
             Label("Check your phone first", systemImage: "exclamationmark.triangle").font(.headline)
-            Text("The reply was lost, so the phone may already be paired. On the phone, open Macs and choose Check pairing.")
+            Text("The reply was lost, so the phone may already be paired. On the phone, open Macs and choose Check again.")
         case .comparisonFailed:
             Text("The codes do not match.").font(.headline).accessibilityAddTraits(.isHeader)
             Text("Someone might be intercepting pairing. Close this sheet and start again.")

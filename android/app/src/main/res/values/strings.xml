@@ -404,13 +404,13 @@
     <plurals name="macs_attention"><item quantity="one">%1$d Mac needs attention</item><item quantity="other">%1$d Macs need attention</item></plurals>
     <string name="commands_waiting_status">Checking with your Mac…</string>
     <string name="commands_review">Review request</string>
-    <string name="commands_capacity">Some requests did not fit. Existing requests still receive updates while connected. After requests finish, reconnect to try loading the missing requests.</string>
+    <string name="commands_capacity">Too many requests to show at once. Answer some, then reconnect to see the rest.</string>
     <string name="pairing_biometric_title">Pair this Mac</string>
     <string name="pairing_biometric_subtitle">Confirm the pairing you just verified</string>
     <string name="pairing_biometric_cancel">Cancel</string>
     <string name="lan_title">Local network</string>
     <string name="lan_explanation">Connect directly to your paired Macs when they are reachable on this network. Otherwise, use each Mac’s configured relay.</string>
-    <string name="lan_not_allowed">Local network access is off. Connections use the configured relay.</string>
+    <string name="lan_not_allowed">Local network access is off. Remozio can reach only Macs with a relay.</string>
     <string name="lan_system_settings">Open app permissions</string>
     <string name="lan_timeout_label">Local connection timeout</string>
     <plurals name="lan_timeout_seconds">
@@ -504,7 +504,7 @@
     <string name="fcm_initializing">Connecting to Firebase…</string>
     <string name="fcm_client_ready">Firebase client registered</string>
     <string name="fcm_registration_failed">Could not register with Firebase. Check your connection and retry.</string>
-    <string name="fcm_restart_required">Configuration saved. Restart the app process to use the new Firebase project.</string>
+    <string name="fcm_restart_required">Saved. To use the new Firebase project, force stop Remozio in Android settings, then open it again.</string>
     <string name="fcm_unavailable">Push configuration is unavailable. Retry or import a valid client file.</string>
     <string name="fcm_imported">Firebase client configuration saved.</string>
     <string name="fcm_unchanged">This client file is already configured. Your connection setting stays unchanged.</string>
@@ -519,8 +519,8 @@
     <string name="fcm_delivery_alert_requested">A generic alert was requested. Android controls its visibility.</string>
     <string name="fcm_delivery_permission_blocked">Android notification access blocked the alert.</string>
     <string name="fcm_delivery_channel_blocked">The notification channel blocked the alert.</string>
-    <string name="fcm_delivery_unavailable">The wake check could not finish. Open a Mac inbox to check pending requests.</string>
-    <string name="fcm_delivery_capacity">The wake queue reached its limit. Open a Mac inbox to check pending requests.</string>
+    <string name="fcm_delivery_unavailable">The last check for requests did not finish. Open Remozio to see waiting requests.</string>
+    <string name="fcm_delivery_capacity">Too many checks were waiting. Open Remozio to see waiting requests.</string>
     <string name="fcm_delivery_ignored">The last wake finished without a new alert.</string>
     <string name="registration_status_title">Notification setup for each Mac</string>
     <string name="registration_status_reason">Registration status does not show whether a Mac is online or a notification will arrive.</string>
