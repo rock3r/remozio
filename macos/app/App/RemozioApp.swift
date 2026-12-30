@@ -250,15 +250,16 @@ private struct AccountSetupSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var controls = MacAccountSetupControls()
     @State private var fileCustodyAccepted = false
-    @State private var targets = "0"
+    @State private var users = [MacTargetUser.root]
+    @State private var targets: Set<UInt32> = [0]
     @State private var accepted = false
     @State private var work: Task<Void, Never>?
     private var request: AccountEnrollmentRequest? {
         if let progress = controls.progress {
             return try? .init(allowedTargetUIDs: progress.allowedTargetUIDs, independentPolicyDisclosureAccepted: true)
         }
-        guard let values = SetupTargetUIDs.parse(targets) else { return nil }
-        return try? .init(allowedTargetUIDs: values, independentPolicyDisclosureAccepted: accepted)
+        guard !targets.isEmpty else { return nil }
+        return try? .init(allowedTargetUIDs: targets, independentPolicyDisclosureAccepted: accepted)
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -270,8 +271,8 @@ private struct AccountSetupSheet: View {
                         .foregroundStyle(.secondary)
                     if let progress = controls.progress {
                         VStack(alignment: .leading, spacing: 12) {
-                            Text("Commands may run as user ID").font(.headline)
-                            Text(verbatim: progress.allowedTargetUIDs.sorted().map(String.init).joined(separator: ", "))
+                            Text("Commands may run as").font(.headline)
+                            Text(verbatim: TargetUserPicker.names(progress.allowedTargetUIDs, among: users))
                                 .textSelection(.enabled)
                             Label("Command permissions saved", systemImage: "checkmark.circle")
                             Label(progress.keyPrepared ? "Authority key prepared" : "Authority key pending",
@@ -310,9 +311,7 @@ private struct AccountSetupSheet: View {
                             }
                         }
                     } else {
-                        TextField("Commands may run as user ID", text: $targets).disabled(controls.working || !controls.loaded)
-                        Text("0 is root. Separate user IDs with commas.")
-                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        TargetUserPicker(users: users, selection: $targets).disabled(controls.working || !controls.loaded)
                         Toggle("Let a paired phone approve commands for these users", isOn: $accepted)
                             .fixedSize(horizontal: false, vertical: true).disabled(controls.working || !controls.loaded)
                     }
@@ -359,6 +358,7 @@ private struct AccountSetupSheet: View {
         .padding(24).frame(width: 540)
         .fixedSize(horizontal: false, vertical: true)
         .task { await controls.refresh() }
+        .task { users = await MacTargetUser.current() }
         .onDisappear { work?.cancel() }
     }
     private func run(_ operation: @escaping @MainActor () async -> Void) {

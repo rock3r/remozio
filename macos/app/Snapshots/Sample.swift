@@ -72,7 +72,9 @@ final class SampleModel {
     private(set) var elapsed: UInt64 = 0
     private(set) var setupWorking = false
     private(set) var setupStarted = false
-    var targets = "0"
+    static let users = [MacTargetUser.root, .init(uid: 501, name: "taylor", fullName: "Taylor Rossi"),
+        .init(uid: 502, name: "sam", fullName: "Sam Lee"), .init(uid: 70, name: "_www", fullName: "World Wide Web Server", isSystem: true)]
+    var targets: Set<UInt32> = [0]
     var policyAccepted = false
     var custodyAccepted = false
     private(set) var pairing = PairingPresentation()
@@ -117,7 +119,7 @@ final class SampleModel {
         case (false, false): return "Turn on both choices above to start setup."
         case (false, true): return "Turn on the first choice above to continue."
         case (true, false): return "Turn on the second choice above to continue."
-        case (true, true): return SetupTargetUIDs.parse(targets) == nil ? "Enter valid user IDs to continue." : nil
+        case (true, true): return targets.isEmpty ? TargetUserPicker.limit : nil
         }
     }
 
@@ -127,7 +129,7 @@ final class SampleModel {
         situation = next
         phases = Array(repeating: .pending, count: 4)
         setupNotice = nil; setupWorking = false; setupStarted = false; elapsed = 0; approved = false
-        targets = "0"; policyAccepted = false; custodyAccepted = false
+        targets = [0]; policyAccepted = false; custodyAccepted = false
         pairing = PairingPresentation(); pairingWorking = false; phoneShowsCode = false
         command = .none
         phones = SamplePhones()

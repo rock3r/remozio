@@ -3,15 +3,48 @@ import Foundation
 import RemozioCore
 import SwiftUI
 
-enum SetupTargetUIDs {
-    static func parse(_ text: String) -> Set<UInt32>? {
-        let parts = text.split(separator: ",", omittingEmptySubsequences: false)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-        guard !parts.isEmpty, parts.count <= 64,
-              parts.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }) else { return nil }
-        let values = parts.compactMap(UInt32.init)
-        guard values.count == parts.count, Set(values).count == values.count else { return nil }
-        return Set(values)
+/// The users that approved commands may run as. It shows names, so nobody has to know a user ID.
+struct TargetUserPicker: View {
+    static let limit: LocalizedStringKey = "Choose between 1 and 64 users to continue."
+    let users: [MacTargetUser]
+    @Binding var selection: Set<UInt32>
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Commands may run as").accessibilityAddTraits(.isHeader)
+            ForEach(users.filter { !$0.isSystem }, content: row)
+            let system = users.filter(\.isSystem)
+            if !system.isEmpty {
+                DisclosureGroup("System users") {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 8) { ForEach(system, content: row) }
+                            .padding(.top, 4)
+                    }
+                    .frame(height: 150)
+                }
+            }
+        }
+    }
+
+    private func row(_ user: MacTargetUser) -> some View {
+        Toggle(isOn: Binding(get: { selection.contains(user.uid) }, set: { on in
+            if on { selection.insert(user.uid) } else { selection.remove(user.uid) }
+        })) {
+            HStack(spacing: 6) {
+                Text(verbatim: user.name)
+                Group {
+                    if user.uid == 0 { Text("Full control of this Mac") } else { Text(verbatim: user.fullName) }
+                }
+                .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// A user that was deleted after setup has no name any more.
+    static func names(_ uids: Set<UInt32>, among users: [MacTargetUser]) -> String {
+        let known = users.filter { uids.contains($0.uid) }
+        let missing = uids.subtracting(known.map(\.uid)).sorted().map { String(localized: "user ID \(String($0))") }
+        return (known.map(\.name) + missing).joined(separator: ", ")
     }
 }
 
@@ -19,7 +52,8 @@ struct OrdinarySetupSheet<Legacy: View>: View {
     let legacy: () -> Legacy
     @Environment(\.dismiss) private var dismiss
     @State private var controls = MacOrdinarySetupControls()
-    @State private var targets = "0"
+    @State private var users = [MacTargetUser.root]
+    @State private var targets: Set<UInt32> = [0]
     @State private var policyAccepted = false
     @State private var custodyAccepted = false
     @State private var work: Task<Void, Never>?
@@ -27,7 +61,8 @@ struct OrdinarySetupSheet<Legacy: View>: View {
     init(@ViewBuilder legacy: @escaping () -> Legacy) { self.legacy = legacy }
 
     private var request: AccountEnrollmentRequest? {
-        guard let selected = controls.progress.progress?.allowedTargetUIDs ?? SetupTargetUIDs.parse(targets) else { return nil }
+        let selected = controls.progress.progress?.allowedTargetUIDs ?? targets
+        guard !selected.isEmpty else { return nil }
         return try? .init(allowedTargetUIDs: selected, independentPolicyDisclosureAccepted: policyAccepted)
     }
 
@@ -47,7 +82,7 @@ struct OrdinarySetupSheet<Legacy: View>: View {
         case .fileCustody:
             return "Turn on the second choice above to continue."
         case .validTargetUIDs:
-            return "Enter valid user IDs to continue."
+            return TargetUserPicker.limit
         case .setupFile:
             return OrdinarySetupContent.importedSetup
         case nil:
@@ -60,7 +95,7 @@ struct OrdinarySetupSheet<Legacy: View>: View {
             switch controls.mode {
             case .legacy: legacy()
             case .compound:
-                OrdinarySetupContent(ownerName: NSFullUserName(), ownerUID: getuid(),
+                OrdinarySetupContent(ownerName: NSFullUserName(), users: users,
                     savedTargets: controls.progress.progress?.allowedTargetUIDs, rows: controls.rows,
                     notice: controls.notice, working: controls.working && !controls.retrying,
                     retrying: controls.retrying, reading: controls.reading, completed: controls.completed,
@@ -91,6 +126,7 @@ struct OrdinarySetupSheet<Legacy: View>: View {
         }
         .interactiveDismissDisabled(controls.mode == .compound && !controls.canClose)
         .task { await controls.load() }
+        .task { users = await MacTargetUser.current() }
         .onDisappear { work?.cancel() }
     }
 
@@ -107,7 +143,7 @@ struct OrdinarySetupContent: View {
     static let readingProgress: LocalizedStringKey = "Reading the setup progress. This can take a minute when the Mac is busy."
 
     let ownerName: String
-    let ownerUID: UInt32
+    let users: [MacTargetUser]
     let savedTargets: Set<UInt32>?
     let rows: [MacOrdinarySetupControls.Row]
     let notice: MacOrdinarySetupControls.Notice?
@@ -120,7 +156,7 @@ struct OrdinarySetupContent: View {
     let startBlockedReason: LocalizedStringKey?
     let canCancel: Bool
     let canClose: Bool
-    @Binding var targets: String
+    @Binding var targets: Set<UInt32>
     @Binding var policyAccepted: Bool
     @Binding var custodyAccepted: Bool
     let onRefresh: () -> Void
@@ -194,17 +230,12 @@ struct OrdinarySetupContent: View {
     private var choices: some View {
         VStack(alignment: .leading, spacing: 12) {
             LabeledContent("Account owner") { Text(verbatim: ownerName) }
-            LabeledContent("Setup target") { Text("This account (UID \(ownerUID))") }
             if let savedTargets {
-                LabeledContent("Commands may run as user ID") {
-                    Text(verbatim: savedTargets.sorted().map(String.init).joined(separator: ", "))
+                LabeledContent("Commands may run as") {
+                    Text(verbatim: TargetUserPicker.names(savedTargets, among: users))
                 }
             } else {
-                LabeledContent("Commands may run as user ID") {
-                    TextField("Commands may run as user ID", text: $targets).labelsHidden()
-                }
-                Text("0 is root. Separate user IDs with commas.")
-                    .font(.caption).foregroundStyle(.secondary)
+                TargetUserPicker(users: users, selection: $targets)
             }
             Toggle("Let a paired phone approve commands for these users", isOn: $policyAccepted)
             Text("The limits in your sudoers file do not apply.")
