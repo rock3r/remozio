@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
+import dev.sebastiano.remozio.android.AppRestart
 import dev.sebastiano.remozio.android.MainActivity
 import dev.sebastiano.remozio.android.R
 
@@ -54,22 +55,28 @@ internal class AndroidNotificationSetup(context: Context) {
         if (channel) putExtra(Settings.EXTRA_CHANNEL_ID, RequestNotificationChannel.ID)
     }
 
-    fun postLocalTest(): LocalNotificationResult {
+    fun postLocalTest(): LocalNotificationResult = postTest(TEST_TAG, R.string.notification_test_title, R.string.notification_test_body,
+        PendingIntent.getActivity(app, 1, Intent(app, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
+
+    /** A push that this phone asked a Mac for has arrived. Tapping it opens the page with the result. */
+    fun postMacTest(): LocalNotificationResult = postTest(MAC_TEST_TAG, R.string.push_test_title, R.string.push_test_body,
+        PendingIntent.getActivity(app, 2, AppRestart.notificationSetup(app), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
+
+    private fun postTest(tag: String, title: Int, body: Int, open: PendingIntent): LocalNotificationResult {
         if (!read().canTest) return LocalNotificationResult.BLOCKED
         return try {
             if (app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 return LocalNotificationResult.BLOCKED
             }
-            val open = PendingIntent.getActivity(app, 1, Intent(app, MainActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
             val notification = NotificationCompat.Builder(app, RequestNotificationChannel.ID)
                 .setSmallIcon(R.drawable.ic_notification)
-                .setContentTitle(app.getString(R.string.notification_test_title))
-                .setContentText(app.getString(R.string.notification_test_body))
-                .setContentIntent(open).setAutoCancel(true).setOnlyAlertOnce(true)
+                .setContentTitle(app.getString(title))
+                .setContentText(app.getString(body))
+                .setContentIntent(open).setAutoCancel(true)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setCategory(NotificationCompat.CATEGORY_STATUS).setTimeoutAfter(60_000).build()
-            manager.notify(TEST_TAG, TEST_ID, notification)
+            manager.notify(tag, TEST_ID, notification)
             LocalNotificationResult.SUBMITTED
         } catch (_: SecurityException) { LocalNotificationResult.BLOCKED }
           catch (_: RuntimeException) { LocalNotificationResult.FAILED }
@@ -77,6 +84,8 @@ internal class AndroidNotificationSetup(context: Context) {
 
     private companion object {
         const val TEST_TAG = "remozio.local-notification-test"
-        const val TEST_ID = 1
+        const val MAC_TEST_TAG = "remozio.mac-notification-test"
+        /** Requests use 1, and the app counts those as waiting. */
+        const val TEST_ID = 2
     }
 }

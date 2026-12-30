@@ -39,6 +39,12 @@ internal suspend fun androidPushProofWire(context: Context, parent: CoroutineSco
     try { return AndroidProofWire(PhonePushRegistrationChannel.bind(record, carrier.channel, timeoutMillis), carrier.identity) }
     catch (failure: Throwable) { carrier.closeAndJoin(); throw failure }
 }
+internal suspend fun androidPushTestAnswer(context: Context, record: StoredPhoneEnrollment, identifier: ByteArray,
+                                           timeoutMillis: Long): PhonePushRegistrationOutcome = coroutineScope {
+    val carrier = openPushCarrier(context, this, record, EnrolledChannelPurpose.PUSH_REGISTRATION)
+    try { PhonePushRegistrationChannel.bind(record, carrier.channel, timeoutMillis).test(identifier) }
+    finally { carrier.closeAndJoin() }
+}
 private class PushCarrier(val channel: NegotiatedTLSChannel, val identity: AndroidTransportIdentity) {
     suspend fun closeAndJoin() = withContext(NonCancellable) { try { channel.closeAndJoin() } finally { identity.close() } }
 }

@@ -35,6 +35,7 @@ final class PhonePushRegistrationFrameTests: XCTestCase {
             case ("offer", .offer(let id, let offer)): XCTAssertEqual(id, Data(0..<16)); XCTAssertEqual(offer.token, "synthetic-token")
             case ("prepared", .prepared(let id, let m)): XCTAssertEqual(id, Data(0..<16)); XCTAssertEqual(m.tokenDigest, try binding().tokenDigest)
             case ("proof", .proof(let id, let proof)): XCTAssertEqual(id, Data(0..<16)); XCTAssertEqual(proof.binding, try binding())
+            case ("test", .test(let id, let identifier)): XCTAssertEqual(id, Data(0..<16)); XCTAssertEqual(identifier, Data(repeating: 13, count: 32))
             case (let name, .outcome(let id, let outcome)):
                 XCTAssertEqual(id, Data(0..<16)); XCTAssertEqual(UInt64(name.replacingOccurrences(of: "outcome-", with: "")), outcome.rawValue)
             default: XCTFail(row.name)

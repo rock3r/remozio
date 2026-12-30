@@ -188,6 +188,9 @@ public actor AuthorityWakeService {
                 validateSelf: AuthoritySelfValidation.validate, requestClock: { try clock.now() }, requestProviders: providers,
                 phonePushRegistration: { owner, binding, frame, validate in
                     try AuthorityPhonePushExchange.request(frame, binding: binding)
+                    if case .test = frame {
+                        return try pushRelay.test(frame, owner: owner, binding: binding, validateTransport: validate)
+                    }
                     return try owner.pushRelayRegistration(frame, binding: binding, provider: relayRegistration,
                         now: clock.now(), wall: phonePushWall(), validateTransport: validate)
                 },

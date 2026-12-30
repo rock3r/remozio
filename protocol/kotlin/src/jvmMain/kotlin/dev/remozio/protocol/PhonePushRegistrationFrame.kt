@@ -69,6 +69,10 @@ class PhonePushRegistrationMetadata private constructor(
 /** Proof consumption and confirmed gateway mapping are different outcomes. None asserts current phone delivery. */
 enum class PhonePushRegistrationOutcome(val tag: ULong) {
     UNAVAILABLE(0u), PROOF_COMMITTED(1u), MAPPING_CONFIRMED(2u), SUPERSEDED(3u), EXPIRED(4u), INCOMPATIBLE(5u),
+    /** The Mac will send the test push. This does not say that it arrives. */
+    TEST_QUEUED(6u),
+    /** The Mac sent a test to this phone a moment ago. */
+    TEST_LIMITED(7u),
 }
 
 /** Only the purpose-specific, mutually authenticated enrolled channel may carry these frames. */
@@ -79,6 +83,11 @@ sealed class PhonePushRegistrationFrame(correlationID: ByteArray) {
     class Prepared(correlationID: ByteArray, val metadata: PhonePushRegistrationMetadata) : PhonePushRegistrationFrame(correlationID)
     class Proof(correlationID: ByteArray, val proof: GatewayTokenProof) : PhonePushRegistrationFrame(correlationID)
     class Outcome(correlationID: ByteArray, val outcome: PhonePushRegistrationOutcome) : PhonePushRegistrationFrame(correlationID)
+    /** Asks for one push with this wake identifier. The phone chose it at random, so only the phone knows that it is a test. */
+    class Test(correlationID: ByteArray, identifier: ByteArray) : PhonePushRegistrationFrame(correlationID) {
+        val identifier = CborValue.Bytes(identifier)
+        init { require(identifier.size == 32) }
+    }
 
     fun encode(): ByteArray {
         val (kind, payload) = when (this) {
@@ -86,6 +95,7 @@ sealed class PhonePushRegistrationFrame(correlationID: ByteArray) {
             is Prepared -> 1uL to metadata.value()
             is Proof -> 2uL to CborValue.Bytes(proof.encode(PROOF_LIMITS))
             is Outcome -> 3uL to CborValue.Unsigned(outcome.tag)
+            is Test -> 4uL to identifier
         }
         return DeterministicCbor.encode(CborValue.Fields(mapOf(0uL to CborValue.Text(DOMAIN), 1uL to CborValue.Unsigned(1u),
             2uL to CborValue.Unsigned(kind), 3uL to correlationID, 4uL to payload)), LIMITS)
@@ -107,6 +117,7 @@ sealed class PhonePushRegistrationFrame(correlationID: ByteArray) {
                 1uL -> Prepared(id, PhonePushRegistrationMetadata.decode(payload))
                 2uL -> Proof(id, GatewayTokenProof.decode((payload as CborValue.Bytes).copyBytes(), PROOF_LIMITS))
                 3uL -> Outcome(id, PhonePushRegistrationOutcome.entries.single { CborValue.Unsigned(it.tag) == payload })
+                4uL -> Test(id, (payload as CborValue.Bytes).copyBytes())
                 else -> throw IllegalArgumentException("Unsupported registration frame")
             }
             require(frame.encode().contentEquals(bytes)); return frame

@@ -1134,6 +1134,57 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    private func test(_ relay: PushRelayRoot, _ journal: AuthorityJournal, identifier: Data, enrollment: UInt8 = 9,
+                      validate: @escaping @Sendable (JournalTransaction) throws -> Void = { _ in }) throws -> PhonePushRegistrationOutcome {
+        let binding = try binding(journal, enrollment: enrollment)
+        let answer = try journal.withRequests {
+            try relay.test(.test(correlationID: id(60), identifier: identifier), owner: $0, binding: binding, validateTransport: validate)
+        }
+        guard case .outcome(id(60), let outcome) = answer else { throw Failure.fixture }
+        return outcome
+    }
+    func testATestPushCarriesThePhonesIdentifierAndNoRequest() throws {
+        let (journal, relay) = try activeRelay(); defer { relay.close() }
+        XCTAssertEqual(try test(relay, journal, identifier: id(70, 32)), .testQueued)
+        XCTAssertEqual(try test(relay, journal, identifier: id(71, 32)), .testLimited, "A second tap sends nothing")
+        let items = try wakes(relay)
+        XCTAssertEqual(items.count, 1)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: items[0].request.body) as? [String: Any])
+        XCTAssertEqual(body["wake"] as? String, PushRelayBase64URL.encode(id(70, 32)))
+        XCTAssertEqual(body["phone"] as? String, PushRelayBase64URL.encode(PushRelayJournal.handle(phoneID: id(5), enrollmentEpoch: id(9))))
+        XCTAssertEqual(body["ttl"] as? Int, 60)
+        try relay.result(reply(items[0], 200, sent))
+        XCTAssertTrue(try wakes(relay).isEmpty)
+        clock.advance(PushRelayRoot.testIntervalMilliseconds)
+        XCTAssertEqual(try test(relay, journal, identifier: id(72, 32)), .testQueued)
+        clock.advance(PushRelayRoot.testLifetimeMilliseconds)
+        XCTAssertTrue(try wakes(relay).isEmpty, "The phone no longer waits for it")
+    }
+    func testATestNeverReplacesTheWakeForAnEndedRequest() throws {
+        let (journal, relay) = try activeRelay(); defer { relay.close() }
+        let request = try openRequest(journal)
+        try relay.result(reply(XCTUnwrap(wakes(relay).first), 200, sent))
+        XCTAssertEqual(try test(relay, journal, identifier: id(70, 32)), .testQueued)
+        try cancel(journal, request)
+        XCTAssertEqual(try wakes(relay).count, 2, "The test shows nothing about the request, so the phone needs its wake too")
+    }
+    func testOnlyAnActivePhoneOfThisConnectionGetsATest() throws {
+        let journal = try journal(enrolled: true), relay = relay(journal)
+        try relay.start(); defer { relay.close() }
+        XCTAssertEqual(try test(relay, journal, identifier: id(70, 32)), .unavailable, "No relay")
+        try ready(journal, relay)
+        XCTAssertEqual(try test(relay, journal, identifier: id(70, 32)), .unavailable, "No token")
+        try offer(journal, phone: 5)
+        XCTAssertEqual(try test(relay, journal, identifier: id(70, 32)), .unavailable, "No proof yet")
+        let stored = try candidate(phone: 5)
+        try journal.withRequests { owner in
+            try owner.updatePushRelay { _ = try $0.advance(phoneID: id(5), candidate: stored, from: .register, to: .active) }
+        }
+        XCTAssertThrowsError(try test(relay, journal, identifier: id(70, 32), enrollment: 10), "An old pairing")
+        XCTAssertThrowsError(try test(relay, journal, identifier: id(70, 32)) { _ in throw Failure.fixture }, "A revoked Transport")
+        XCTAssertThrowsError(try test(relay, journal, identifier: id(70)), "A short identifier")
+        XCTAssertEqual(try test(relay, journal, identifier: id(70, 32)), .testQueued)
+    }
     private func binding(_ journal: AuthorityJournal, enrollment: UInt8 = 9) throws -> AuthorityPeerBinding {
         try journal.withRequests { owner in
             let trust = try owner.pushRelayTurn().trust, phone = try XCTUnwrap(trust.enrollments.first)

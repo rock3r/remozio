@@ -52,6 +52,10 @@ public final class PushRelayRoot: @unchecked Sendable {
     static let slowAccessRetryMilliseconds: UInt64 = 600_000
     /// Between two secrets of the same phone. Each one closes the connections of that phone at the relay.
     static let allowIntervalMilliseconds: UInt64 = 10_000
+    /// Between two test pushes to the same phone.
+    static let testIntervalMilliseconds: UInt64 = 10_000
+    /// A later test says nothing about how fast a request arrives, and the phone stops waiting for it.
+    static let testLifetimeMilliseconds: UInt64 = 60_000
 
     /// Called inside the journal's request serialization, with the routing mode just read from the same journal.
     typealias Routing = @Sendable (ApprovalRequestCoordinator, RoutingMode, AuthorityMoment) throws -> PresenceRouting
@@ -62,6 +66,8 @@ public final class PushRelayRoot: @unchecked Sendable {
         case challenge(phoneID: Data, candidate: Data)
         /// Without a delivery, the wake tells a phone that a request it shows has ended.
         case wake(delivery: UUID?, phoneID: Data)
+        /// The phone asked for this push. It fetches nothing for it, so a test never stands in for a wake.
+        case test(phoneID: Data)
         case revoke(handle: Data)
         case allow(phoneID: Data, secretHash: Data)
     }
@@ -104,6 +110,8 @@ public final class PushRelayRoot: @unchecked Sendable {
         var controlSigned = false
         /// By phone: when the next secret may go out.
         var nextAllow: [Data: UInt64] = [:]
+        /// By phone: when it may ask for the next test push.
+        var nextTest: [Data: UInt64] = [:]
         /// The relay whose last `info` answer allowed connections of phones. Root asks again after each start.
         var phoneRelay: PushRelayEndpoint?
         var closed = false
@@ -199,6 +207,31 @@ public final class PushRelayRoot: @unchecked Sendable {
         try state.withLock { guard !$0.closed else { throw AuthorityWakeError.closed } }
         return try owner.phoneRelay(request, binding: binding, mac: Data(SHA256.hash(data: publicKey)), now: clock(),
                                     validateTransport: validateTransport)
+    }
+
+    /// Queues one push with the identifier that an authenticated phone chose. The answer says only that Root will send it.
+    func test(_ request: PhonePushRegistrationFrame, owner: ApprovalRequestCoordinator, binding: AuthorityPeerBinding,
+              validateTransport: (JournalTransaction) throws -> Void) throws -> PhonePushRegistrationFrame {
+        guard case .test(let correlation, let identifier) = request else { throw AuthorityXPCError.invalidMessage }
+        _ = try request.encode()
+        try state.withLock { guard !$0.closed else { throw AuthorityWakeError.closed } }
+        let now = try clock()
+        guard let phone = try owner.pushRelayTestPhone(binding: binding, now: now, validateTransport: validateTransport) else {
+            return .outcome(correlationID: correlation, outcome: .unavailable)
+        }
+        let fields = PushRelayFields.wake(phone: phone.handle, wake: identifier, enrollment: try candidateBinding(phone.candidate).enrollmentTag,
+            ttlSeconds: Int(Self.testLifetimeMilliseconds / 1000))
+        let queued = state.withLock { current in
+            current.nextTest = current.nextTest.filter { $0.value > now.milliseconds }
+            guard current.nextTest[phone.phoneID] == nil else { return false }
+            current.nextTest[phone.phoneID] = now.milliseconds + Self.testIntervalMilliseconds
+            let id = UUID()
+            current.items[id] = Item(kind: .test(phoneID: phone.phoneID), fields: fields,
+                expiresAt: now.milliseconds + Self.testLifetimeMilliseconds, oneShot: true)
+            current.order.append(id)
+            return true
+        }
+        return .outcome(correlationID: correlation, outcome: queued ? .testQueued : .testLimited)
     }
 
     // MARK: Publisher turn
@@ -465,7 +498,8 @@ public final class PushRelayRoot: @unchecked Sendable {
             // A withdrawal that came first already saw this wake as sent.
             if let delivery { state.withLock { if $0.items[result.workID] != nil { $0.accepted.insert(delivery) } } }
             done = true
-        case (.wake(_, let phone), .unknownPhone):
+        case (.test, .sent): done = true
+        case (.wake(_, let phone), .unknownPhone), (.test(let phone), .unknownPhone):
             // The relay lost this phone, for example after the owner replaced its token key. The phone already
             // proved this token, so registering the same token again is enough.
             if let stored = try journal.withRequests({ try $0.pushRelaySnapshot().phones.first { $0.phoneID == phone } }),
@@ -479,7 +513,8 @@ public final class PushRelayRoot: @unchecked Sendable {
                 }
             }
             done = true
-        case (.wake(_, let phone), .unregistered), (.wake(_, let phone), .wrongProject):
+        case (.wake(_, let phone), .unregistered), (.wake(_, let phone), .wrongProject),
+             (.test(let phone), .unregistered), (.test(let phone), .wrongProject):
             if let stored = try journal.withRequests({ try $0.pushRelaySnapshot().phones.first { $0.phoneID == phone } }) {
                 try journal.withRequests { try $0.updatePushRelay { try $0.forget(phoneID: stored.phoneID, candidate: stored.candidate) } }
             }

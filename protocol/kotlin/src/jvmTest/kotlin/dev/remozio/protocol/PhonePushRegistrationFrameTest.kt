@@ -24,6 +24,7 @@ class PhonePushRegistrationFrameTest {
                 "offer" -> assertEquals("synthetic-token", assertIs<PhonePushRegistrationFrame.Offer>(frame).offer.token)
                 "prepared" -> assertContentEquals(binding().tokenDigest, assertIs<PhonePushRegistrationFrame.Prepared>(frame).metadata.tokenDigest)
                 "proof" -> assertEquals(binding(), assertIs<PhonePushRegistrationFrame.Proof>(frame).proof.binding)
+                "test" -> assertContentEquals(ByteArray(32) { 13 }, assertIs<PhonePushRegistrationFrame.Test>(frame).identifier.copyBytes())
                 else -> assertEquals(name.removePrefix("outcome-").toULong(), assertIs<PhonePushRegistrationFrame.Outcome>(frame).outcome.tag)
             }
         }

@@ -524,7 +524,22 @@
     <string name="fcm_delivery_capacity">Too many checks were waiting. Open Remozio to see waiting requests.</string>
     <string name="fcm_delivery_ignored">The last wake finished without a new alert.</string>
     <string name="registration_status_title">Notification setup for each Mac</string>
-    <string name="registration_status_reason">Each Mac sends a message through Firebase to check that it reaches this phone. This does not check whether Android shows notifications.</string>
+    <string name="registration_status_reason">Each Mac sends a message through Firebase to check that it reaches this phone. To check that Android also shows notifications, send a test.</string>
+    <string name="push_test_send">Send a test</string>
+    <string name="push_test_send_from">Send a test from %1$s</string>
+    <string name="push_test_asking">Asking this Mac for a test…</string>
+    <string name="push_test_sent">This Mac is sending the test. You can lock the phone now.</string>
+    <plurals name="push_test_arrived">
+        <item quantity="one">The test arrived after %1$d second.</item>
+        <item quantity="other">The test arrived after %1$d seconds.</item>
+    </plurals>
+    <string name="push_test_blocked">The test arrived, but Android does not show notifications from Remozio. Turn them on in Settings.</string>
+    <string name="push_test_unreachable">This Mac did not answer. Check that it is awake and online, then try again.</string>
+    <string name="push_test_not_ready">This Mac cannot send notifications to this phone yet. Retry the registration, then try again.</string>
+    <string name="push_test_too_soon">This Mac sent a test a moment ago. Wait 10 seconds, then try again.</string>
+    <string name="push_test_not_arrived">This Mac accepted the test, but it did not arrive. Check the push settings on the Mac.</string>
+    <string name="push_test_title">Test notification</string>
+    <string name="push_test_body">This test came from your Mac. It is not a request, so there is nothing to approve.</string>
     <string name="registration_provider_pending">Waiting for notification provider setup</string>
     <string name="registration_pending">Registration has not been checked yet</string>
     <string name="registration_mapping_observed">Delivery setup was recently confirmed</string>

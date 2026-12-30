@@ -5,7 +5,12 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -34,6 +39,7 @@ internal fun PushRegistrationStatusCard() {
     val reports by registrations.status.collectAsStateWithLifecycle()
     val generation by app.pushClient.generationState.collectAsStateWithLifecycle()
     val revision by app.pushClient.tokenRevisionState.collectAsStateWithLifecycle()
+    val tests by app.pushTests.status.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     var inventory by remember { mutableStateOf<MacInventoryState>(MacInventoryState.Loading) }
     var refresh by remember { mutableIntStateOf(0) }
@@ -70,6 +76,9 @@ internal fun PushRegistrationStatusCard() {
                             else -> labels.getValue(mac.recordID)
                         }
                         Text(stringResource(label))
+                        if (label == R.string.registration_proof_committed || label == R.string.registration_mapping_observed) {
+                            PushTestRow(mac.label, tests[mac.recordID]) { app.testPush(mac.recordID) }
+                        }
                     }
                 }
             }
@@ -87,6 +96,34 @@ internal fun PushRegistrationStatusCard() {
         message?.let { Text(stringResource(it)) }
     }
 }
+
+/** Asks one Mac for a test notification and says how far it came. */
+@Composable
+internal fun PushTestRow(mac: String, test: PushTest?, onTest: () -> Unit) {
+    val description = stringResource(R.string.push_test_send_from, mac)
+    OutlinedButton(enabled = test?.running != true, onClick = onTest, modifier = Modifier.semantics { contentDescription = description }) {
+        Text(stringResource(R.string.push_test_send))
+    }
+    if (test != null) Text(pushTestText(test), Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        color = if (test is PushTest.Failed || test is PushTest.Arrived && test.shown != LocalNotificationResult.SUBMITTED) MaterialTheme.colorScheme.error
+            else Color.Unspecified)
+}
+
+@Composable
+private fun pushTestText(test: PushTest): String = when (test) {
+    PushTest.Asking -> stringResource(R.string.push_test_asking)
+    PushTest.Sent -> stringResource(R.string.push_test_sent)
+    is PushTest.Arrived -> {
+        val seconds = ((test.afterMillis + 500) / 1_000).coerceIn(1, 3_600).toInt()
+        if (test.shown == LocalNotificationResult.SUBMITTED) pluralStringResource(R.plurals.push_test_arrived, seconds, seconds)
+        else stringResource(R.string.push_test_blocked)
+    }
+    PushTest.Failed.UNREACHABLE -> stringResource(R.string.push_test_unreachable)
+    PushTest.Failed.NOT_READY -> stringResource(R.string.push_test_not_ready)
+    PushTest.Failed.TOO_SOON -> stringResource(R.string.push_test_too_soon)
+    PushTest.Failed.NOT_ARRIVED -> stringResource(R.string.push_test_not_arrived)
+}
+
 private fun registrationStatusLabel(result: PushRegistrationRun?): Int = when (result?.outcome) {
     null -> R.string.registration_pending
     PushRegistrationOutcome.ROOT_STATE -> when (result.root?.state?.phase) {
