@@ -469,6 +469,11 @@ final class AuthorityPairingSetupAccess: Sendable {
                     }
                 }
             }
+            let wakeable = try includeRePairRestrictions ? tx.withPushRelay { relay -> Set<DeliveryRecipient>? in
+                guard let relay, try relay.settings() != nil else { return nil }
+                return Set(try relay.phones().filter { $0.state == .active }
+                    .map { DeliveryRecipient(phoneID: $0.phoneID, enrollmentEpoch: $0.enrollmentEpoch) })
+            } : nil
             return try PairedPhoneSnapshot(macID: self.macID, accountID: self.accountID, revision: trust.approval.revision,
                 phones: active.map(DeliveryRecipient.init),
                 rePairablePhones: rePairable,
@@ -476,7 +481,8 @@ final class AuthorityPairingSetupAccess: Sendable {
                 gatewayInconclusiveSinceUnixMillis: health == .grantAbandonmentInconclusive ? inconclusiveSince : nil,
                 repairNotices: notices, phonesRequiringNewPairing: restricted.sorted { $0.lexicographicallyPrecedes($1) },
                 phoneNames: includeRePairRestrictions ? tx.phoneNames(in: trust.enrollments) : [:],
-                connectedPhones: self.journal.connectedPhones.intersection(active.map(DeliveryRecipient.init)))
+                connectedPhones: self.journal.connectedPhones.intersection(active.map(DeliveryRecipient.init)),
+                wakeablePhones: wakeable?.intersection(active.map(DeliveryRecipient.init)))
         }
     }
 
