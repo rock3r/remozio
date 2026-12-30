@@ -847,6 +847,29 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         await channel.close()
     }
 
+    func testOnlyAPhoneThatProvedItsPushTokenCountsAsWakeable() async throws {
+        let f = try Fixture(), (channel, owners) = try await pairForRepairNotices(f)
+        defer { withExtendedLifetime(owners) {} }
+        let unset = try await channel.pairedPhonesForManagement()
+        let phone = try XCTUnwrap(unset.phones.first)
+        XCTAssertNil(unset.wakeablePhones, "This Mac has no push relay")
+
+        func relay(_ body: @escaping @Sendable (PushRelayJournal) throws -> Void) async throws -> Set<DeliveryRecipient>? {
+            try f.journal.write { try $0.updatePushRelay(body) }
+            return try await channel.pairedPhonesForManagement().wakeablePhones
+        }
+        let candidate = Data([1])
+        var wakeable = try await relay { _ = try $0.setEndpoint(PushRelayEndpoint("https://relay.example.com")) }
+        XCTAssertEqual(wakeable, [], "The phone did not register")
+        wakeable = try await relay { try $0.offer(phoneID: phone.phoneID, enrollmentEpoch: phone.enrollmentEpoch, token: "token", candidate: candidate) }
+        XCTAssertEqual(wakeable, [], "The phone did not prove its token")
+        wakeable = try await relay { _ = try $0.advance(phoneID: phone.phoneID, candidate: candidate, from: .register, to: .active) }
+        XCTAssertEqual(wakeable, [phone])
+        wakeable = try await relay { try $0.forget(phoneID: phone.phoneID, candidate: candidate) }
+        XCTAssertEqual(wakeable, [], "Firebase refused the token")
+        await channel.close()
+    }
+
     func testAPhoneWithoutANameIsStillListed() async throws {
         let f = try Fixture(), (channel, owners) = try await pairForRepairNotices(f)
         defer { withExtendedLifetime(owners) {} }
@@ -889,11 +912,11 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
             let snapshot = PairedPhoneSnapshot(macID: mac, accountID: account, revision: revision, phones: active,
                 rePairablePhones: revoked, revocationAvailability: .available, gatewayRevocationHealth: .grantAbandonmentInconclusive,
                 gatewayInconclusiveSinceUnixMillis: UInt64.max, repairNotices: notices, phonesRequiringNewPairing: restricted,
-                phoneNames: names, connectedPhones: Set(active))
+                phoneNames: names, connectedPhones: Set(active), wakeablePhones: Set(active))
 
             let bytes = try snapshot.encode(includeRePair: true, includeRepairNotices: true, includeRePairRestrictions: true)
-            XCTAssertLessThanOrEqual(bytes.count, 124_000)
-            if activeCount == 1024 { XCTAssertEqual(bytes.count, 123_981) }
+            XCTAssertLessThanOrEqual(bytes.count, 126_000)
+            if activeCount == 1024 { XCTAssertEqual(bytes.count, 125_008) }
             let decoded = try PairedPhoneSnapshot.decode(bytes, macID: mac, accountID: account, includeRePair: true,
                 includeRepairNotices: true, includeRePairRestrictions: true)
             XCTAssertEqual(decoded.revision, revision)
@@ -903,6 +926,7 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(decoded.repairNotices, notices)
             XCTAssertEqual(decoded.phoneNames, names)
             XCTAssertEqual(decoded.connectedPhones, Set(active))
+            XCTAssertEqual(decoded.wakeablePhones, Set(active))
             XCTAssertEqual(decoded.gatewayInconclusiveSinceUnixMillis, UInt64.max)
         }
     }

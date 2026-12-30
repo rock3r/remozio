@@ -1,7 +1,7 @@
 import AppKit
 import CryptoKit
 import RemozioProtocol
-import RemozioCore
+@testable import RemozioCore
 import SwiftUI
 
 #if DEBUG
@@ -67,6 +67,13 @@ struct RenderSetupPreview {
             }
             for (label, permission, allowed) in [("background", MacPermission.background, false), ("disk", .fullDiskAccess, false), ("done", .background, true)] {
                 try render("guide-" + label, dark: dark, output: output, app: app, PermissionGuideCard(permission: permission, allowed: allowed, close: {}))
+            }
+            for (label, wakeable) in [("notified", [SamplePhones.first]), ("silent", []), ("no-relay", nil)] as [(String, Set<DeliveryRecipient>?)] {
+                let phones = SamplePhones()
+                phones.state = .init(phones: [SamplePhones.first], wakeable: wakeable)
+                let expired = MacExpiredRePairControls(load: { [] }, discard: { _ in })
+                let sheet = PairedPhonesSheet(openChannel: { phones }, expiredRePairs: expired, rePairSheet: { _, _, _ in AnyView(EmptyView()) })
+                try render("phones-" + label, dark: dark, output: output, app: app, sheet)
             }
             for (label, display, url) in sheets {
                 try render("settings-relay-" + label, dark: dark, output: output, app: app,

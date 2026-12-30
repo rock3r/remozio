@@ -625,6 +625,10 @@ struct PairedPhonesSheet: View {
                     Text("No phones are paired with this Mac.")
                 }
                 else {
+                    if !snapshot.phones.isEmpty && snapshot.wakeablePhones == nil {
+                        Text("Requests show on a phone only while Remozio is open on it. For notifications, set up a push relay in Settings.")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     ScrollView {
                         VStack(alignment: .leading, spacing: 10) {
                             ForEach(snapshot.phones, id: \.self) { phone in
@@ -638,7 +642,15 @@ struct PairedPhonesSheet: View {
                                         case .biometricChanged:
                                             Text("Your phone’s fingerprints or faces changed. Pair again from your phone to restore approvals.").font(.caption)
                                         case nil:
-                                            EmptyView()
+                                            // A phone that must pair again has one thing to do first.
+                                            if let wakeable = snapshot.wakeablePhones {
+                                                if wakeable.contains(phone) {
+                                                    Text("Gets notifications").font(.caption).foregroundStyle(.secondary)
+                                                } else {
+                                                    Text("Gets no notifications yet. On this phone, open Remozio and go to Settings > Notifications.")
+                                                        .font(.caption).fixedSize(horizontal: false, vertical: true)
+                                                }
+                                            }
                                         }
                                     }
                                     Spacer()

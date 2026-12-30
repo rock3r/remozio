@@ -366,7 +366,9 @@ final class SampleModel {
 
 /// Stands in for the phone list of the approval service.
 final class SamplePhones: PairedPhonesChannel, @unchecked Sendable {
-    struct State { var phones: [DeliveryRecipient] = [], revoked: [DeliveryRecipient] = [], fingerprintChanged = false, unreadable = false }
+    struct State { var phones: [DeliveryRecipient] = [], revoked: [DeliveryRecipient] = [], fingerprintChanged = false, unreadable = false
+        var wakeable: Set<DeliveryRecipient>? = [SamplePhones.first]
+    }
     struct Unreadable: Error {}
     static let first = DeliveryRecipient(phoneID: Data(repeating: 0xA4, count: 16), enrollmentEpoch: Data(repeating: 1, count: 16))
     /// Only the main actor changes this. The sheet and the model both run there.
@@ -379,7 +381,8 @@ final class SamplePhones: PairedPhonesChannel, @unchecked Sendable {
             phones: state.phones, rePairablePhones: state.revoked, revocationAvailability: .available, gatewayRevocationHealth: .clear,
             gatewayInconclusiveSinceUnixMillis: nil,
             repairNotices: state.fingerprintChanged ? Dictionary(uniqueKeysWithValues: state.phones.map { ($0, .biometricChanged) }) : [:],
-            phoneNames: [Self.first.phoneID: SampleModel.phoneName], connectedPhones: Set(state.phones))
+            phoneNames: [Self.first.phoneID: SampleModel.phoneName], connectedPhones: Set(state.phones),
+            wakeablePhones: state.wakeable?.intersection(state.phones))
     }
     @MainActor func revokePhone(_ selection: PairedPhoneSelection) async throws -> PhoneRevocationStatus {
         state.phones.removeAll { $0 == selection.phone }
