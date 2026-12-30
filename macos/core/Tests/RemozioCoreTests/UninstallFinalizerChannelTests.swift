@@ -8,7 +8,7 @@ final class UninstallFinalizerChannelTests: XCTestCase {
         let pair = try UninstallFinalizerChannel.pair()
         let deadline = ContinuousClock.now + .seconds(2)
         let binding = UninstallFinalizerBinding(attempt: UUID(), planDigest: Data(repeating: 3, count: 32),
-            protectedRoot: .init(.init(device: 4, inode: 50)), daemonPID: 456)
+            protectedRoot: .init(testVolume: 4, fileID: 50), daemonPID: 456)
         let initial = UninstallFinalizerChannel.Message.prepare(installation: Data(repeating: 7, count: 16), binding: binding)
         try pair.driver.send(initial, until: deadline)
         XCTAssertEqual(try pair.child.receive(until: deadline), initial)

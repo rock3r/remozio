@@ -118,10 +118,10 @@ public final class ProtectedSetupDirectory: CustomStringConvertible {
         if final { guard info.st_mode & 0o777 == mode else { throw JournalLeaseError.unsafeMetadata } }
     }
     /// The absolute Root opener retains each no-follow directory from `/` to this directory.
-    func containsRetainedIdentity(_ identity: PreparationFileIdentity) throws -> Bool {
+    func containsRetainedIdentity(_ identity: UpdateAdmissionLockIdentity) throws -> Bool {
         try validate()
         guard nodes.first?.name == "/" else { throw JournalLeaseError.invalidPath }
-        return nodes.contains { UInt32(bitPattern: $0.device) == identity.device && $0.inode == identity.inode }
+        return try nodes.contains { try UpdateAdmissionLockIdentity.read(from: $0.fd) == identity }
     }
 
     public func validate() throws {

@@ -60,7 +60,16 @@ struct UpdateAdmissionLockIdentity: Codable, Equatable, Hashable, Sendable {
         guard held.st_dev == named.st_dev, held.st_ino == named.st_ino else { throw JournalLeaseError.identityChanged }
     }
 
-    static func read(from fd: Int32) throws -> Self {
+    /// Names a file by its volume and file number. The caller read `file` through `parent`, or from `parent` itself.
+    /// A link has no descriptor that can answer for its volume, so its parent directory does.
+    static func read(_ file: stat, parent: Int32) throws -> Self {
+        var directory = stat()
+        guard fstat(parent, &directory) == 0 else { throw JournalLeaseError.system(errno) }
+        guard directory.st_dev == file.st_dev else { throw JournalLeaseError.identityChanged }
+        return try Self(volumeBytes: readVolume(parent), fileID: file.st_ino)
+    }
+
+    private static func readVolume(_ fd: Int32) throws -> Data {
         var volumeAttributes = attrlist()
         volumeAttributes.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
         volumeAttributes.volattr = UInt32(ATTR_VOL_INFO) | UInt32(ATTR_VOL_CAPABILITIES) | UInt32(ATTR_VOL_UUID)
@@ -69,13 +78,16 @@ struct UpdateAdmissionLockIdentity: Codable, Equatable, Hashable, Sendable {
         let uuidOffset = headerSize + capabilitiesSize
         var volume = [UInt8](repeating: 0, count: uuidOffset + MemoryLayout<uuid_t>.size)
         try readAttributes(fd: fd, list: &volumeAttributes, into: &volume)
-        let volumeBytes = try volume.withUnsafeBytes { bytes in
+        return try volume.withUnsafeBytes { bytes in
             let info = bytes.loadUnaligned(fromByteOffset: headerSize, as: vol_capabilities_attr_t.self)
             let flag = UInt32(VOL_CAP_FMT_PERSISTENTOBJECTIDS)
             guard info.valid.0 & flag != 0, info.capabilities.0 & flag != 0 else { throw JournalLeaseError.identityChanged }
             return Data(bytes[uuidOffset...])
         }
+    }
 
+    static func read(from fd: Int32) throws -> Self {
+        let volumeBytes = try readVolume(fd), headerSize = MemoryLayout<UInt32>.size
         var fileAttributes = attrlist()
         fileAttributes.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
         fileAttributes.commonattr = UInt32(ATTR_CMN_FILEID)

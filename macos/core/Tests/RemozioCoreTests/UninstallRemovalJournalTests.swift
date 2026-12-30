@@ -17,7 +17,7 @@ final class UninstallRemovalJournalTests: XCTestCase {
         let user = UUID()
         let preview = UninstallPreview(macID: Data(repeating: 1, count: 16), installationID: Data(repeating: 2, count: 16),
             inventoryRevision: Data(repeating: 3, count: 16), releaseDigest: Data(repeating: 4, count: 32),
-            bundlePath: MachineBootstrap.bundlePath, bundleIdentity: .init(.init(device: 1, inode: 20)),
+            bundlePath: MachineBootstrap.bundlePath, bundleIdentity: .init(testVolume: 1, fileID: 20),
             protectedRootPath: "/synthetic/remozio", applicationEntryIdentity: shortcut,
             accounts: [.init(accountID: accountID, ownerUID: 501, ownerDirectoryID: UUID(), enrolled: true)],
             dedicatedAccounts: [.init(accountID: accountID, role: ServiceAccountRole.transport.rawValue,
@@ -367,7 +367,7 @@ final class UninstallRemovalJournalTests: XCTestCase {
         let (f, initial, plan) = try fixture()
         let directory = try ProtectedSetupDirectory(anchor: f.activity.root.path, relativePath: "Finalizer", owner: getuid())
         let binding = UninstallFinalizerBinding(attempt: UUID(), planDigest: try plan.digest,
-            protectedRoot: .init(PreparationFileIdentity(device: 1, inode: f.identity.fileID)), daemonPID: 456)
+            protectedRoot: .init(testVolume: 1, fileID: f.identity.fileID), daemonPID: 456)
         try initial.retain(plan, verify: {})
         return (f, initial, plan, .init(directory: directory, owner: getuid()), binding)
     }
@@ -377,6 +377,38 @@ final class UninstallRemovalJournalTests: XCTestCase {
         for index in 0..<boundary {
             try initial.retainIntent(for: plan, at: index, verify: {})
             try initial.retainCompletion(for: plan, at: index, verify: {})
+        }
+    }
+
+    func testFinalizerBindingNamesTheVolumeAndRefusesADeviceNumber() throws {
+        let binding = UninstallFinalizerBinding(attempt: UUID(), planDigest: Data(repeating: 1, count: 32),
+            protectedRoot: .init(testVolume: 7, fileID: 20), daemonPID: 456)
+        let limits = try CBORLimits(maxBytes: 128, maxDepth: 1, maxItems: 13)
+        guard case .map(var fields) = try DeterministicCBOR.decode(binding.bytes, limits: limits) else {
+            return XCTFail("Expected a versioned map")
+        }
+        XCTAssertEqual(fields[3], .bytes(binding.protectedRoot.volumeBytes))
+        XCTAssertEqual(try UninstallFinalizerBinding.decode(binding.bytes), binding)
+        fields[3] = .unsigned(1)
+        for version in [UInt64(1), 2] {
+            fields[0] = .unsigned(version)
+            XCTAssertThrowsError(try UninstallFinalizerBinding.decode(DeterministicCBOR.encode(.map(fields), limits: limits)))
+        }
+    }
+
+    func testPlanRefusesADeviceNumberInTheReviewedScope() throws {
+        let (nativeFixture, _, plan) = try fixture(shortcut: .init(testVolume: 1, fileID: 21))
+        try withExtendedLifetime(nativeFixture) {
+            let encoded = try UninstallDrainRecord.previewBytes(plan.preview)
+            XCTAssertEqual(try JSONDecoder().decode(UninstallPreview.self, from: encoded), plan.preview)
+            for name in ["bundleIdentity", "applicationEntryIdentity"] {
+                var values = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+                XCTAssertNotNil(values[name])
+                values[name] = ["device": 1, "inode": 21]
+                XCTAssertThrowsError(try JSONDecoder().decode(UninstallPreview.self, from: JSONSerialization.data(withJSONObject: values))) {
+                    XCTAssertEqual($0 as? UninstallPreviewError, .unsupportedScope)
+                }
+            }
         }
     }
 
@@ -570,6 +602,13 @@ final class UninstallRemovalJournalTests: XCTestCase {
         return try JSONDecoder().decode(RetainedSetupProcessIdentity.self, from: data)
     }
 
+    private func storedIdentity(_ file: stat, in directory: URL) throws -> UninstallPreview.FileIdentity {
+        let parent = open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard parent >= 0 else { throw JournalLeaseError.system(errno) }
+        defer { close(parent) }
+        return try .read(file, parent: parent)
+    }
+
     private func withShortcut(present: Bool = true,
                               _ use: (UninstallShortcutRetirement, UninstallRemovalPlan, URL, URL) throws -> Void) throws {
         let parent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -581,7 +620,7 @@ final class UninstallRemovalJournalTests: XCTestCase {
             guard symlink(MachineBootstrap.bundlePath, original.path) == 0 else { throw JournalLeaseError.system(errno) }
             var value = stat()
             guard lstat(original.path, &value) == 0 else { throw JournalLeaseError.system(errno) }
-            shortcut = .init(.init(device: UInt32(bitPattern: value.st_dev), inode: value.st_ino))
+            shortcut = try storedIdentity(value, in: parent)
         }
         let (nativeFixture, _, plan) = try fixture(shortcut: shortcut)
         try withExtendedLifetime(nativeFixture) {
@@ -740,7 +779,7 @@ final class UninstallRemovalJournalTests: XCTestCase {
             let before = try Data(contentsOf: executable)
             var info = stat()
             guard lstat(tree.path, &info) == 0 else { throw JournalLeaseError.system(errno) }
-            let identity = UninstallPreview.FileIdentity(.init(device: UInt32(bitPattern: info.st_dev), inode: info.st_ino))
+            let identity = try storedIdentity(info, in: tree.deletingLastPathComponent())
             let retirement = UninstallFinalizerRetirement(source: source, sourceName: "Remozio.app", quarantine: destination,
                 quarantineName: "Remozio.retired", identity: identity, owner: getuid())
             let input = Pipe(), output = Pipe()

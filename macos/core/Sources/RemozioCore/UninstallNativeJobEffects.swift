@@ -197,7 +197,7 @@ final class UninstallNativeJobEffects {
         guard let path = try journalManifest(expected)?.path ?? manifests(expected).first?.path else { throw UninstallDrainError.invalidRecord }
         guard let retained = try ProtectedServiceConfiguration.readOptionalInstalledJob(path: path) else { return nil }
         guard let identity = expected.plistIdentity, let digest = expected.plistDigest,
-              retained.identity == PreparationFileIdentity(device: identity.device, inode: identity.inode),
+              retained.storedIdentity == identity,
               Data(SHA256.hash(data: retained.bytes)) == digest else { throw JournalLeaseError.identityChanged }
         return retained
     }

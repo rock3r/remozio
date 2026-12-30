@@ -75,6 +75,6 @@ struct UninstallFinalizerRetirement {
         guard info.st_mode & S_IFMT == S_IFDIR, info.st_uid == owner, info.st_mode & 0o022 == 0 else {
             throw JournalLeaseError.unsafeMetadata
         }
-        return .init(.init(device: UInt32(bitPattern: info.st_dev), inode: info.st_ino))
+        return try .read(info, parent: fd)
     }
 }

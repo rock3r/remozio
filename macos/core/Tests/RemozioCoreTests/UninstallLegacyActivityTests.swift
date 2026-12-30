@@ -33,7 +33,7 @@ final class UninstallLegacyActivityTests: XCTestCase {
         }
         return .init(macID: inventory.macID, installationID: inventory.installationID,
             inventoryRevision: inventory.revision, releaseDigest: inventory.releaseDigest,
-            bundlePath: MachineBootstrap.bundlePath, bundleIdentity: .init(.init(device: 1, inode: 20)),
+            bundlePath: MachineBootstrap.bundlePath, bundleIdentity: .init(testVolume: 1, fileID: 20),
             protectedRootPath: "/synthetic/remozio", applicationEntryIdentity: nil, accounts: accounts,
             dedicatedAccounts: [], recordedJobs: [])
     }
@@ -229,20 +229,25 @@ final class UninstallLegacyActivityTests: XCTestCase {
         guard case .legacyActivity(let legacy) = plan.drain.boundary else { return XCTFail("Expected legacy activity") }
         let placement = try ReleaseDestinationLease(anchor: fixture.root.path, relativeDirectory: "machine", owner: getuid())
         XCTAssertEqual(try activity(fixture).uninstallActivityIdentity(in: placement), legacy)
-        let persistent = try UpdateAdmissionLockIdentity(volumeBytes: Data(repeating: 3, count: 16), fileID: legacy.inode)
+        let persistent = try UpdateAdmissionLockIdentity(volumeBytes: Data(repeating: 3, count: 16), fileID: legacy.fileID)
         let registered = try UninstallDrainRecord(phase: plan.drain.phase, preview: plan.preview,
             admission: persistent, initiatingOwner: plan.drain.initiatingOwner)
         let limits = try CBORLimits(maxBytes: 512, maxDepth: 1, maxItems: 21)
         guard case .map(var fields) = try DeterministicCBOR.decode(plan.drain.bytes, limits: limits) else {
             return XCTFail("Expected a versioned map")
         }
-        XCTAssertEqual(fields[0], .unsigned(5))
-        for version in [UInt64(1), UInt64(2)] {
+        XCTAssertEqual(fields[0], .unsigned(6))
+        XCTAssertEqual(fields[6], .bytes(legacy.volumeBytes))
+        for version in [UInt64(1), 2, 3, 5] {
+            fields[0] = .unsigned(version)
+            XCTAssertThrowsError(try UninstallDrainRecord.decode(DeterministicCBOR.encode(.map(fields), limits: limits)))
+        }
+        fields[6] = .unsigned(1)
+        for version in [UninstallDrainRecord.persistentVersion, 6] {
             fields[0] = .unsigned(version)
             XCTAssertThrowsError(try UninstallDrainRecord.decode(DeterministicCBOR.encode(.map(fields), limits: limits)))
         }
         fields[0] = .unsigned(UninstallDrainRecord.persistentVersion)
-        XCTAssertThrowsError(try UninstallDrainRecord.decode(DeterministicCBOR.encode(.map(fields), limits: limits)))
         fields[6] = .bytes(persistent.volumeBytes)
         XCTAssertEqual(try DeterministicCBOR.encode(.map(fields), limits: limits), try registered.bytes)
         XCTAssertEqual(try UninstallDrainRecord.decode(registered.bytes), registered)
@@ -257,7 +262,7 @@ final class UninstallLegacyActivityTests: XCTestCase {
         }
         let custody = try ProtectedSetupDirectory(anchor: fixture.root.path, relativePath: "Finalizer", owner: getuid())
         let binding = UninstallFinalizerBinding(attempt: UUID(), planDigest: try plan.digest,
-            protectedRoot: .init(legacy), daemonPID: 456)
+            protectedRoot: legacy, daemonPID: 456)
         let finalizer = UninstallFinalizerJournal(directory: custody, owner: getuid())
         try finalizer.prepare(plan, binding: binding, source: sourceJournal, verify: {})
         let authority = UninstallRecoveryAuthority(planDigest: try plan.digest, teamID: "ABCDEFGHIJ", identifier: "setup", floor: 1)

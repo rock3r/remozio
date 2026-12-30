@@ -13,7 +13,7 @@ final class UninstallDrainTests: XCTestCase {
     private func preview(revision: UInt8 = 3, inode: UInt64 = 20) -> UninstallPreview {
         .init(macID: Data(repeating: 1, count: 16), installationID: Data(repeating: 2, count: 16),
             inventoryRevision: Data(repeating: revision, count: 16), releaseDigest: Data(repeating: 4, count: 32),
-            bundlePath: MachineBootstrap.bundlePath, bundleIdentity: .init(.init(device: 1, inode: inode)),
+            bundlePath: MachineBootstrap.bundlePath, bundleIdentity: .init(testVolume: 1, fileID: inode),
             protectedRootPath: "/synthetic/remozio", applicationEntryIdentity: nil, accounts: [], dedicatedAccounts: [],
             recordedJobs: [])
     }

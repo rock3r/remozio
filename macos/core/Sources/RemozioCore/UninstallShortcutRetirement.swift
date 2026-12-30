@@ -10,7 +10,7 @@ struct UninstallShortcutRetirement {
     }
 
     private struct Scope: Encodable {
-        let version = 1
+        let version = 2
         let planDigest: Data
         let parent: UninstallPreview.FileIdentity
         let original: UninstallPreview.FileIdentity?
@@ -57,7 +57,7 @@ struct UninstallShortcutRetirement {
                 var link = stat()
                 guard fstat(pinned, &link) == 0 else { throw JournalLeaseError.system(errno) }
                 guard link.st_mode & S_IFMT == S_IFLNK, link.st_uid == owner, link.st_nlink == 1,
-                      UninstallPreview.FileIdentity(.init(device: UInt32(bitPattern: link.st_dev), inode: link.st_ino)) == expected else {
+                      try UninstallPreview.FileIdentity.read(link, parent: source) == expected else {
                     throw PackageBootstrapError.shortcutConflict
                 }
                 try didStage(.aboutToRename)
@@ -123,7 +123,7 @@ struct UninstallShortcutRetirement {
                         throw JournalLeaseError.unsafeMetadata
                     }
                     let scope = try Scope(planDigest: plan.digest,
-                        parent: .init(.init(device: UInt32(bitPattern: original.st_dev), inode: original.st_ino)),
+                        parent: .read(from: source),
                         original: plan.preview.applicationEntryIdentity)
                     let encoder = JSONEncoder()
                     encoder.outputFormatting = .sortedKeys
@@ -143,14 +143,14 @@ struct UninstallShortcutRetirement {
     private func requireRetired(_ source: Int32, retained: Int32, expected: UninstallPreview.FileIdentity?) throws {
         guard try identity(source, Self.shortcut) == nil,
               try PackageBootstrap.checkedApplicationLink(retained, name: Self.quarantineName, owner: owner,
-                  requireOwnedEntry: true).map(UninstallPreview.FileIdentity.init) == expected else {
+                  requireOwnedEntry: true) == expected else {
             throw PackageBootstrapError.shortcutConflict
         }
     }
 
     private func isOriginal(_ source: Int32, expected: UninstallPreview.FileIdentity?) throws -> Bool {
         try PackageBootstrap.checkedApplicationLink(source, name: Self.shortcut, owner: owner,
-            requireOwnedEntry: true).map(UninstallPreview.FileIdentity.init) == expected
+            requireOwnedEntry: true) == expected
     }
 
     private func identity(_ fd: Int32, _ name: String) throws -> UninstallPreview.FileIdentity? {
@@ -159,7 +159,7 @@ struct UninstallShortcutRetirement {
             if errno == ENOENT { return nil }
             throw JournalLeaseError.system(errno)
         }
-        return .init(.init(device: UInt32(bitPattern: value.st_dev), inode: value.st_ino))
+        return try .read(value, parent: fd)
     }
 
     private func sync(_ source: Int32, _ retained: Int32) throws {

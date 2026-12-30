@@ -78,16 +78,18 @@ public enum ProtectedServiceConfiguration {
     static func readOptionalInstalledJob(path: String) throws -> IdentityRead? {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         guard path.hasPrefix(InstalledAccountJobManifest.directory + "/") else { throw JournalLeaseError.invalidPath }
-        var identity: PreparationFileIdentity?
+        var identity: PreparationFileIdentity?, stored: UpdateAdmissionLockIdentity?
         guard let bytes = try readRecord(anchor: "/", relativePath: String(path.dropFirst()), owner: 0,
-            privateFile: false, ancestorOwner: 0, allowMissingLeaf: true, reportIdentity: { identity = $0 }) else { return nil }
-        guard let identity else { throw JournalLeaseError.identityChanged }
-        return IdentityRead(bytes: bytes, identity: identity)
+            privateFile: false, ancestorOwner: 0, allowMissingLeaf: true, reportIdentity: { identity = $0; stored = $1 }) else { return nil }
+        guard let identity, let stored else { throw JournalLeaseError.identityChanged }
+        return IdentityRead(bytes: bytes, identity: identity, storedIdentity: stored)
     }
 
     struct IdentityRead {
         let bytes: Data
         let identity: PreparationFileIdentity
+        /// The form to keep in a stored record. `identity` is only for checks inside one running process.
+        let storedIdentity: UpdateAdmissionLockIdentity
         func requireSame(as other: Self) throws {
             guard identity == other.identity, bytes == other.bytes else { throw JournalLeaseError.identityChanged }
         }
@@ -99,15 +101,15 @@ public enum ProtectedServiceConfiguration {
     }
     /// Owned reads use the same protected descriptor checks. They do not establish native custody.
     static func readIdentity(anchor: String, relativePath: String, owner: uid_t) throws -> IdentityRead {
-        var identity: PreparationFileIdentity?
+        var identity: PreparationFileIdentity?, stored: UpdateAdmissionLockIdentity?
         let bytes = try readRecord(anchor: anchor, relativePath: relativePath, owner: owner,
-            privateFile: true, ancestorOwner: nil, allowMissingLeaf: false, reportIdentity: { identity = $0 })
-        guard let bytes, let identity else { throw JournalLeaseError.identityChanged }
-        return IdentityRead(bytes: bytes, identity: identity)
+            privateFile: true, ancestorOwner: nil, allowMissingLeaf: false, reportIdentity: { identity = $0; stored = $1 })
+        guard let bytes, let identity, let stored else { throw JournalLeaseError.identityChanged }
+        return IdentityRead(bytes: bytes, identity: identity, storedIdentity: stored)
     }
     private static func readRecord(anchor: String, relativePath: String, owner: uid_t, privateFile: Bool,
                                    ancestorOwner: uid_t?, allowMissingLeaf: Bool, byteLimit: Int = maximumBytes,
-                                   reportIdentity: ((PreparationFileIdentity) -> Void)? = nil) throws -> Data? {
+                                   reportIdentity: ((PreparationFileIdentity, UpdateAdmissionLockIdentity) -> Void)? = nil) throws -> Data? {
         let parts = relativePath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         guard !parts.isEmpty, !anchor.utf8.contains(0),
               anchor.utf8.count + relativePath.utf8.count + 1 < Int(PATH_MAX),
@@ -172,7 +174,10 @@ public enum ProtectedServiceConfiguration {
             offset += count
         }
         try validateNodes()
-        reportIdentity?(.init(device: UInt32(bitPattern: file.info.st_dev), inode: file.info.st_ino))
+        if let reportIdentity {
+            try reportIdentity(.init(device: UInt32(bitPattern: file.info.st_dev), inode: file.info.st_ino),
+                UpdateAdmissionLockIdentity.read(from: file.fd))
+        }
         return result
     }
 }

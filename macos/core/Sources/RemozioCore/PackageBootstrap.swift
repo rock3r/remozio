@@ -211,7 +211,7 @@ public enum PackageBootstrap {
                         machinePath: path, release: release) == .retained else { throw UninstallPreviewError.unstable }
                     try startup.requireSame(as: ProtectedServiceConfiguration.readIdentity(path: AdministrativeSetupConfiguration.startupPath))
                     return try UninstallPreview.capture(scope: scope, release: release,
-                        bundle: placement.preparationCopyIdentity(name: bundleName),
+                        bundle: placement.storedCopyIdentity(name: bundleName),
                         shortcut: inspectEntryIdentity(parent: "/Applications", owner: 0, requireOwnedEntry: true),
                         directoryState: reader.state(claim:kind:),
                         listJobs: { try FileManager.default.contentsOfDirectory(atPath: InstalledAccountJobManifest.directory) },
@@ -473,7 +473,7 @@ public enum PackageBootstrap {
         _ = try inspectEntryIdentity(parent: parent, owner: owner)
     }
     private static func inspectEntryIdentity(parent: String, owner: uid_t,
-                                             requireOwnedEntry: Bool = false) throws -> PreparationFileIdentity? {
+                                             requireOwnedEntry: Bool = false) throws -> UpdateAdmissionLockIdentity? {
         try applicationEntry(parent: parent, owner: owner, createIfMissing: false, requireOwnedEntry: requireOwnedEntry)
     }
     // The UI entry conveys no authority. Its destination can permit administrator-group writes.
@@ -500,7 +500,7 @@ public enum PackageBootstrap {
     }
 
     static func checkedApplicationLink(_ fd: Int32, name: String, owner: uid_t,
-                                       requireOwnedEntry: Bool) throws -> PreparationFileIdentity? {
+                                       requireOwnedEntry: Bool) throws -> UpdateAdmissionLockIdentity? {
         var info = stat()
         guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
             if errno == ENOENT { return nil }
@@ -517,11 +517,11 @@ public enum PackageBootstrap {
         var named = stat()
         guard fstatat(fd, name, &named, AT_SYMLINK_NOFOLLOW) == 0,
               named.st_dev == info.st_dev, named.st_ino == info.st_ino else { throw JournalLeaseError.identityChanged }
-        return .init(device: UInt32(bitPattern: info.st_dev), inode: info.st_ino)
+        return try .read(info, parent: fd)
     }
 
     private static func applicationEntry(parent: String, owner: uid_t, createIfMissing: Bool,
-                                         staging: ReleaseDestinationLease? = nil, requireOwnedEntry: Bool = false) throws -> PreparationFileIdentity? {
+                                         staging: ReleaseDestinationLease? = nil, requireOwnedEntry: Bool = false) throws -> UpdateAdmissionLockIdentity? {
         try withApplicationDirectory(parent: parent, owner: owner) { fd in
             try applicationEntry(fd, owner: owner, createIfMissing: createIfMissing, staging: staging,
                 requireOwnedEntry: requireOwnedEntry, validate: { try validateApplicationDirectory(fd, parent: parent, owner: owner) })
@@ -530,8 +530,8 @@ public enum PackageBootstrap {
 
     private static func applicationEntry(_ fd: Int32, owner: uid_t, createIfMissing: Bool,
                                          staging: ReleaseDestinationLease?, requireOwnedEntry: Bool,
-                                         validate: () throws -> Void) throws -> PreparationFileIdentity? {
-        func matches() throws -> PreparationFileIdentity? {
+                                         validate: () throws -> Void) throws -> UpdateAdmissionLockIdentity? {
+        func matches() throws -> UpdateAdmissionLockIdentity? {
             let identity = try checkedApplicationLink(fd, name: "Remozio.app", owner: owner, requireOwnedEntry: requireOwnedEntry)
             if createIfMissing, identity == nil { throw JournalLeaseError.system(ENOENT) }
             return identity

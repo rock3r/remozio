@@ -7,8 +7,8 @@ enum UninstallRecoveryFiles {
         let identity: UninstallPreview.FileIdentity
         let kind: mode_t
 
-        init(_ value: stat) {
-            identity = .init(.init(device: UInt32(bitPattern: value.st_dev), inode: value.st_ino))
+        init(_ value: stat, parent: Int32) throws {
+            identity = try .read(value, parent: parent)
             kind = value.st_mode & S_IFMT
         }
     }
@@ -24,13 +24,13 @@ enum UninstallRecoveryFiles {
         guard kind == S_IFDIR || value.st_nlink == 1 || (allowRegularHardLinks && kind == S_IFREG) else {
             throw JournalLeaseError.unsafeMetadata
         }
-        return .init(value)
+        return try .init(value, parent: fd)
     }
 
     static func held(_ fd: Int32) throws -> Object {
         var value = stat()
         guard fstat(fd, &value) == 0 else { throw JournalLeaseError.system(errno) }
-        return .init(value)
+        return try .init(value, parent: fd)
     }
 
     static func withDirectory<T>(_ fd: Int32, _ name: String, expected: Object,
@@ -59,12 +59,12 @@ enum UninstallRecoveryFiles {
         guard fsync(fd) == 0 else { throw JournalLeaseError.system(errno) }
     }
 
-    static func emptyTree(_ fd: Int32, device: UInt32, deadline: ContinuousClock.Instant,
+    static func emptyTree(_ fd: Int32, volume: UUID?, deadline: ContinuousClock.Instant,
                           verify: () throws -> Void) throws {
-        try emptyTree(fd, device: device, depth: 0, deadline: deadline, verify: verify)
+        try emptyTree(fd, volume: volume, depth: 0, deadline: deadline, verify: verify)
     }
 
-    private static func emptyTree(_ fd: Int32, device: UInt32, depth: Int, deadline: ContinuousClock.Instant,
+    private static func emptyTree(_ fd: Int32, volume: UUID?, depth: Int, deadline: ContinuousClock.Instant,
                                   verify: () throws -> Void) throws {
         guard depth < 64 else { throw JournalLeaseError.unsafeMetadata }
         while true {
@@ -73,13 +73,13 @@ enum UninstallRecoveryFiles {
             if names.isEmpty { return }
             for name in names {
                 guard ContinuousClock.now < deadline else { throw UninstallFinalizerExecution.Failure.expired }
-                guard let object = try named(fd, name, allowRegularHardLinks: true), object.identity.device == device else {
+                guard let object = try named(fd, name, allowRegularHardLinks: true), object.identity.volumeUUID == volume else {
                     throw JournalLeaseError.identityChanged
                 }
                 switch object.kind {
                 case S_IFDIR:
                     try withDirectory(fd, name, expected: object) {
-                        try emptyTree($0, device: device, depth: depth + 1, deadline: deadline, verify: verify)
+                        try emptyTree($0, volume: volume, depth: depth + 1, deadline: deadline, verify: verify)
                     }
                 case S_IFREG, S_IFLNK, S_IFSOCK, S_IFIFO: break
                 default: throw JournalLeaseError.unsafeMetadata
