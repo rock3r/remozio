@@ -524,7 +524,7 @@
     <string name="registration_provider_pending">Waiting for notification provider setup</string>
     <string name="registration_pending">Registration has not been checked yet</string>
     <string name="registration_mapping_observed">Delivery setup was recently confirmed</string>
-    <string name="registration_proof_committed">Phone verification accepted; gateway status unknown</string>
+    <string name="registration_proof_committed">Ready to receive notifications</string>
     <string name="registration_waiting_challenge">Waiting for phone verification</string>
     <string name="registration_recovery_required">Checking a previous verification attempt</string>
     <string name="registration_retry_pending">Setup is unavailable; it can retry in the background</string>

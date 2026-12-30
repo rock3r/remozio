@@ -110,6 +110,7 @@ class StoredPushRegistrationsTest {
         val result = f.run()
         assertEquals(PushRegistrationOutcome.ROOT_STATE, result.outcome)
         assertEquals(PhonePushRecoveryPhase.PROOF_COMMITTED, assertNotNull(result.root).state.phase)
+        assertTrue(result.registered)
         assertEquals(1, f.proofCalls); assertEquals(1, f.proofStorage.writes)
         assertEquals(1, f.recoveryCloses); assertEquals(1, f.proofCloses)
         assertSame(result, f.runner.currentStatus(f.record.recordID))
@@ -117,8 +118,16 @@ class StoredPushRegistrationsTest {
     }
     @Test fun absentOrWrongCandidateDeliveryCannotOpenAProofExchange() = runTest {
         val f = Fixture(StandardTestDispatcher(testScheduler)); f.admitted(candidateID = 99)
-        assertEquals(PushRegistrationOutcome.WAITING_FOR_CHALLENGE, f.run().outcome)
+        val result = f.run()
+        assertEquals(PushRegistrationOutcome.WAITING_FOR_CHALLENGE, result.outcome); assertFalse(result.registered)
         assertEquals(0, f.proofOpens); assertEquals(0, f.proofStorage.writes)
+    }
+    @Test fun aMacThatAlreadyHasTheProofNeedsNoOtherAttempt() = runTest {
+        val f = Fixture(StandardTestDispatcher(testScheduler))
+        f.onRecover = { r, o -> current(metadata(r, o.token), PhonePushRecoveryPhase.PROOF_COMMITTED) }
+        assertTrue(f.run().registered); assertEquals(0, f.proofOpens)
+        f.onRecover = { _, _ -> PhonePushRecoveryResult.Failure(PhonePushRecoveryFailure.UNAVAILABLE) }
+        assertFalse(f.run().registered, "The Mac has no relay")
     }
     @Test fun lostProofReplyRequiresRecoveryAndNeverTransmitsTheSameCandidateAgain() = runTest {
         val f = Fixture(StandardTestDispatcher(testScheduler)); f.admitted(); f.onProof = { throw IOException("synthetic-private-result") }

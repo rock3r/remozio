@@ -26,6 +26,11 @@ internal class PushRegistrationProblem(val stage: PushRegistrationStage, val err
 }
 internal class PushRegistrationRun(val outcome: PushRegistrationOutcome, val root: PhonePushRecoveryResult.Current? = null,
                                    val problem: PushRegistrationProblem? = null) {
+    /** The Mac has the phone's proof, so it can wake this phone. Nothing is left to do until the token or the relay changes. */
+    val registered get() = when (root?.state?.phase) {
+        PhonePushRecoveryPhase.PROOF_COMMITTED, PhonePushRecoveryPhase.MAPPING_OBSERVED -> outcome == PushRegistrationOutcome.ROOT_STATE
+        PhonePushRecoveryPhase.AWAITING_PROVIDER_PROOF, null -> false
+    }
     override fun toString() = "PushRegistrationRun(redacted)"
 }
 
