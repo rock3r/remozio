@@ -90,19 +90,23 @@ struct UninstallSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Uninstall Remozio").sheetTitle()
-            if controls.removing {
-                progress(controls.status == .removalCommitted ? "Removing files…" : "Stopping Remozio…")
-            } else if let failure = controls.failure {
-                Label(failureText(failure), systemImage: "exclamationmark.triangle")
-            } else if controls.busy {
-                progress("Checking if Remozio can be removed…")
-            } else if controls.status == .retry {
-                Text("Remozio is busy. Try again.")
-            } else if controls.status == .recoveryRequired || controls.status == .cancelOnly || controls.removalResult == .unconfirmed {
-                Text("Use the matching Remozio Uninstall Recovery package to finish removing Remozio.")
-            } else {
-                Text("Remozio will stop, end pending requests, and remove the app, its data, and its service accounts from this Mac. To use Remozio again, you must pair your phones again.")
+            // As tall as the longest text, so the sheet keeps its size when a check ends.
+            Group {
+                if controls.removing {
+                    progress(controls.status == .removalCommitted ? "Removing files…" : "Stopping Remozio…")
+                } else if let failure = controls.failure {
+                    Label(failureText(failure), systemImage: "exclamationmark.triangle")
+                } else if controls.busy {
+                    progress("Checking if Remozio can be removed…")
+                } else if controls.status == .retry {
+                    Text("Remozio is busy. Try again.")
+                } else if controls.status == .recoveryRequired || controls.status == .cancelOnly || controls.removalResult == .unconfirmed {
+                    Text("Use the matching Remozio Uninstall Recovery package to finish removing Remozio.")
+                } else {
+                    Text("Remozio will stop, end pending requests, and remove the app, its data, and its service accounts from this Mac. To use Remozio again, you must pair your phones again.")
+                }
             }
+            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
             HStack {
                 if controls.failure == .fullDiskAccessDenied {
                     Button("Open Privacy Settings") {
@@ -144,13 +148,12 @@ struct UninstallSheet: View {
         }
     }
 
-    /// As tall as two lines of text, so the sheet keeps its size when the check ends.
     private func progress(_ title: LocalizedStringKey) -> some View {
         HStack(spacing: 8) {
             ProgressView().controlSize(.small).accessibilityHidden(true)
             Text(title).foregroundStyle(.secondary)
         }
-        .frame(maxWidth: .infinity, minHeight: 32)
+        .frame(maxWidth: .infinity)
     }
 
     private func failureText(_ error: SetupUninstallReplyError) -> LocalizedStringKey {
