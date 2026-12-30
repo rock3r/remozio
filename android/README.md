@@ -295,7 +295,7 @@ Any proof submission attempt preserves the record and keys, including after a lo
 
 ### Check incomplete pairing
 
-Incomplete records offer **Check pairing**. This action uses the retained hardware transport identity and the separate enrolled receipt protocol.
+Incomplete records offer **Check again**. This action uses the retained hardware transport identity and the separate enrolled receipt protocol.
 The direct-first connector can use a retained relay route after direct connection failure.
 Only a verified receipt activates the retained preparation.
 

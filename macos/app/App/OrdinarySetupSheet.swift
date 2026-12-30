@@ -41,13 +41,13 @@ struct OrdinarySetupSheet<Legacy: View>: View {
         case .availableProgress:
             return "Setup progress is unavailable. Refresh to try again."
         case .commandPolicyAndFileCustody:
-            return "Accept the command policy and allow private-file storage for the transport TLS key to start setup."
+            return "Turn on both choices above to start setup."
         case .commandPolicy:
-            return "Accept the command policy to continue."
+            return "Turn on the first choice above to continue."
         case .fileCustody:
-            return "Allow private-file storage for the transport TLS key to continue."
+            return "Turn on the second choice above to continue."
         case .validTargetUIDs:
-            return "Enter valid target UIDs to continue."
+            return "Enter valid user IDs to continue."
         case .setupFile:
             return OrdinarySetupContent.importedSetup
         case nil:
@@ -196,21 +196,21 @@ struct OrdinarySetupContent: View {
             LabeledContent("Account owner") { Text(verbatim: ownerName) }
             LabeledContent("Setup target") { Text("This account (UID \(ownerUID))") }
             if let savedTargets {
-                LabeledContent("Allowed target UIDs") {
+                LabeledContent("Commands may run as user ID") {
                     Text(verbatim: savedTargets.sorted().map(String.init).joined(separator: ", "))
                 }
             } else {
-                LabeledContent("Allowed target UIDs") {
-                    TextField("Allowed target UIDs", text: $targets).labelsHidden()
+                LabeledContent("Commands may run as user ID") {
+                    TextField("Commands may run as user ID", text: $targets).labelsHidden()
                 }
-                Text("0 is root. Separate multiple UIDs with commas.")
+                Text("0 is root. Separate user IDs with commas.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Toggle("Use Remozio’s separate command policy for these target users", isOn: $policyAccepted)
-            Text("This policy does not inherit sudoers restrictions.")
+            Toggle("Let a paired phone approve commands for these users", isOn: $policyAccepted)
+            Text("The limits in your sudoers file do not apply.")
                 .font(.caption).foregroundStyle(.secondary)
-            Toggle("Store the transport TLS key in a private file", isOn: $custodyAccepted)
-            Text("File access can expose the transport key. The authority key stays in hardware.")
+            Toggle("Keep this Mac’s connection key in a private file", isOn: $custodyAccepted)
+            Text("Anyone who can read the file can use this key. The key that signs requests stays in hardware.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         .controlSize(.regular)

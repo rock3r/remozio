@@ -101,7 +101,7 @@ struct UninstallSheet: View {
             } else if controls.status == .recoveryRequired || controls.status == .cancelOnly || controls.removalResult == .unconfirmed {
                 Text("Use the matching Remozio Uninstall Recovery package to finish removing Remozio.")
             } else {
-                Text("Remozio will stop, end pending requests, and remove the app, its data, and its service accounts from this Mac.")
+                Text("Remozio will stop, end pending requests, and remove the app, its data, and its service accounts from this Mac. To use Remozio again, you must pair your phones again.")
             }
             HStack {
                 if controls.failure == .fullDiskAccessDenied {

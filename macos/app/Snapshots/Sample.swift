@@ -114,10 +114,10 @@ final class SampleModel {
         guard !setupCompleted, !setupWorking else { return nil }
         if setupNotice == .unavailable { return "Setup progress is unavailable. Refresh to try again." }
         switch (policyAccepted, custodyAccepted) {
-        case (false, false): return "Accept the command policy and allow private-file storage for the transport TLS key to start setup."
-        case (false, true): return "Accept the command policy to continue."
-        case (true, false): return "Allow private-file storage for the transport TLS key to continue."
-        case (true, true): return SetupTargetUIDs.parse(targets) == nil ? "Enter valid target UIDs to continue." : nil
+        case (false, false): return "Turn on both choices above to start setup."
+        case (false, true): return "Turn on the first choice above to continue."
+        case (true, false): return "Turn on the second choice above to continue."
+        case (true, true): return SetupTargetUIDs.parse(targets) == nil ? "Enter valid user IDs to continue." : nil
         }
     }
 

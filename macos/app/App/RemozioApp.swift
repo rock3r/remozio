@@ -265,12 +265,12 @@ private struct AccountSetupSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     Text("Set up command approvals").sheetTitle()
-                    Text("Remozio uses its own command policy. It does not inherit sudoers restrictions.")
-                    Text("A paired phone can approve commands for this Mac account as the target users selected below.")
+                    Text("The limits in your sudoers file do not apply to commands that you approve with Remozio.")
+                    Text("A paired phone can approve commands from this Mac account. They run as the users below.")
                         .foregroundStyle(.secondary)
                     if let progress = controls.progress {
                         VStack(alignment: .leading, spacing: 12) {
-                            Text("Saved target UIDs").font(.headline)
+                            Text("Commands may run as user ID").font(.headline)
                             Text(verbatim: progress.allowedTargetUIDs.sorted().map(String.init).joined(separator: ", "))
                                 .textSelection(.enabled)
                             Label("Command permissions saved", systemImage: "checkmark.circle")
@@ -288,10 +288,10 @@ private struct AccountSetupSheet: View {
                                 Label(controls.runtime?.configurationPublished == true ? "Runtime files prepared" : "Runtime files pending",
                                       systemImage: controls.runtime?.configurationPublished == true ? "checkmark.circle" : "circle")
                                 if controls.runtime?.configurationPublished != true {
-                                    Text("The transport TLS key will use a private file. Remozio keeps the authority key in hardware. File access can expose the transport key.")
-                                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                                    Toggle("I accept private file storage for the transport TLS key", isOn: $fileCustodyAccepted)
+                                    Toggle("Keep this Mac’s connection key in a private file", isOn: $fileCustodyAccepted)
                                         .fixedSize(horizontal: false, vertical: true).disabled(controls.working || !controls.loaded)
+                                    Text("Anyone who can read the file can use this key. The key that signs requests stays in hardware.")
+                                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                                 }
                             }
                             if importingSetupFile {
@@ -310,10 +310,10 @@ private struct AccountSetupSheet: View {
                             }
                         }
                     } else {
-                        TextField("Allowed target UIDs", text: $targets).disabled(controls.working || !controls.loaded)
-                        Text("0 is root. Separate multiple UIDs with commas.")
+                        TextField("Commands may run as user ID", text: $targets).disabled(controls.working || !controls.loaded)
+                        Text("0 is root. Separate user IDs with commas.")
                             .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        Toggle("I accept the separate Remozio command policy for these target users", isOn: $accepted)
+                        Toggle("Let a paired phone approve commands for these users", isOn: $accepted)
                             .fixedSize(horizontal: false, vertical: true).disabled(controls.working || !controls.loaded)
                     }
                     if controls.working { ProgressView("Preparing account setup…").controlSize(.small) }
