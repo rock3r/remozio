@@ -194,7 +194,11 @@ class RemozioApplication : Application() {
         scope.launch(Dispatchers.IO) { relayAccessRefresh.run() }
         scope.launch(Dispatchers.Main.immediate) {
             ProcessLifecycleOwner.get().lifecycle.currentStateFlow.map { it.isAtLeast(Lifecycle.State.STARTED) }
-                .distinctUntilChanged().filter { it }.collect { relayAccessRefresh.request() }
+                .distinctUntilChanged().filter { it }.collect {
+                    relayAccessRefresh.request()
+                    // The owner may have just set up the relay on a Mac. The regular check comes only every 15 minutes.
+                    launch(Dispatchers.IO) { pushRegistrationWork.changed() }
+                }
         }
         scope.launch(Dispatchers.Main.immediate) {
             val visible = ProcessLifecycleOwner.get().lifecycle.currentStateFlow.map { it.isAtLeast(Lifecycle.State.STARTED) }

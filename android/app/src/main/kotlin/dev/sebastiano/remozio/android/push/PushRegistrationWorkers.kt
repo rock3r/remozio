@@ -8,7 +8,6 @@ import dev.sebastiano.remozio.android.RemozioApplication
 import dev.sebastiano.remozio.android.relay.logRelayAccessFailure
 import dev.remozio.phone.transport.failureTypes
 import dev.remozio.protocol.CborValue
-import dev.remozio.protocol.PhonePushRecoveryPhase
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 
@@ -20,13 +19,12 @@ class PushRegistrationWorker(context: Context, parameters: WorkerParameters) : C
         return try {
             val result = app.pushRegistrations.run(record, selection.first, selection.second)
             val phase = result.root?.state?.phase
-            if (phase != PhonePushRecoveryPhase.MAPPING_OBSERVED && result.outcome != PushRegistrationOutcome.OBSOLETE)
+            if (!result.registered && result.outcome != PushRegistrationOutcome.OBSOLETE)
                 Log.w(LOG_TAG, "Push registration ${result.outcome.name} at ${result.problem ?: phase}")
             if (result.outcome != PushRegistrationOutcome.OBSOLETE && result.outcome != PushRegistrationOutcome.RETRY) refreshRelayAccess(app, record)
             when (result.outcome) {
                 PushRegistrationOutcome.OBSOLETE, PushRegistrationOutcome.INCOMPATIBLE -> Result.success()
-                PushRegistrationOutcome.ROOT_STATE -> if (phase == PhonePushRecoveryPhase.MAPPING_OBSERVED)
-                    Result.success() else retryBounded(app, selection)
+                PushRegistrationOutcome.ROOT_STATE -> if (result.registered) Result.success() else retryBounded(app, selection)
                 else -> retryBounded(app, selection)
             }
         } catch (cancelled: CancellationException) { throw cancelled }
