@@ -34,6 +34,8 @@ struct OrdinarySetupSheet<Legacy: View>: View {
     private var startBlockedReason: LocalizedStringKey? {
         switch controls.missingStartRequirement(policyAccepted: policyAccepted, custodyAccepted: custodyAccepted,
                                                 requestIsValid: request != nil) {
+        case .progressRead:
+            return OrdinarySetupContent.readingProgress
         case .serviceReady:
             return "Setup progress is not available yet. Remozio is trying again."
         case .availableProgress:
@@ -61,7 +63,7 @@ struct OrdinarySetupSheet<Legacy: View>: View {
                 OrdinarySetupContent(ownerName: NSFullUserName(), ownerUID: getuid(),
                     savedTargets: controls.progress.progress?.allowedTargetUIDs, rows: controls.rows,
                     notice: controls.notice, working: controls.working && !controls.retrying,
-                    retrying: controls.retrying, completed: controls.completed,
+                    retrying: controls.retrying, reading: controls.reading, completed: controls.completed,
                     continuing: controls.isContinuing, canStart: controls.canStart && request != nil && custodyAccepted,
                     startBlockedReason: startBlockedReason, canCancel: controls.canCancel, canClose: controls.canClose,
                     targets: $targets, policyAccepted: $policyAccepted,
@@ -102,6 +104,8 @@ struct OrdinarySetupContent: View {
     /// The setup service refuses to continue only an account that has a saved import.
     static let importedSetup: LocalizedStringKey = "This setup started with a setup file. To continue, open the same file with Import setup file… in the Setup menu."
 
+    static let readingProgress: LocalizedStringKey = "Reading the setup progress. This can take a minute when the Mac is busy."
+
     let ownerName: String
     let ownerUID: UInt32
     let savedTargets: Set<UInt32>?
@@ -109,6 +113,7 @@ struct OrdinarySetupContent: View {
     let notice: MacOrdinarySetupControls.Notice?
     let working: Bool
     let retrying: Bool
+    let reading: Bool
     let completed: Bool
     let continuing: Bool
     let canStart: Bool
@@ -159,9 +164,12 @@ struct OrdinarySetupContent: View {
             Divider()
             VStack(alignment: .trailing, spacing: 8) {
                 if let startBlockedReason {
-                    Text(startBlockedReason)
-                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        .accessibilityAddTraits(.updatesFrequently)
+                    HStack(spacing: 8) {
+                        if reading || retrying { ProgressView().controlSize(.small).accessibilityHidden(true) }
+                        Text(startBlockedReason)
+                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            .accessibilityAddTraits(.updatesFrequently)
+                    }
                 }
                 HStack(spacing: 10) {
                     Button("Refresh", action: onRefresh).disabled(working || retrying)

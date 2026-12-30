@@ -37,11 +37,14 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         private var progressFailure: (any Error)?
         private var progressFailureCount: Int
         private var retained: Readback?
+        private var holdsProgress: Bool
+        private let held = AsyncStream<Void>.makeStream(), release = AsyncStream<Void>.makeStream()
         private var events = [String]()
         init(supported: Bool = true, results: [SetupRunWire.Outcome] = [], samples: [SetupPhaseStatus.Observation] = [],
              completion: Readback? = nil, loseResult: Bool = false, failsCapabilityCheck: Bool = false,
              phaseFailure: (any Error)? = nil, progressFailure: (any Error)? = nil, progressFailureCount: Int = 1,
-             losesProgressAfterRun: Bool = false, saved: Readback? = nil) {
+             losesProgressAfterRun: Bool = false, saved: Readback? = nil, holdsProgress: Bool = false) {
+            self.holdsProgress = holdsProgress
             retained = saved
             self.losesProgressAfterRun = losesProgressAfterRun
             self.progressFailureCount = progressFailureCount
@@ -79,8 +82,15 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         }
         func recorded() -> [String] { events }
         func loseProgress() { progressFailure = Failure.lostReply; progressFailureCount = 1 }
-        func progress() throws -> SetupAccountEnrollmentProgress? {
+        func untilProgressIsHeld() async { for await _ in held.stream { return } }
+        func releaseProgress() { release.continuation.yield() }
+        func progress() async throws -> SetupAccountEnrollmentProgress? {
             events.append("protected")
+            if holdsProgress {
+                holdsProgress = false
+                held.continuation.yield()
+                for await _ in release.stream { break }
+            }
             if let failure = progressFailure, progressFailureCount > 0 { progressFailureCount -= 1; throw failure }
             return retained?.account
         }
@@ -256,6 +266,23 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         XCTAssertEqual(events.filter { $0 == "protected" }.count, 1)
     }
 
+    /// A busy Mac can need a minute for the first read. The sheet must say so and must not hold the user.
+    func testASlowReadSaysThatItReadsAndTheSheetCanClose() async {
+        let driver = Driver(holdsProgress: true), model = controls(driver)
+        let read = Task { await model.refresh() }
+        await driver.untilProgressIsHeld()
+        XCTAssertEqual(model.mode, .compound)
+        XCTAssertTrue(model.working)
+        XCTAssertTrue(model.reading)
+        XCTAssertTrue(model.canClose)
+        XCTAssertFalse(model.canStart)
+        XCTAssertEqual(model.missingStartRequirement(policyAccepted: true, custodyAccepted: true, requestIsValid: true), .progressRead)
+        await driver.releaseProgress()
+        await read.value
+        XCTAssertFalse(model.reading)
+        XCTAssertTrue(model.canStart)
+    }
+
     func testPhaseStatusFailureStopsBeforeAccountProgressAndCanRetry() async {
         let failures: [(any Error, MacOrdinarySetupControls.Notice?)] = [
             (AdministrativeSetupChannelError.timedOut, .unavailable), (CancellationError(), nil),
@@ -427,6 +454,8 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         var iterator = waiting.stream.makeAsyncIterator()
         _ = await iterator.next()
         XCTAssertFalse(model.hasUnfinishedSetup)
+        XCTAssertFalse(model.reading)
+        XCTAssertFalse(model.canClose)
         next.continuation.yield()
         await refresh.value
         XCTAssertTrue(model.hasUnfinishedSetup)

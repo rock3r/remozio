@@ -107,7 +107,7 @@ public final class MacOrdinarySetupControls {
         case authorizing, running, stopping, cancelled, authorizationFailed, interrupted, incomplete, retained, unavailable
     }
     public enum StartRequirement: Equatable, Sendable {
-        case serviceReady, availableProgress, commandPolicyAndFileCustody, commandPolicy, fileCustody, validTargetUIDs, setupFile
+        case progressRead, serviceReady, availableProgress, commandPolicyAndFileCustody, commandPolicy, fileCustody, validTargetUIDs, setupFile
     }
     public struct Row: Identifiable, Equatable, Sendable {
         public let phase: Phase
@@ -127,6 +127,7 @@ public final class MacOrdinarySetupControls {
     public private(set) var canCancel = false
     /// `load()` is waiting to read progress again, or is reading it again.
     public private(set) var retrying = false
+    private var refreshing = false
     public let progress: MacAccountSetupControls
     @ObservationIgnored private let driver: any MacOrdinarySetupDriver
     @ObservationIgnored private let pause: @Sendable () async throws -> Void
@@ -149,7 +150,9 @@ public final class MacOrdinarySetupControls {
         self.retryWait = retryWait
     }
 
-    public var canClose: Bool { !working || retrying }
+    /// A read is on its way. It changes nothing, so the sheet can close. Following a run of another copy of the app is not a read.
+    public var reading: Bool { refreshing && observation?.state != .running }
+    public var canClose: Bool { !working || retrying || reading }
     public var completed: Bool { runCompleted || (progress.loaded && progress.activation?.jobsRegistered == true) }
     public var canStart: Bool {
         mode == .compound && progress.loaded && !working && !completed && notice != .retained && notice != .unavailable
@@ -157,6 +160,7 @@ public final class MacOrdinarySetupControls {
     public func missingStartRequirement(policyAccepted: Bool, custodyAccepted: Bool,
                                         requestIsValid: Bool) -> StartRequirement? {
         if retrying { return .serviceReady }
+        if mode == .compound && reading && !completed { return .progressRead }
         if notice == .retained && !completed { return .setupFile }
         guard canStart else { return needsRefreshToStart ? .availableProgress : nil }
         switch (policyAccepted, custodyAccepted) {
@@ -232,8 +236,9 @@ public final class MacOrdinarySetupControls {
     public func refresh() async {
         guard !working else { return }
         working = true
+        refreshing = true
         closedByService = false
-        defer { working = false }
+        defer { working = false; refreshing = false }
         var diagnostic = SetupProgressDiagnostics(.ordinaryRefresh, phase: .capability)
         do {
             mode = try await driver.supportsRun() ? .compound : .legacy
