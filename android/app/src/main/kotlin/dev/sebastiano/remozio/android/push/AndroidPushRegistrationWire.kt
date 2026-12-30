@@ -12,6 +12,7 @@ import dev.remozio.phone.transport.*
 import dev.remozio.protocol.*
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 
 internal interface PushRecoveryWire : AutoCloseable {
