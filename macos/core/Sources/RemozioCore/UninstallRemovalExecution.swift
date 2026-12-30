@@ -27,6 +27,7 @@ struct UninstallRemovalExecution {
         willStage(.effectIntent)
         try journal.retainIntent(for: plan, at: index, verify: verify)
         try verify()
+        try stopRestartedJobs(plan, before: index)
         willStage(.effectInspect)
         if try inspect(effect, position.hasIntent) == .exact {
             willStage(.effectPerform)
@@ -44,5 +45,18 @@ struct UninstallRemovalExecution {
         willStage(.effectCompletion)
         try journal.retainCompletion(for: plan, at: index, verify: verify)
         return .advanced(index)
+    }
+
+    /// At startup macOS loads every job whose plist still exists. A Mac that restarts during the uninstall
+    /// therefore runs jobs that this plan already stopped. Stop them again before any later effect.
+    private func stopRestartedJobs(_ plan: UninstallRemovalPlan, before index: Int) throws {
+        for effect in plan.effects[..<index] {
+            guard case .stopJob = effect, try inspect(effect, true) == .exact else { continue }
+            try verify()
+            try requirePermission()
+            try perform(effect, true)
+            try verify()
+            guard try inspect(effect, true) == .absent else { throw Failure.effectNotVerified }
+        }
     }
 }

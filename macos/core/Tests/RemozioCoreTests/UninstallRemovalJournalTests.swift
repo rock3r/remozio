@@ -7,7 +7,7 @@ import XCTest
 final class UninstallRemovalJournalTests: XCTestCase {
     private enum Fault: Error, Equatable { case interrupted }
 
-    private func fixture(shortcut: UninstallPreview.FileIdentity? = nil)
+    private func fixture(shortcut: UninstallPreview.FileIdentity? = nil, jobs: [UninstallPreview.Job] = [])
         throws -> (UpdateAdmissionTestFixture, UninstallRemovalJournal, UninstallRemovalPlan) {
         let f = try UpdateAdmissionTestFixture()
         let directory = try ProtectedSetupDirectory(anchor: f.activity.root.path, relativePath: "Machine",
@@ -22,7 +22,7 @@ final class UninstallRemovalJournalTests: XCTestCase {
             accounts: [.init(accountID: accountID, ownerUID: 501, ownerDirectoryID: UUID(), enrolled: true)],
             dedicatedAccounts: [.init(accountID: accountID, role: ServiceAccountRole.transport.rawValue,
                 name: ServiceAccountClaim.recordName(accountID: accountID, role: .transport), number: 49997,
-                userID: user, groupID: group, userPresent: true, groupPresent: true)], recordedJobs: [])
+                userID: user, groupID: group, userPresent: true, groupPresent: true)], recordedJobs: jobs)
         let drain = try UninstallDrainRecord(phase: .activityQuiesced, preview: preview, admission: f.identity,
             initiatingOwner: .init(uid: 501, directoryID: UUID()))
         return (f, .init(directory: directory, owner: getuid()), try .init(drain: drain, preview: preview))
@@ -134,6 +134,47 @@ final class UninstallRemovalJournalTests: XCTestCase {
                 inspect: { _, _ in .absent }, perform: { _, _ in XCTFail("Repeated an observed effect") })
             XCTAssertEqual(try recovered.advance(plan), .advanced(0))
             XCTAssertEqual(try journal.position(for: plan), .init(next: 1, hasIntent: false))
+        }
+    }
+
+    /// macOS loads every job whose plist still exists when it starts.
+    func testJobsLoadedAgainByARestartAreStoppedBeforeTheNextEffect() throws {
+        let jobs = [AuthorityCodeRole.authority, .transport].map { role in
+            UninstallPreview.Job(kind: .service(role: role.rawValue), accountID: Data(repeating: 3, count: 16), domainUID: nil,
+                label: "synthetic.\(role.rawValue)", executionUID: 0, path: nil, plist: nil)
+        }
+        let (f, journal, plan) = try fixture(jobs: jobs)
+        try withExtendedLifetime(f) {
+            try journal.retain(plan, verify: {})
+            let next = try XCTUnwrap(plan.effects.firstIndex(of: .removePlist(jobs[0])))
+            for index in 0..<next {
+                try journal.retainIntent(for: plan, at: index, verify: {})
+                try journal.retainCompletion(for: plan, at: index, verify: {})
+            }
+            var present: [UninstallRemovalPlan.Effect] = jobs.map { .stopJob($0) } + jobs.map { .removePlist($0) }
+            var performed: [UninstallRemovalPlan.Effect] = []
+            func worker(permission: @escaping () throws -> Void = {}, stops: Bool = true) -> UninstallRemovalExecution {
+                .init(journal: journal, verify: {}, requirePermission: permission, inspect: { effect, _ in
+                    present.contains(effect) ? .exact : .absent
+                }, perform: { effect, _ in
+                    performed.append(effect)
+                    if stops { present.removeAll { $0 == effect } }
+                })
+            }
+            XCTAssertThrowsError(try worker(permission: { throw UninstallRemovalPermission.fullDiskAccessDenied }).advance(plan))
+            XCTAssertEqual(performed, [])
+            XCTAssertThrowsError(try worker(stops: false).advance(plan)) {
+                XCTAssertEqual($0 as? UninstallRemovalExecution.Failure, .effectNotVerified)
+            }
+            XCTAssertEqual(performed, [.stopJob(jobs[0])])
+            XCTAssertEqual(try journal.position(for: plan), .init(next: next, hasIntent: true))
+
+            performed = []
+            XCTAssertEqual(try worker().advance(plan), .advanced(next))
+            XCTAssertEqual(performed, [.stopJob(jobs[0]), .stopJob(jobs[1]), .removePlist(jobs[0])])
+            performed = []
+            XCTAssertEqual(try worker().advance(plan), .advanced(next + 1))
+            XCTAssertEqual(performed, [.removePlist(jobs[1])])
         }
     }
 
