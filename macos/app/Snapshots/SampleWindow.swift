@@ -129,7 +129,7 @@ struct SampleMainWindow: View {
         case .setup:
             OrdinarySetupContent(ownerName: "Taylor Rossi", ownerUID: 501,
                 savedTargets: model.setupStarted ? SetupTargetUIDs.parse(model.targets) : nil, rows: model.rows,
-                notice: model.setupNotice, working: model.setupWorking, retrying: false, completed: model.setupCompleted,
+                notice: model.setupNotice, working: model.setupWorking, retrying: false, reading: false, completed: model.setupCompleted,
                 continuing: model.setupStarted, canStart: model.startBlockedReason == nil,
                 startBlockedReason: model.startBlockedReason, canCancel: model.setupWorking && model.setupNotice == .running,
                 canClose: !model.setupWorking, targets: $model.targets, policyAccepted: $model.policyAccepted,
