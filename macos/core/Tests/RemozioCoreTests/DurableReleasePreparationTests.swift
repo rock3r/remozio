@@ -365,6 +365,13 @@ final class DurableReleasePreparationTests: XCTestCase {
             XCTAssertTrue(try destination.preparationCopyExists(name: record.bundleName))
         }
     }
+    func testStoredAncestryLeavesOutTheRootFolder() throws {
+        let destination = try ReleaseDestinationLease.readForServiceRegistration(path: "/usr/bin")
+        defer { destination.close() }
+        let held = try destination.preparationAncestry(), stored = try destination.storedAncestry()
+        XCTAssertEqual(held.count, 3)
+        XCTAssertEqual(stored.map(\.fileID), held.dropFirst().map { UInt64($0.inode) })
+    }
     func testReconciliationRetainsMismatchedAncestryAndTarget() throws {
         try fixture { f in
             let store = try f.store(initialize: true), destination = try f.destination()

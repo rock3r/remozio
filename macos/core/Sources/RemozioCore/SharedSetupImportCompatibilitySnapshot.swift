@@ -29,6 +29,7 @@ struct SharedSetupImportCompatibilitySnapshot: Equatable, Sendable {
         }
     }
     let directories: [ProtectedStorageLease.DirectoryIdentity]
+    let storedDirectories: [UpdateAdmissionLockIdentity]
     let database: ProtectedStorageLease.DirectoryIdentity
     let writer: ProtectedStorageLease.DirectoryIdentity
     let records: [Record]

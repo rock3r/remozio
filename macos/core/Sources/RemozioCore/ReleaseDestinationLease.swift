@@ -150,10 +150,11 @@ public final class ReleaseDestinationLease {
         }
     }
     /// The folder identities to keep in a stored record. macOS can give a volume another device number at each restart,
-    /// so `preparationAncestry` is only for checks inside one running process.
+    /// so `preparationAncestry` is only for checks inside one running process. The first folder `/` is always the running
+    /// system. It is left out, because a macOS update can replace that volume.
     func storedAncestry() throws -> [UpdateAdmissionLockIdentity] {
         try validate()
-        return try nodes.map { try UpdateAdmissionLockIdentity.read(from: $0.fd) }
+        return try nodes.filter { !($0.parent == nil && $0.name == "/") }.map { try UpdateAdmissionLockIdentity.read(from: $0.fd) }
     }
     /// The identity of a bundle in this folder to keep in a stored record.
     func storedCopyIdentity(name: String) throws -> UpdateAdmissionLockIdentity {

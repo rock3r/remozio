@@ -13,6 +13,14 @@ final class ProtectedStorageLease {
         return nodes.filter(\.directory).map { DirectoryIdentity(device: $0.device, inode: $0.inode) }
     }
 
+    /// The folder identities to keep in a stored value. `directoryIdentities` holds device numbers, which macOS can
+    /// change at each restart. The first folder `/` is always the running system, so it is left out.
+    func storedDirectoryIdentities() throws -> [UpdateAdmissionLockIdentity] {
+        try validate()
+        return try nodes.filter { $0.directory && !($0.parent == nil && $0.name == "/") }
+            .map { try UpdateAdmissionLockIdentity.read(from: $0.fd) }
+    }
+
     // Typed setup compares fixed file identities without exposing descriptors or file contents.
     func fileIdentity(name: String) throws -> DirectoryIdentity {
         try validate()
