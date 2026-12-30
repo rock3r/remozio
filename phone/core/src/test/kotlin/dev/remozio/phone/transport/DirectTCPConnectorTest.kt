@@ -1,5 +1,6 @@
 package dev.remozio.phone.transport
 
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -9,202 +10,319 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketAddress
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.KeyManager
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
-import kotlinx.coroutines.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
 import org.junit.Test
-import kotlin.test.*
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class DirectTCPConnectorTest {
-    private val loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
-    private val endpoint = InetSocketAddress(loopback, 12345)
+    private class BlockingSocket(
+        private val blockConnect: Boolean = false,
+        private val blockWrite: Boolean = false,
+    ) : Socket() {
+        val closed = AtomicBoolean(false)
+        val enteredConnect = AtomicBoolean(false)
+        val connectStarted = CompletableDeferred<Unit>()
+        val writeStarted = CompletableDeferred<Unit>()
+        private val closeLatch = CountDownLatch(1)
 
-    @Test fun preservesTheByteStreamWithBoundedReadChunks(): Unit = runBlocking {
-        val payload = ByteArray(65_537) { (it * 31).toByte() }
-        Peer { socket ->
-            assertContentEquals(payload, socket.inputStream.readNBytes(payload.size))
-            socket.outputStream.write(payload)
-        }.use { peer ->
-            val owner = SupervisorJob()
-            val carrier = DirectTCPConnector().connect(CoroutineScope(owner), peer.endpoint, maximumMessageBytes = 127)
+        override fun connect(endpoint: SocketAddress?, timeout: Int) {
+            enteredConnect.set(true)
+            connectStarted.complete(Unit)
+            if (blockConnect) {
+                closeLatch.await(5, TimeUnit.SECONDS)
+                throw IOException("Closed while connecting")
+            }
+        }
+
+        override fun getInputStream(): InputStream = object : InputStream() {
+            override fun read(): Int {
+                closeLatch.await(5, TimeUnit.SECONDS)
+                throw IOException("Closed while reading")
+            }
+        }
+
+        override fun getOutputStream(): OutputStream = object : OutputStream() {
+            override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                if (blockWrite) {
+                    writeStarted.complete(Unit)
+                    closeLatch.await(5, TimeUnit.SECONDS)
+                    throw IOException("Closed while writing")
+                }
+            }
+        }
+
+        override fun close() {
+            closed.set(true)
+            closeLatch.countDown()
+        }
+
+        override fun isClosed(): Boolean = closed.get()
+    }
+
+    @Test fun preservesByteStreamWithBoundedReadChunks(): Unit = runBlocking {
+        ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { listener ->
+            listener.soTimeout = 5_000
+            val payload = ByteArray(65_537) { (it * 37 + 13).toByte() }
+            val peer = async(Dispatchers.IO) {
+                listener.accept().use { socket ->
+                    socket.soTimeout = 5_000
+                    val exact = socket.inputStream.readNBytes(payload.size)
+                    assertContentEquals(payload, exact)
+                    socket.outputStream.write(exact)
+                    socket.outputStream.flush()
+                    socket.shutdownOutput()
+                }
+            }
+            val carrier = DirectTCPConnector().connect(
+                this,
+                InetSocketAddress(listener.inetAddress, listener.localPort),
+                timeoutMillis = 5_000,
+                maximumMessageBytes = 127,
+            )
             try {
-                payload.asList().chunked(127).forEach { carrier.send(it.toByteArray()) }
-                val received = mutableListOf<Byte>()
-                withTimeout(5_000) {
-                    while (true) {
-                        val chunk = carrier.receive() ?: break
-                        assertTrue(chunk.size in 1..127)
-                        received.addAll(chunk.toList())
+                val sender = launch {
+                    var offset = 0
+                    while (offset < payload.size) {
+                        val end = minOf(offset + 127, payload.size)
+                        carrier.send(payload.copyOfRange(offset, end))
+                        offset = end
                     }
                 }
+                val received = ByteArrayOutputStream()
+                while (true) {
+                    val chunk = carrier.receive() ?: break
+                    assertTrue(chunk.size in 1..127)
+                    received.write(chunk)
+                }
+                sender.join()
                 assertContentEquals(payload, received.toByteArray())
-                peer.finished.await()
-            } finally { carrier.close(); withTimeout(5_000) { carrier.awaitClosed() }; owner.cancel() }
+            } finally {
+                carrier.close()
+                carrier.awaitClosed()
+            }
+            withTimeout(5_000) { peer.await() }
         }
     }
 
-    @Test fun parentCancellationClosesAnIdleSocketAndRejectsFurtherIo(): Unit = runBlocking {
-        Peer { assertEquals(-1, it.inputStream.read()) }.use { peer ->
-            val owner = SupervisorJob()
-            val carrier = DirectTCPConnector().connect(CoroutineScope(owner), peer.endpoint)
-            owner.cancel()
-            withTimeout(5_000) { carrier.awaitClosed(); owner.join(); peer.finished.await() }
+    @Test fun parentCancellationClosesIdleSocketAndRejectsFurtherIo(): Unit = runBlocking {
+        ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { listener ->
+            listener.soTimeout = 5_000
+            val peerSawEof = async(Dispatchers.IO) {
+                listener.accept().use { socket ->
+                    socket.soTimeout = 5_000
+                    socket.inputStream.read()
+                }
+            }
+            val parent = SupervisorJob()
+            val carrier = DirectTCPConnector().connect(
+                CoroutineScope(parent),
+                InetSocketAddress(listener.inetAddress, listener.localPort),
+            )
+            parent.cancelAndJoin()
+            withTimeout(5_000) { carrier.awaitClosed() }
+            assertEquals(-1, withTimeout(5_000) { peerSawEof.await() })
             assertFailsWith<IOException> { carrier.receive() }
             assertFailsWith<IOException> { carrier.send(byteArrayOf(1)) }
         }
     }
 
     @Test fun cancellingAReceiveClosesTheConnection(): Unit = runBlocking {
-        Peer { assertEquals(-1, it.inputStream.read()) }.use { peer ->
-            val owner = SupervisorJob()
-            val carrier = DirectTCPConnector().connect(CoroutineScope(owner), peer.endpoint)
-            try {
-                val read = launch(start = CoroutineStart.UNDISPATCHED) { carrier.receive() }
-                read.cancelAndJoin()
-                withTimeout(5_000) { carrier.awaitClosed(); peer.finished.await() }
-            } finally { carrier.close(); owner.cancel() }
-        }
-    }
-
-    @Test fun stalledConnectIsReleasedByDeadlineCallerAndParentCancellation(): Unit = runBlocking {
-        for (mode in 0..2) {
-            val socket = BlockingSocket(blockConnect = true)
-            val owner = SupervisorJob()
-            val attempt = async {
-                runCatching { DirectTCPConnector { socket }.connect(CoroutineScope(owner), endpoint, timeoutMillis = if (mode == 0) 1_000 else 5_000) }
+        ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { listener ->
+            listener.soTimeout = 5_000
+            val peerSawEof = async(Dispatchers.IO) {
+                listener.accept().use { socket ->
+                    socket.soTimeout = 5_000
+                    socket.inputStream.read()
+                }
             }
-            try {
-                withTimeout(5_000) { socket.entered.await() }
-                if (mode == 1) attempt.cancel()
-                if (mode == 2) owner.cancel()
-                withTimeout(5_000) { attempt.join() }
-                if (mode == 0) assertIs<IOException>(attempt.await().exceptionOrNull())
-                assertTrue(socket.wasClosed)
-            } finally { attempt.cancel(); owner.cancel(); withTimeout(5_000) { owner.join() } }
+            val carrier = DirectTCPConnector().connect(
+                this,
+                InetSocketAddress(listener.inetAddress, listener.localPort),
+            )
+            val receiveJob = launch(start = CoroutineStart.UNDISPATCHED) { carrier.receive() }
+            receiveJob.cancelAndJoin()
+            withTimeout(5_000) { carrier.awaitClosed() }
+            assertEquals(-1, withTimeout(5_000) { peerSawEof.await() })
         }
     }
 
-    @Test fun parentCancellationBeforeSetupStartsStillReleasesTheSocket(): Unit = runBlocking {
-        val owner = SupervisorJob()
-        val socket = BlockingSocket(blockConnect = true)
-        val connector = DirectTCPConnector { owner.cancel(); socket }
-        withTimeout(5_000) {
-            assertFailsWith<CancellationException> { connector.connect(CoroutineScope(owner), endpoint) }
-            owner.join()
+    @Test fun stalledConnectReleasedByDeadlineCallerCancellationAndParentCancellation(): Unit = runBlocking {
+        val address = InetSocketAddress(InetAddress.getLoopbackAddress(), 9)
+        // Mode 0: tight deadline.
+        run {
+            val socket = BlockingSocket(blockConnect = true)
+            assertFailsWith<IOException> {
+                DirectTCPConnector { socket }.connect(this, address, timeoutMillis = 50)
+            }
+            assertTrue(socket.closed.get())
         }
-        assertTrue(socket.wasClosed)
-        assertFalse(socket.entered.isCompleted)
+        // Mode 1: caller cancellation.
+        run {
+            val socket = BlockingSocket(blockConnect = true)
+            val attempt = async { DirectTCPConnector { socket }.connect(this@runBlocking, address, timeoutMillis = 5_000) }
+            withTimeout(5_000) { socket.connectStarted.await() }
+            attempt.cancelAndJoin()
+            assertTrue(socket.closed.get())
+        }
+        // Mode 2: parent cancellation.
+        run {
+            val socket = BlockingSocket(blockConnect = true)
+            val parent = SupervisorJob()
+            val attempt = async {
+                kotlin.runCatching {
+                    DirectTCPConnector { socket }.connect(CoroutineScope(parent), address, timeoutMillis = 5_000)
+                }
+            }
+            withTimeout(5_000) { socket.connectStarted.await() }
+            parent.cancelAndJoin()
+            val failure = attempt.await().exceptionOrNull()
+            assertTrue(failure is CancellationException || failure is IOException, "Unexpected failure: $failure")
+            assertTrue(socket.closed.get())
+        }
+    }
+
+    @Test fun parentCancellationBeforeSetupStartsStillReleasesSocket(): Unit = runBlocking {
+        val address = InetSocketAddress(InetAddress.getLoopbackAddress(), 9)
+        val parent = SupervisorJob()
+        val socket = BlockingSocket(blockConnect = true)
+        assertFailsWith<CancellationException> {
+            DirectTCPConnector {
+                parent.cancel()
+                socket
+            }.connect(CoroutineScope(parent), address, timeoutMillis = 5_000)
+        }
+        assertTrue(socket.closed.get())
+        assertFalse(socket.enteredConnect.get())
     }
 
     @Test fun cancellationReleasesABlockedNativeWrite(): Unit = runBlocking {
-        val socket = BlockingSocket(blockConnect = false)
-        val owner = SupervisorJob()
-        val carrier = DirectTCPConnector { socket }.connect(CoroutineScope(owner), endpoint)
+        val address = InetSocketAddress(InetAddress.getLoopbackAddress(), 9)
+        val socket = BlockingSocket(blockConnect = false, blockWrite = true)
+        val carrier = DirectTCPConnector { socket }.connect(this, address, timeoutMillis = 5_000)
+        val writeJob = launch { carrier.send(ByteArray(32_768) { 7 }) }
+        withTimeout(5_000) { socket.writeStarted.await() }
+        writeJob.cancelAndJoin()
+        withTimeout(5_000) { carrier.awaitClosed() }
+        assertTrue(socket.closed.get())
+    }
+
+    @Test fun rejectsInvalidAddressesLimitsAndCancelledParentBeforeOpeningSocket(): Unit = runBlocking {
+        val factoryCalls = AtomicInteger(0)
+        val connector = DirectTCPConnector {
+            factoryCalls.incrementAndGet()
+            Socket()
+        }
+        val loopback = InetSocketAddress(InetAddress.getLoopbackAddress(), 8080)
+        assertFailsWith<IllegalArgumentException> {
+            connector.connect(this, InetSocketAddress.createUnresolved("invalid.local", 8080))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            connector.connect(this, InetSocketAddress("0.0.0.0", 8080))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            connector.connect(this, InetSocketAddress("224.0.0.1", 8080))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            connector.connect(this, loopback, maximumMessageBytes = 32_769)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            connector.connect(this, loopback, queueCapacity = 65)
+        }
+        val cancelled = SupervisorJob().apply { cancel() }
+        assertFailsWith<CancellationException> {
+            connector.connect(CoroutineScope(cancelled), loopback)
+        }
+        assertEquals(0, factoryCalls.get())
+    }
+
+    @Test fun pinnedTlsAuthenticatesDirectPeerAndRejectsWrongPin(): Unit = runBlocking {
+        val server = serverCertificates.sslContext().serverSocketFactory
+            .createServerSocket(0, 2, InetAddress.getLoopbackAddress()) as SSLServerSocket
+        server.soTimeout = 5_000
+        server.needClientAuth = true
+        server.enabledProtocols = arrayOf("TLSv1.3")
+        server.sslParameters = server.sslParameters.apply { applicationProtocols = arrayOf("remozio/1") }
         try {
-            val write = launch { carrier.send(ByteArray(32_768)) }
-            withTimeout(5_000) { socket.entered.await() }
-            write.cancelAndJoin()
-            withTimeout(5_000) { carrier.awaitClosed() }
-            assertTrue(socket.wasClosed)
-        } finally { carrier.close(); owner.cancel() }
-    }
-
-    @Test fun rejectsUnresolvedWildcardMulticastAndInvalidLimitsBeforeOpeningASocket(): Unit = runBlocking {
-        val owner = SupervisorJob()
-        var creations = 0
-        val connector = DirectTCPConnector { creations++; Socket() }
-        try {
-            for (address in listOf(InetSocketAddress.createUnresolved("unresolved.invalid", 12345),
-                InetSocketAddress(12345), InetSocketAddress(InetAddress.getByAddress(byteArrayOf(224.toByte(), 0, 0, 1)), 12345))) {
-                assertFailsWith<IllegalArgumentException> { connector.connect(CoroutineScope(owner), address) }
+            // (a) Matching server public key pin.
+            val peerAccepted = async(Dispatchers.IO) {
+                (server.accept() as SSLSocket).use { socket ->
+                    socket.soTimeout = 5_000
+                    socket.startHandshake()
+                    assertEquals("remozio/1", socket.applicationProtocol)
+                    val got = socket.inputStream.readNBytes(3)
+                    assertContentEquals(byteArrayOf(10, 20, 30), got)
+                    socket.outputStream.write(byteArrayOf(40, 50))
+                    socket.outputStream.flush()
+                    runCatching { socket.inputStream.read() }
+                }
             }
-            assertFailsWith<IllegalArgumentException> { connector.connect(CoroutineScope(owner), endpoint, maximumMessageBytes = 32769) }
-            assertFailsWith<IllegalArgumentException> { connector.connect(CoroutineScope(owner), endpoint, queueCapacity = 65) }
-            owner.cancel()
-            assertFailsWith<CancellationException> { connector.connect(CoroutineScope(owner), endpoint) }
-            assertEquals(0, creations)
-        } finally { owner.cancel() }
-    }
+            val address = InetSocketAddress(server.inetAddress, server.localPort)
+            val goodCarrier = DirectTCPConnector().connect(this, address)
+            val goodEngine = PinnedTLSClient(phoneKeys, macCert.keyPair.public.encoded, "remozio/1", 1_048_576)
+            val goodSession = TLSRecordSession(this, goodEngine, goodCarrier)
+            try {
+                withTimeout(5_000) { goodSession.awaitOpen() }
+                goodSession.send(byteArrayOf(10, 20, 30))
+                assertContentEquals(byteArrayOf(40, 50), withTimeout(5_000) { goodSession.receive() })
+            } finally {
+                goodSession.closeAndJoin()
+            }
+            withTimeout(5_000) { peerAccepted.await() }
 
-    @Test fun pinnedTlsAuthenticatesTheDirectPeerAndRejectsTheWrongPin(): Unit = runBlocking {
-        val serverCert = HeldCertificate.Builder().commonName("synthetic-mac").ecdsa256().build()
-        val phoneCert = HeldCertificate.Builder().commonName("synthetic-phone").ecdsa256().build()
-        val serverKeys = HandshakeCertificates.Builder().heldCertificate(serverCert).addTrustedCertificate(phoneCert.certificate).build()
-        val phoneKeys = HandshakeCertificates.Builder().heldCertificate(phoneCert).build()
-        for (wrongPin in listOf(false, true)) {
-            val listener = serverKeys.sslContext().serverSocketFactory.createServerSocket(0, 1, loopback) as SSLServerSocket
-            listener.needClientAuth = true
-            listener.enabledProtocols = arrayOf("TLSv1.3")
-            listener.sslParameters = listener.sslParameters.apply { applicationProtocols = arrayOf("remozio/1") }
-            Peer(listener) { socket ->
-                try {
-                    (socket as SSLSocket).startHandshake()
-                    if (!wrongPin) {
-                        assertEquals("remozio/1", socket.applicationProtocol)
-                        assertContentEquals(byteArrayOf(10, 20, 30), socket.inputStream.readNBytes(3))
-                        socket.outputStream.write(byteArrayOf(40, 50))
+            // (b) Wrong pin (phone's own key).
+            val peerRejected = async(Dispatchers.IO) {
+                runCatching {
+                    (server.accept() as SSLSocket).use { socket ->
+                        socket.soTimeout = 5_000
+                        socket.startHandshake()
                     }
-                } catch (failure: IOException) { if (!wrongPin) throw failure }
-            }.use { peer ->
-                val owner = SupervisorJob()
-                val carrier = DirectTCPConnector().connect(CoroutineScope(owner), peer.endpoint)
-                val pin = if (wrongPin) phoneCert.certificate.publicKey.encoded else serverCert.certificate.publicKey.encoded
-                val engine = PinnedTLSClient(arrayOf(phoneKeys.keyManager), pin, "remozio/1", 1_048_576)
-                val session = TLSRecordSession(CoroutineScope(owner), engine, carrier)
-                try {
-                    withTimeout(5_000) {
-                        if (wrongPin) assertFailsWith<IOException> { session.awaitOpen() }
-                        else {
-                            session.awaitOpen()
-                            session.send(byteArrayOf(10, 20, 30))
-                            val received = mutableListOf<Byte>()
-                            while (received.size < 2) received.addAll(assertNotNull(session.receive()).toList())
-                            assertContentEquals(byteArrayOf(40, 50), received.toByteArray())
-                        }
-                        peer.finished.await()
-                    }
-                } finally { withTimeout(5_000) { session.closeAndJoin() }; owner.cancel() }
+                }
             }
+            val badCarrier = DirectTCPConnector().connect(this, address)
+            val badEngine = PinnedTLSClient(phoneKeys, phoneCert.keyPair.public.encoded, "remozio/1", 1_048_576)
+            val badSession = TLSRecordSession(this, badEngine, badCarrier)
+            try {
+                assertFailsWith<IOException> { withTimeout(5_000) { badSession.awaitOpen() } }
+            } finally {
+                badSession.closeAndJoin()
+            }
+            withTimeout(5_000) { peerRejected.await() }
+        } finally {
+            server.close()
         }
     }
 
-    private class BlockingSocket(private val blockConnect: Boolean) : Socket() {
-        val entered = CompletableDeferred<Unit>()
-        private val released = CountDownLatch(1)
-        @Volatile var wasClosed = false
-        private fun block(): Nothing {
-            entered.complete(Unit)
-            check(released.await(7, TimeUnit.SECONDS))
-            throw IOException("synthetic closed socket")
-        }
-        override fun connect(endpoint: SocketAddress?, timeout: Int) { if (blockConnect) block() }
-        override fun getInputStream() = object : InputStream() {
-            override fun read(): Int { check(released.await(7, TimeUnit.SECONDS)); throw IOException("synthetic closed socket") }
-        }
-        override fun getOutputStream() = object : OutputStream() { override fun write(value: Int) { block() } }
-        override fun close() { wasClosed = true; released.countDown() }
-    }
-
-    private class Peer(val listener: ServerSocket = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")), action: (Socket) -> Unit) : AutoCloseable {
-        val endpoint = InetSocketAddress(listener.inetAddress, listener.localPort)
-        val finished = CompletableDeferred<Unit>()
-        @Volatile private var accepted: Socket? = null
-        private val executor = Executors.newSingleThreadExecutor()
-        init {
-            executor.submit {
-                try {
-                    listener.accept().use { socket -> accepted = socket; socket.soTimeout = 6_000; action(socket) }
-                    finished.complete(Unit)
-                } catch (failure: Throwable) { finished.completeExceptionally(failure) }
-            }
-        }
-        override fun close() {
-            listener.close(); accepted?.close(); executor.shutdownNow()
-            check(executor.awaitTermination(7, TimeUnit.SECONDS))
-        }
+    companion object {
+        private val phoneCert = HeldCertificate.Builder().ecdsa256().commonName("direct-phone").build()
+        private val macCert = HeldCertificate.Builder().ecdsa256().commonName("direct-mac").build()
+        private val phoneKeys: Array<KeyManager> =
+            arrayOf(HandshakeCertificates.Builder().heldCertificate(phoneCert).build().keyManager)
+        private val serverCertificates = HandshakeCertificates.Builder()
+            .heldCertificate(macCert)
+            .addTrustedCertificate(phoneCert.certificate)
+            .build()
     }
 }

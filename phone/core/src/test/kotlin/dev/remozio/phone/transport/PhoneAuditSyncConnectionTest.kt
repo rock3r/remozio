@@ -1,406 +1,780 @@
 package dev.remozio.phone.transport
 
-import dev.remozio.phone.audit.*
-import dev.remozio.phone.enrollment.*
+import dev.remozio.phone.audit.AuditArchiveCipher
+import dev.remozio.phone.audit.AuditCacheBinding
+import dev.remozio.phone.audit.AuditEvidenceLimits
+import dev.remozio.phone.audit.AuditExchange
+import dev.remozio.phone.audit.AuditHistoryQuery
+import dev.remozio.phone.audit.AuditPageLimits
+import dev.remozio.phone.audit.AuditPageQuery
+import dev.remozio.phone.audit.AuditQuery
+import dev.remozio.phone.audit.AuditRoundLimits
+import dev.remozio.phone.audit.AuditSyncFailure
+import dev.remozio.phone.audit.AuditSyncPhase
+import dev.remozio.phone.audit.AuditSyncSession
+import dev.remozio.phone.audit.EncryptedAuditCache
+import dev.remozio.phone.audit.PhoneAuditSyncConnection
+import dev.remozio.phone.enrollment.EnrollmentKeyReference
+import dev.remozio.phone.enrollment.EnrollmentKeyRole
+import dev.remozio.phone.enrollment.EnrollmentPhase
+import dev.remozio.phone.enrollment.PhoneEnrollment
+import dev.remozio.phone.enrollment.StoredPhoneEnrollment
 import dev.remozio.phone.requests.ElapsedInstant
-import dev.remozio.protocol.*
-import java.io.ByteArrayOutputStream
+import dev.remozio.protocol.AuditAuthentication
+import dev.remozio.protocol.AuditBatchSigningInput
+import dev.remozio.protocol.AuditCategory
+import dev.remozio.protocol.AuditEventKind
+import dev.remozio.protocol.AuditEventMetadata
+import dev.remozio.protocol.AuditHistoryDisposition
+import dev.remozio.protocol.AuditHistoryStatusSigningInput
+import dev.remozio.protocol.AuditOutcome
+import dev.remozio.protocol.AuditReason
+import dev.remozio.protocol.CborLimits
+import dev.remozio.protocol.CborValue
+import dev.remozio.protocol.DeterministicCbor
 import java.io.IOException
-import java.nio.ByteBuffer
 import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 import javax.crypto.KeyGenerator
-import kotlinx.coroutines.*
-import kotlinx.coroutines.test.*
-import kotlin.test.*
+import javax.crypto.SecretKey
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import org.junit.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class PhoneAuditSyncConnectionTest {
-    private fun id(n: Int) = ByteArray(16) { n.toByte() }
-    private fun key() = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
-    private fun sign(key: KeyPair, bytes: ByteArray): ByteArray = Signature.getInstance("SHA256withECDSAinP1363Format").run {
-        initSign(key.private); update(bytes); sign()
-    }
-    private val bound = CborLimits(65536, 8, 2048)
-    private fun fields(vararg values: Pair<ULong, CborValue>) = DeterministicCbor.encode(CborValue.Fields(mapOf(*values)), bound)
-    private fun number(n: ULong) = CborValue.Unsigned(n)
-    private fun bytes(n: Int) = CborValue.Bytes(id(n))
-    private class Storage : AuditCiphertextStorage {
-        var writes = 0; var closed = false; var failWrite = false; var failClose = false
+    private class Storage : dev.remozio.phone.audit.AuditCiphertextStorage {
+        var writes = 0
+        var closed = false
+        var failWrite = false
+        var failClose = false
         var ciphertext: ByteArray? = null
         override fun read(maximumBytes: Int): ByteArray? = ciphertext?.copyOf()
         override fun replace(ciphertext: ByteArray) {
-            check(!closed); writes++
+            check(!closed)
+            writes++
             if (failWrite) throw IOException("Synthetic storage refusal")
             this.ciphertext = ciphertext.copyOf()
         }
-        override fun close() { if (failClose) throw IOException("Synthetic close failure"); closed = true }
+        override fun close() {
+            if (failClose) throw IOException("Synthetic close failure")
+            closed = true
+        }
     }
-    private inner class Fixture(phone: Int = 3, val budget: Int = 20) : AutoCloseable {
-        val root = key(); private val decision = key(); private val biometric = key()
-        var now = 100uL; var clockEpoch = 1L; var current = true
-        val peers = mutableListOf<Peer>()
-        fun clock() = ElapsedInstant(clockEpoch, now)
-        private fun local(role: EnrollmentKeyRole, pair: KeyPair) = EnrollmentKeyReference(role, id(role.ordinal + 10),
-            "remozio.${role.aliasPart}.v1.${"%032x".format(role.ordinal + 10)}",
-            if (role == EnrollmentKeyRole.TRANSPORT) pair.public.encoded else pair.public.encoded.takeLast(65).toByteArray())
-        val record = StoredPhoneEnrollment(PhoneEnrollment(id(1), id(20), id(21), id(phone), id(4), "Synthetic audit host",
-            root.public.encoded.takeLast(65).toByteArray(), key().public.encoded,
-            local(EnrollmentKeyRole.TRANSPORT, key()), local(EnrollmentKeyRole.DECISION, decision), local(EnrollmentKeyRole.BIOMETRIC, biometric),
-            ByteArray(32) { 5 }, null), EnrollmentPhase.ACTIVE)
-        val scope = ChannelScope(id(20), id(21), id(phone), id(4))
+
+    private class FakePeer(
+        private val reply: suspend (AuditQuery) -> PhoneAuditResult,
+    ) : AuditExchange {
+        var queries = 0
+        var closes = 0
+        var joins = 0
+        var failJoin = false
+        val waiting = CompletableDeferred<Unit>()
+        val joining = CompletableDeferred<Unit>()
+        var joinGate: CompletableDeferred<Unit>? = null
+
+        override suspend fun exchange(query: AuditQuery): PhoneAuditResult {
+            queries++
+            waiting.complete(Unit)
+            return reply(query)
+        }
+
+        override fun close() {
+            closes++
+        }
+
+        override suspend fun closeAndJoin() {
+            joins++
+            joining.complete(Unit)
+            joinGate?.await()
+            if (failJoin) throw IOException("Synthetic wire cleanup failure")
+        }
+    }
+
+    private class Fixture(phone: Int = 3) {
+        var now = 100uL
+        fun clock() = ElapsedInstant(1L, now)
+        val record = enrollment(phone)
         val storage = Storage()
-        val cache = EncryptedAuditCache.open(storage,
-            AuditArchiveCipher(KeyGenerator.getInstance("AES").apply { init(256) }.generateKey(), bound.maxBytes),
+        val cache = EncryptedAuditCache.open(
+            storage,
+            AuditArchiveCipher(aesKey, bound.maxBytes),
             AuditCacheBinding(id(20), id(21), record.enrollment.authorityPublicKey.copyBytes()),
-            AuditPageLimits(bound, bound, bound, 8, bound, bound), AuditEvidenceLimits(100, 1_000_000, 100, 20), bound)
-        val session = AuditSyncSession(cache, budget, 1000u, ::clock)
-        fun query() = assertNotNull(session.next())
-        private fun descriptor() = fields(0uL to number(1u), 1uL to bytes(20), 2uL to bytes(21), 3uL to bytes(30),
-            4uL to number(7u), 5uL to number(1u), 6uL to CborValue.Null, 7uL to CborValue.Null, 8uL to CborValue.Null)
-        fun body(query: PhoneAuditFrame, nonce: ByteArray = query.queryNonce.copyBytes(), mac: Int = 20): ByteArray = when (query) {
-            is PhoneAuditFrame.HistoryQuery -> {
-                val available = query.requestedEpoch?.copyBytes()?.contentEquals(id(30)) == true
+            AuditPageLimits(bound, bound, bound, 8, bound, bound),
+            AuditEvidenceLimits(100, 1_000_000, 100, 20),
+            bound,
+        )
+        val session = AuditSyncSession(cache, 20, 1_000u, ::clock)
+
+        fun unverified(
+            query: AuditQuery,
+            signer: KeyPair = rootKey,
+            targetRecord: StoredPhoneEnrollment = record,
+        ): PhoneAuditResult.Unverified {
+            val body = body(query)
+            val input = when (query) {
+                is AuditHistoryQuery -> AuditHistoryStatusSigningInput.make(1u, body, bound, bound)
+                is AuditPageQuery -> AuditBatchSigningInput.make(1u, body, bound, bound)
+            }
+            val sig = sign(signer, input)
+            return PhoneAuditResult.Unverified(query, targetRecord, CborValue.Bytes(body), CborValue.Bytes(sig))
+        }
+
+        private fun descriptor() = fields(
+            0uL to number(1u), 1uL to bytes(20), 2uL to bytes(21), 3uL to bytes(30),
+            4uL to number(7u), 5uL to number(1u), 6uL to CborValue.Null, 7uL to CborValue.Null, 8uL to CborValue.Null,
+        )
+
+        private fun body(query: AuditQuery): ByteArray = when (query) {
+            is AuditHistoryQuery -> {
+                val available = query.requestedEpoch?.contentEquals(id(30)) == true
                 val disposition = when {
                     query.requestedEpoch == null -> AuditHistoryDisposition.DISCOVERY
                     !available -> AuditHistoryDisposition.UNAVAILABLE
                     checkNotNull(query.requestedAfter) > 1u -> AuditHistoryDisposition.CURSOR_AHEAD
                     else -> AuditHistoryDisposition.AVAILABLE
                 }
-                fields(0uL to number(1u), 1uL to bytes(mac), 2uL to bytes(21), 3uL to CborValue.Bytes(nonce),
-                    4uL to (query.requestedEpoch ?: CborValue.Null), 5uL to (query.requestedAfter?.let(::number) ?: CborValue.Null),
-                    6uL to number(disposition.tag), 7uL to CborValue.Bytes(descriptor()), 8uL to number(0u), 9uL to number(1u),
+                fields(
+                    0uL to number(1u), 1uL to bytes(20), 2uL to bytes(21), 3uL to CborValue.Bytes(query.queryNonce),
+                    4uL to (query.requestedEpoch?.let { CborValue.Bytes(it) } ?: CborValue.Null),
+                    5uL to (query.requestedAfter?.let(::number) ?: CborValue.Null),
+                    6uL to number(disposition.tag), 7uL to CborValue.Bytes(descriptor()),
+                    8uL to number(0u), 9uL to number(1u),
                     10uL to (if (available) CborValue.Bytes(descriptor()) else CborValue.Null),
-                    11uL to (if (available) number(0u) else CborValue.Null), 12uL to (if (available) number(1u) else CborValue.Null))
+                    11uL to (if (available) number(0u) else CborValue.Null),
+                    12uL to (if (available) number(1u) else CborValue.Null),
+                )
             }
-            is PhoneAuditFrame.PageQuery -> {
-                val record = AuditEventMetadata(id(31), id(mac), id(21), id(30), 1u, id(32), null, null,
-                    AuditEventKind.REQUEST_CREATED, AuditCategory.COMMAND, null, null, AuditAuthentication.SYSTEM,
-                    AuditOutcome.ACCEPTED, AuditReason.NONE, null, null).encode(bound)
-                fields(0uL to number(1u), 1uL to bytes(mac), 2uL to bytes(21), 3uL to query.journalEpoch,
-                    4uL to number(query.epochCreationGeneration), 5uL to number(query.requestedAfter), 6uL to number(0u),
-                    7uL to number(1u), 8uL to CborValue.Bytes(nonce), 9uL to CborValue.ArrayValue(listOf(CborValue.Bytes(record))))
+            is AuditPageQuery -> {
+                val event = AuditEventMetadata(
+                    id(31), id(20), id(21), id(30), 1u, id(32), null, null,
+                    AuditEventKind.REQUEST_CREATED, AuditCategory.COMMAND, null, null,
+                    AuditAuthentication.SYSTEM, AuditOutcome.ACCEPTED, AuditReason.NONE, null, null,
+                ).encode(bound)
+                fields(
+                    0uL to number(1u), 1uL to bytes(20), 2uL to bytes(21), 3uL to CborValue.Bytes(query.journalEpoch),
+                    4uL to number(query.epochCreationGeneration), 5uL to number(query.requestedAfter),
+                    6uL to number(0u), 7uL to number(1u), 8uL to CborValue.Bytes(query.queryNonce),
+                    9uL to CborValue.ArrayValue(listOf(CborValue.Bytes(event))),
+                )
             }
-            else -> error("Not an audit query")
-        }
-        fun reply(query: PhoneAuditFrame, body: ByteArray = body(query), signer: KeyPair = root,
-                  nonce: ByteArray = query.queryNonce.copyBytes()): ByteArray {
-            val input = when (query) {
-                is PhoneAuditFrame.HistoryQuery -> AuditHistoryStatusSigningInput.make(1u, body, bound, bound)
-                is PhoneAuditFrame.PageQuery -> AuditBatchSigningInput.make(1u, body, bound, bound)
-                else -> error("Not an audit query")
-            }
-            val signature = sign(signer, input)
-            return when (query) {
-                is PhoneAuditFrame.HistoryQuery -> PhoneAuditFrame.HistoryResponse(nonce, body, signature).encode()
-                else -> PhoneAuditFrame.PageResponse(nonce, body, signature).encode()
-            }
-        }
-        override fun close() = session.close()
-    }
-    private fun frame(bytes: ByteArray) = ByteBuffer.allocate(bytes.size + 4).putInt(bytes.size).put(bytes).array()
-    private inner class Peer(val fixture: Fixture, requests: List<ChannelRequestCapability> = emptyList(),
-                             auditVersions: Set<ULong> = setOf(1u), private val reply: (PhoneAuditFrame) -> ByteArray?) : ApprovalByteStream {
-        val owner = ChannelNegotiation(ChannelOffer(ChannelRole.MAC, fixture.scope, ByteArray(32) { 12 }, setOf(1u), requests, auditVersions), 1u)
-        private val offer = owner.offer()
-        private val output = ByteArrayOutputStream()
-        private val input = ArrayDeque<ByteArray>()
-        val waiting = CompletableDeferred<Unit>(); val joining = CompletableDeferred<Unit>()
-        var joinGate: CompletableDeferred<Unit>? = null
-        var phase = 0; var queries = 0; var closes = 0; var joins = 0
-        override suspend fun awaitOpen() = Unit
-        override suspend fun send(bytes: ByteArray) {
-            output.write(bytes); val all = output.toByteArray()
-            if (all.size < 4) return
-            val count = ByteBuffer.wrap(all).int
-            if (all.size < count + 4) return
-            check(all.size == count + 4); output.reset()
-            val body = all.copyOfRange(4, all.size)
-            when (phase++) {
-                0 -> { owner.receiveOffer(body); input.add(frame(offer)) }
-                1 -> { owner.receiveConfirmation(body); input.add(frame(owner.confirmation())) }
-                else -> {
-                    val envelope = SessionEnvelope.decode(body, PhoneAuditFrame.MAXIMUM_BYTES)
-                    assertEquals(owner.confirmed().sessionID, envelope.sessionID); assertEquals(0uL, envelope.sequence)
-                    val request = PhoneAuditFrame.decode(envelope.payload.copyBytes()); queries++
-                    reply(request)?.let { input.add(frame(SessionEnvelope(envelope.sessionID.copyBytes(), 0u, it).encode(PhoneAuditFrame.MAXIMUM_BYTES))) }
-                }
-            }
-        }
-        override suspend fun receive(): ByteArray {
-            if (input.isNotEmpty()) return input.removeFirst()
-            waiting.complete(Unit); awaitCancellation()
-        }
-        override fun close() { closes++; owner.close() }
-        override suspend fun awaitClosed() { joins++; joining.complete(Unit); joinGate?.await() }
-    }
-    private suspend fun connect(peer: Peer, purpose: EnrolledChannelPurpose = EnrolledChannelPurpose.AUDIT,
-                                maximum: Int = PhoneAuditFrame.MAXIMUM_BYTES, requests: List<ChannelRequestCapability> = emptyList(),
-                                auditVersions: Set<ULong> = setOf(1u)) =
-        NegotiatedTLSChannel.connect(peer, peer.fixture.scope, requests, auditVersions, maximum, purpose = purpose)
-    private suspend fun bind(f: Fixture, peer: Peer, timeout: Long = 5000, maximum: Int = PhoneAuditFrame.MAXIMUM_BYTES) =
-        PhoneAuditChannel.bind(f.record, connect(peer, maximum = maximum), f::clock, timeout)
-
-    private class Wire(private val channel: PhoneAuditChannel,
-                       private val afterReply: suspend () -> Unit = {},
-                       private val cleanup: suspend () -> Unit = {}) : AuditExchange {
-        override suspend fun exchange(query: AuditQuery) = channel.exchange(query).also { afterReply() }
-        override fun close() = channel.close()
-        override suspend fun closeAndJoin() { channel.closeAndJoin(); cleanup() }
-    }
-    private suspend fun Fixture.wire(reply: (PhoneAuditFrame) -> ByteArray? = { this.reply(it) },
-                                     afterReply: suspend () -> Unit = {}, cleanup: suspend () -> Unit = {}): AuditExchange {
-        val peer = Peer(this, reply = reply).also(peers::add)
-        return Wire(bind(this, peer), afterReply, cleanup)
-    }
-    private fun connection(f: Fixture, timeout: Long = 5000,
-                           gate: suspend ((StoredPhoneEnrollment) -> Unit) -> Boolean = { action ->
-                               if (f.current) { action(f.record); true } else false
-                           },
-                           open: suspend (CoroutineScope, StoredPhoneEnrollment) -> AuditExchange = { _, _ -> f.wire() },
-                           limits: () -> AuditRoundLimits = { AuditRoundLimits(f.budget, timeout) },
-                           observeLimits: (AuditRoundLimits) -> Unit = {}) =
-        PhoneAuditSyncConnection(f.record, f.session, { scope, record, selected -> observeLimits(selected); open(scope, record) },
-            gate, limits, Dispatchers.Unconfined)
-
-    @Test fun settingsAreCapturedOnceAndSharedByEveryQueryUntilTheNextRound() = runTest {
-        Fixture().use { f ->
-            var selected = AuditRoundLimits(20, 1000); val original = selected
-            var reads = 0; val observed = mutableListOf<AuditRoundLimits>()
-            val next = AuditRoundLimits(1, 5000)
-            val owner = connection(f, limits = { reads++; selected }, observeLimits = observed::add,
-                open = { _, _ -> f.wire(afterReply = { selected = next }) })
-            assertTrue(owner.refresh()); assertEquals(1, reads); assertEquals(2, observed.size)
-            assertTrue(observed.all { it === original }); assertEquals(AuditSyncPhase.COMPLETE, owner.state.value.phase)
-            val retained = owner.state.value.history.proofs.map { Triple(it.kind, it.canonicalBody, it.signature) }
-            assertTrue(owner.refresh()); assertEquals(2, reads); assertSame(next, observed.last())
-            assertEquals(retained, owner.state.value.history.proofs.take(retained.size).map { Triple(it.kind, it.canonicalBody, it.signature) }); assertFalse(f.storage.closed)
-            owner.closeAndJoin()
         }
     }
 
-    @Test fun explicitContinuationUsesNewLimitsWithoutDroppingPausedEvidenceOrReopeningTheCache() = runTest {
-        Fixture(budget = 1).use { f ->
-            var selected = AuditRoundLimits(1, 1000); val observed = mutableListOf<AuditRoundLimits>()
-            val owner = connection(f, limits = { selected }, observeLimits = observed::add)
-            assertTrue(owner.refresh()); assertEquals(AuditSyncPhase.PAUSED, owner.state.value.phase)
-            val retained = owner.state.value.history.proofs.single()
-            selected = AuditRoundLimits(2, 5000)
-            assertTrue(owner.resume()); assertEquals(AuditSyncPhase.COMPLETE, owner.state.value.phase)
-            assertEquals(listOf(1000L, 5000L), observed.map { it.timeoutMillis })
-            assertEquals(listOf(1, 2), observed.map { it.responseBudget })
-            assertEquals(retained.canonicalBody, owner.state.value.history.proofs.first().canonicalBody)
-            assertEquals(retained.signature, owner.state.value.history.proofs.first().signature); assertFalse(f.storage.closed)
-            assertEquals(2, f.storage.writes); owner.closeAndJoin()
-        }
+    @Test fun settingsCapturedOnceAndSharedByEveryQueryUntilNextRound() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val f = Fixture()
+        var currentLimits = AuditRoundLimits(2, 1_000)
+        val observed = mutableListOf<AuditRoundLimits>()
+        val connection = PhoneAuditSyncConnection(
+            record = f.record,
+            session = f.session,
+            open = { _, _, limits ->
+                observed += limits
+                if (observed.size == 1) currentLimits = AuditRoundLimits(4, 9_000)
+                FakePeer { q -> f.unverified(q) }
+            },
+            withCurrent = { action -> action(f.record); true },
+            roundLimits = { currentLimits },
+            dispatcher = dispatcher,
+        )
+        assertTrue(connection.refresh())
+        assertEquals(listOf(AuditRoundLimits(2, 1_000), AuditRoundLimits(2, 1_000)), observed)
+        val firstProofs = f.cache.snapshot().proofs.map { it.canonicalBody }.toSet()
+        assertEquals(2, firstProofs.size)
+        assertFalse(f.storage.closed)
+
+        assertTrue(connection.refresh())
+        assertEquals(AuditRoundLimits(4, 9_000), observed.last())
+        val secondProofs = f.cache.snapshot().proofs.map { it.canonicalBody }.toSet()
+        assertTrue(secondProofs.containsAll(firstProofs))
+        assertEquals(3, secondProofs.size)
+        assertFalse(f.storage.closed)
+        connection.closeAndJoin()
+        assertTrue(f.storage.closed)
     }
 
-    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun explicitContinuationUsesNewLimitsWithoutDroppingPausedEvidenceOrReopeningCache() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val f = Fixture()
+        var currentLimits = AuditRoundLimits(1, 1_000)
+        val timeouts = mutableListOf<Long>()
+        val budgets = mutableListOf<Int>()
+        val connection = PhoneAuditSyncConnection(
+            record = f.record,
+            session = f.session,
+            open = { _, _, limits ->
+                timeouts += limits.timeoutMillis
+                budgets += limits.responseBudget
+                FakePeer { q -> f.unverified(q) }
+            },
+            withCurrent = { action -> action(f.record); true },
+            roundLimits = { currentLimits },
+            dispatcher = dispatcher,
+        )
+        assertTrue(connection.refresh())
+        assertEquals(AuditSyncPhase.PAUSED, connection.state.value.phase)
+        assertEquals(1, f.storage.writes)
+        assertFalse(f.storage.closed)
+
+        currentLimits = AuditRoundLimits(2, 5_000)
+        assertTrue(connection.resume())
+        assertEquals(AuditSyncPhase.COMPLETE, connection.state.value.phase)
+        assertEquals(listOf(1_000L, 5_000L), timeouts)
+        assertEquals(listOf(1, 2), budgets)
+        assertEquals(2, f.cache.snapshot().proofs.size)
+        assertEquals(2, f.storage.writes)
+        assertFalse(f.storage.closed)
+        connection.closeAndJoin()
+    }
+
     @Test fun savingALongerTimeoutCannotExtendAnInflightRoundOrReadSettingsFromBusyCalls() = runTest {
-        Fixture().use { f ->
-            var selected = AuditRoundLimits(20, 1000); var reads = 0
-            val owner = connection(f, limits = { reads++; selected }, open = { _, _ -> f.wire(reply = { null }) })
-            val running = async { owner.refresh() }
-            while (f.peers.isEmpty()) yield()
-            f.peers.single().waiting.await(); selected = AuditRoundLimits(20, 60_000)
-            assertFalse(owner.refresh()); assertFalse(owner.resume()); assertEquals(1, reads)
-            advanceTimeBy(1000); runCurrent(); assertFalse(running.await())
-            assertEquals(1, f.peers.single().joins); assertEquals(1, reads)
-            assertNull(owner.state.value.lastCompletedAt); assertEquals(AuditSyncFailure.TRANSPORT, owner.state.value.failure)
-            owner.closeAndJoin()
-        }
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val f = Fixture()
+        var currentLimits = AuditRoundLimits(2, 1_000)
+        var reads = 0
+        val peers = mutableListOf<FakePeer>()
+        val connection = PhoneAuditSyncConnection(
+            record = f.record,
+            session = f.session,
+            open = { _, _, _ -> FakePeer { awaitCancellation() }.also { peers += it } },
+            withCurrent = { action -> action(f.record); true },
+            roundLimits = { reads++; currentLimits },
+            dispatcher = dispatcher,
+        )
+        val active = async { connection.refresh() }
+        runCurrent()
+        assertEquals(1, peers.size)
+        assertTrue(peers.single().waiting.isCompleted)
+
+        currentLimits = AuditRoundLimits(2, 60_000)
+        assertFalse(connection.refresh())
+        assertFalse(connection.resume())
+        assertEquals(1, reads)
+
+        advanceTimeBy(1_000)
+        runCurrent()
+        assertFalse(active.await())
+        assertEquals(1, peers.single().joins)
+        assertNull(connection.state.value.lastCompletedAt)
+        assertEquals(AuditSyncFailure.TRANSPORT, connection.state.value.failure)
+        connection.closeAndJoin()
     }
 
     @Test fun completesSignedHistoryAndPageWithOneJoinedStreamPerQuery() = runTest {
-        Fixture().use { f ->
-            val owner = connection(f)
-            assertTrue(owner.refresh())
-            assertEquals(AuditSyncPhase.COMPLETE, owner.state.value.phase)
-            assertEquals(2, owner.state.value.history.proofs.size)
-            assertEquals(2, f.storage.writes); assertEquals(2, f.peers.size)
-            assertTrue(f.peers.all { it.queries == 1 && it.joins == 1 })
-            assertNotNull(owner.state.value.lastCompletedAt); assertFalse(f.storage.closed)
-            owner.closeAndJoin(); assertTrue(f.storage.closed); assertEquals(AuditSyncPhase.CLOSED, owner.state.value.phase)
-        }
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val f = Fixture()
+        val peers = mutableListOf<FakePeer>()
+        val connection = PhoneAuditSyncConnection(
+            record = f.record,
+            session = f.session,
+            open = { _, _, _ -> FakePeer { q -> f.unverified(q) }.also { peers += it } },
+            withCurrent = { action -> action(f.record); true },
+            roundLimits = { AuditRoundLimits(20, 1_000) },
+            dispatcher = dispatcher,
+        )
+        assertTrue(connection.refresh())
+        assertEquals(AuditSyncPhase.COMPLETE, connection.state.value.phase)
+        assertEquals(2, f.cache.snapshot().proofs.size)
+        assertEquals(2, f.storage.writes)
+        assertEquals(2, peers.size)
+        assertTrue(peers.all { it.queries == 1 && it.joins == 1 })
+        assertNotNull(connection.state.value.lastCompletedAt)
+        assertFalse(f.storage.closed)
+
+        connection.closeAndJoin()
+        assertTrue(f.storage.closed)
+        assertEquals(AuditSyncPhase.CLOSED, connection.state.value.phase)
     }
 
-    @Test fun responseBudgetPausesAndExplicitResumeKeepsTheOriginalRound() = runTest {
-        Fixture(budget = 1).use { f ->
-            val owner = connection(f)
-            assertTrue(owner.refresh()); assertEquals(AuditSyncPhase.PAUSED, owner.state.value.phase)
-            assertEquals(1, f.storage.writes); assertNull(owner.state.value.lastCompletedAt)
-            assertFalse(owner.refresh()); assertEquals(1, f.peers.size)
-            assertTrue(owner.resume()); assertEquals(AuditSyncPhase.COMPLETE, owner.state.value.phase)
-            assertEquals(2, f.peers.size); assertEquals(2, f.storage.writes)
-            owner.closeAndJoin()
-        }
+    @Test fun responseBudgetPausesAndExplicitResumeKeepsOriginalRound() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val f = Fixture()
+        val peers = mutableListOf<FakePeer>()
+        val connection = PhoneAuditSyncConnection(
+            record = f.record,
+            session = f.session,
+            open = { _, _, _ -> FakePeer { q -> f.unverified(q) }.also { peers += it } },
+            withCurrent = { action -> action(f.record); true },
+            roundLimits = { AuditRoundLimits(1, 1_000) },
+            dispatcher = dispatcher,
+        )
+        assertTrue(connection.refresh())
+        assertEquals(AuditSyncPhase.PAUSED, connection.state.value.phase)
+        assertEquals(1, f.storage.writes)
+        assertNull(connection.state.value.lastCompletedAt)
+
+        assertFalse(connection.refresh())
+        assertEquals(1, peers.size)
+
+        assertTrue(connection.resume())
+        assertEquals(AuditSyncPhase.COMPLETE, connection.state.value.phase)
+        assertEquals(2, peers.size)
+        assertEquals(2, f.storage.writes)
+        connection.closeAndJoin()
     }
 
     @Test fun revocationAfterReplyCannotWriteOrPublishSuccess() = runTest {
-        Fixture().use { f ->
-            val owner = connection(f, open = { _, _ -> f.wire(afterReply = { f.current = false }) })
-            assertFalse(owner.refresh()); assertEquals(0, f.storage.writes)
-            assertNull(owner.state.value.lastCompletedAt); assertEquals(AuditSyncPhase.FAILED, owner.state.value.phase)
-            assertEquals(1, f.peers.single().joins); owner.closeAndJoin()
-        }
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val f = Fixture()
+        var current = true
+        val peers = mutableListOf<FakePeer>()
+        val connection = PhoneAuditSyncConnection(
+            record = f.record,
+            session = f.session,
+            open = { _, _, _ ->
+                FakePeer { q ->
+                    f.unverified(q).also { current = false }
+                }.also { peers += it }
+            },
+            withCurrent = { action -> if (current) { action(f.record); true } else false },
+            roundLimits = { AuditRoundLimits(20, 1_000) },
+            dispatcher = dispatcher,
+        )
+        assertFalse(connection.refresh())
+        assertEquals(0, f.storage.writes)
+        assertNull(connection.state.value.lastCompletedAt)
+        assertEquals(AuditSyncPhase.FAILED, connection.state.value.phase)
+        assertEquals(1, peers.single().joins)
+        connection.closeAndJoin()
     }
 
-    @Test fun absentOrWrongCurrentEnrollmentCannotOpenTheFirstStream() = runTest {
-        Fixture().use { f ->
-            f.current = false; val owner = connection(f)
-            assertFalse(owner.refresh()); assertTrue(f.peers.isEmpty()); owner.closeAndJoin()
+    @Test fun absentOrWrongCurrentEnrollmentCannotOpenFirstStream() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val other = enrollment(phone = 99)
+        // Absent (gate returns false).
+        run {
+            val f = Fixture()
+            var opened = 0
+            val connection = PhoneAuditSyncConnection(
+                record = f.record,
+                session = f.session,
+                open = { _, _, _ -> opened++; error("must not open") },
+                withCurrent = { false },
+                roundLimits = { AuditRoundLimits() },
+                dispatcher = dispatcher,
+            )
+            assertFalse(connection.refresh())
+            assertEquals(0, opened)
+            connection.closeAndJoin()
         }
-        Fixture().use { f ->
-            Fixture(phone = 99).use { other ->
-                val owner = connection(f, gate = { action -> action(other.record); true })
-                assertFalse(owner.refresh()); assertTrue(f.peers.isEmpty()); owner.closeAndJoin()
-                assertFailsWith<IllegalArgumentException> {
-                    PhoneAuditSyncConnection(other.record, f.session, { _, _, _ -> error("No transport") },
-                        { true }, { AuditRoundLimits(20, 1000) }, Dispatchers.Unconfined)
-                }
+        // Wrong phone enrollment passed to gate.
+        run {
+            val f = Fixture()
+            var opened = 0
+            val connection = PhoneAuditSyncConnection(
+                record = f.record,
+                session = f.session,
+                open = { _, _, _ -> opened++; error("must not open") },
+                withCurrent = { action -> action(other); true },
+                roundLimits = { AuditRoundLimits() },
+                dispatcher = dispatcher,
+            )
+            assertFalse(connection.refresh())
+            assertEquals(0, opened)
+            connection.closeAndJoin()
+        }
+        // Mismatched enrollment/session constructor.
+        run {
+            val f = Fixture()
+            val mismatched = StoredPhoneEnrollment(
+                PhoneEnrollment(
+                    id(1), id(77), id(21), id(3), id(4), "Other host",
+                    rootKey.public.encoded.takeLast(65).toByteArray(),
+                    macTransportKey.public.encoded,
+                    localKey(EnrollmentKeyRole.TRANSPORT, phoneTransportKey),
+                    localKey(EnrollmentKeyRole.DECISION, decisionKey),
+                    localKey(EnrollmentKeyRole.BIOMETRIC, biometricKey),
+                    ByteArray(32) { 5 }, null,
+                ),
+                EnrollmentPhase.ACTIVE,
+            )
+            assertFailsWith<IllegalArgumentException> {
+                PhoneAuditSyncConnection(
+                    record = mismatched,
+                    session = f.session,
+                    open = { _, _, _ -> error("unreachable") },
+                    withCurrent = { true },
+                    roundLimits = { AuditRoundLimits() },
+                    dispatcher = dispatcher,
+                )
             }
+            f.session.close()
         }
     }
 
-    @Test fun busyRefreshDoesNotQueueAndCancellationJoinsWithoutClosingTheCache() = runTest {
-        Fixture().use { f ->
-            var block = true
-            val owner = connection(f, open = { _, _ -> if (block) f.wire(reply = { null }) else f.wire() })
-            val running = async { owner.refresh() }
-            while (f.peers.isEmpty()) yield()
-            f.peers.single().waiting.await()
-            assertFalse(owner.refresh()); assertFalse(owner.resume()); assertEquals(1, f.peers.size)
-            running.cancelAndJoin(); assertEquals(1, f.peers.single().joins)
-            assertEquals(AuditSyncPhase.CANCELLED, owner.state.value.phase); assertFalse(f.storage.closed)
-            block = false; assertTrue(owner.refresh()); owner.closeAndJoin()
-        }
+    @Test fun busyRefreshDoesNotQueueAndCancellationJoinsWithoutClosingCache() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val f = Fixture()
+        val peers = mutableListOf<FakePeer>()
+        var block = true
+        val connection = PhoneAuditSyncConnection(
+            record = f.record,
+            session = f.session,
+            open = { _, _, _ ->
+                FakePeer { q ->
+                    if (block) awaitCancellation() else f.unverified(q)
+                }.also { peers += it }
+            },
+            withCurrent = { action -> action(f.record); true },
+            roundLimits = { AuditRoundLimits(20, 5_000) },
+            dispatcher = dispatcher,
+        )
+        val first = async { connection.refresh() }
+        runCurrent()
+        assertEquals(1, peers.size)
+        assertFalse(connection.refresh())
+        assertFalse(connection.resume())
+        assertEquals(1, peers.size)
+
+        first.cancelAndJoin()
+        assertEquals(1, peers.single().joins)
+        assertEquals(AuditSyncPhase.CANCELLED, connection.state.value.phase)
+        assertFalse(f.storage.closed)
+
+        block = false
+        assertTrue(connection.refresh())
+        assertEquals(AuditSyncPhase.COMPLETE, connection.state.value.phase)
+        connection.closeAndJoin()
     }
 
-    @Test fun retirementWaitsForTheActualStreamJoinBeforeClosingTheCache() = runTest {
-        Fixture().use { f ->
-            val joinGate = CompletableDeferred<Unit>()
-            val owner = connection(f, open = { _, _ ->
-                val peer = Peer(f) { null }.also { f.peers.add(it); it.joinGate = joinGate }
-                Wire(bind(f, peer))
-            })
-            val running = async { owner.refresh() }
-            while (f.peers.isEmpty()) yield()
-            val peer = f.peers.single(); peer.waiting.await()
-            val retiring = async { owner.closeAndJoin() }
-            peer.joining.await(); assertFalse(retiring.isCompleted); assertFalse(f.storage.closed)
-            assertEquals(0, f.storage.writes)
-            joinGate.complete(Unit); retiring.await(); running.join()
-            assertTrue(f.storage.closed); assertEquals(AuditSyncPhase.CLOSED, owner.state.value.phase)
-        }
+    @Test fun retirementWaitsForActualStreamJoinBeforeClosingCache() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val f = Fixture()
+        val gate = CompletableDeferred<Unit>()
+        val peer = FakePeer { awaitCancellation() }.also { it.joinGate = gate }
+        val connection = PhoneAuditSyncConnection(
+            record = f.record,
+            session = f.session,
+            open = { _, _, _ -> peer },
+            withCurrent = { action -> action(f.record); true },
+            roundLimits = { AuditRoundLimits(20, 5_000) },
+            dispatcher = dispatcher,
+        )
+        val active = async { connection.refresh() }
+        runCurrent()
+        val retiring = async { connection.closeAndJoin() }
+        runCurrent()
+        assertTrue(peer.joining.isCompleted)
+        assertFalse(retiring.isCompleted)
+        assertFalse(f.storage.closed)
+        assertEquals(0, f.storage.writes)
+
+        gate.complete(Unit)
+        runCurrent()
+        retiring.await()
+        runCatching { active.await() }
+        assertTrue(f.storage.closed)
+        assertEquals(AuditSyncPhase.CLOSED, connection.state.value.phase)
     }
 
-    @Test fun retirementUnderTheEnrollmentMutexCancelsItsWaitingAcceptanceWithoutDeadlock() = runTest {
-        Fixture().use { f ->
-            val mutex = kotlinx.coroutines.sync.Mutex()
-            val replied = CompletableDeferred<Unit>()
-            val owner = connection(f, gate = { action ->
-                mutex.lock()
-                try { if (f.current) { action(f.record); true } else false } finally { mutex.unlock() }
-            }, open = { _, _ -> f.wire(afterReply = { mutex.lock(); replied.complete(Unit) }) })
-            val running = async { owner.refresh() }
-            replied.await() // The transport has replied, but acceptance must wait for the held enrollment mutex.
-            withTimeout(1000) { owner.closeAndJoin() }
-            f.current = false; mutex.unlock(); running.join()
-            assertEquals(0, f.storage.writes); assertTrue(f.storage.closed)
-            assertNull(owner.state.value.lastCompletedAt)
+    @Test fun retirementUnderEnrollmentMutexCancelsWaitingAcceptanceWithoutDeadlock() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val holdMutex = CompletableDeferred<Unit>()
+        var checkCount = 0
+        val f = Fixture()
+        val mutex = Mutex()
+        val connection = PhoneAuditSyncConnection(
+            record = f.record,
+            session = f.session,
+            open = { _, _, _ ->
+                FakePeer { q ->
+                    f.unverified(q).also { holdMutex.complete(Unit) }
+                }
+            },
+            withCurrent = { action ->
+                checkCount++
+                if (checkCount == 4) {
+                    mutex.withLock { action(f.record); true }
+                } else {
+                    action(f.record); true
+                }
+            },
+            roundLimits = { AuditRoundLimits(20, 5_000) },
+            dispatcher = dispatcher,
+        )
+        mutex.lock()
+        try {
+            val job = async { connection.refresh() }
+            runCurrent()
+            assertTrue(holdMutex.isCompleted)
+            assertEquals(4, checkCount)
+            assertFalse(job.isCompleted)
+            // Calling closeAndJoin while still holding mutex must cancel job and finish without deadlock.
+            connection.closeAndJoin()
+            runCatching { job.await() }
+        } finally {
+            mutex.unlock()
         }
+        assertEquals(0, f.storage.writes)
+        assertTrue(f.storage.closed)
+        assertNull(connection.state.value.lastCompletedAt)
     }
 
-    @Test fun timeoutClosesTheQueryAndAllowsOnlyAFreshRound() = runTest {
-        Fixture().use { f ->
-            var block = true
-            val owner = connection(f, timeout = 100, open = { _, _ -> if (block) f.wire(reply = { null }) else f.wire() })
-            assertFalse(owner.refresh()); assertEquals(0, f.storage.writes)
-            assertEquals(1, f.peers.single().joins); assertEquals(AuditSyncFailure.TRANSPORT, owner.state.value.failure)
-            block = false; assertTrue(owner.refresh()); assertEquals(3, f.peers.size); owner.closeAndJoin()
-        }
+    @Test fun timeoutClosesQueryAndAllowsOnlyAFreshRound() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val f = Fixture()
+        val peers = mutableListOf<FakePeer>()
+        var hangFirst = true
+        val connection = PhoneAuditSyncConnection(
+            record = f.record,
+            session = f.session,
+            open = { _, _, _ ->
+                FakePeer { q ->
+                    if (hangFirst) {
+                        hangFirst = false
+                        awaitCancellation()
+                    } else {
+                        f.unverified(q)
+                    }
+                }.also { peers += it }
+            },
+            withCurrent = { action -> action(f.record); true },
+            roundLimits = { AuditRoundLimits(20, 100) },
+            dispatcher = dispatcher,
+        )
+        val active = async { connection.refresh() }
+        runCurrent()
+        advanceTimeBy(100)
+        runCurrent()
+        assertFalse(active.await())
+        assertEquals(0, f.storage.writes)
+        assertEquals(1, peers.single().joins)
+        assertEquals(AuditSyncFailure.TRANSPORT, connection.state.value.failure)
+
+        assertTrue(connection.refresh())
+        assertEquals(3, peers.size)
+        connection.closeAndJoin()
     }
 
     @Test fun wrongSignatureAndStorageFailureCannotAdvanceCompletion() = runTest {
-        Fixture().use { f ->
-            val wrong = key()
-            val owner = connection(f, open = { _, _ -> f.wire(reply = { f.reply(it, signer = wrong) }) })
-            assertFalse(owner.refresh()); assertEquals(0, f.storage.writes)
-            assertEquals(AuditSyncFailure.INVALID_RESPONSE, owner.state.value.failure)
-            assertNull(owner.state.value.lastCompletedAt); owner.closeAndJoin()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        // (a) Wrong signing key.
+        run {
+            val f = Fixture()
+            val connection = PhoneAuditSyncConnection(
+                record = f.record,
+                session = f.session,
+                open = { _, _, _ -> FakePeer { q -> f.unverified(q, signer = wrongRootKey) } },
+                withCurrent = { action -> action(f.record); true },
+                roundLimits = { AuditRoundLimits(20, 1_000) },
+                dispatcher = dispatcher,
+            )
+            assertFalse(connection.refresh())
+            assertEquals(AuditSyncFailure.INVALID_RESPONSE, connection.state.value.failure)
+            assertEquals(0, f.storage.writes)
+            assertNull(connection.state.value.lastCompletedAt)
+            connection.closeAndJoin()
         }
-        Fixture().use { f ->
-            f.storage.failWrite = true; val owner = connection(f)
-            assertFalse(owner.refresh()); assertEquals(AuditSyncFailure.STORAGE, owner.state.value.failure)
-            assertNull(owner.state.value.lastCompletedAt); assertTrue(owner.state.value.history.proofs.isEmpty())
-            assertFalse(owner.refresh()); assertEquals(1, f.peers.size); owner.closeAndJoin()
-        }
-    }
-
-    @Test fun unsettledCleanupKeepsTheCacheOwnedAndBlocksNewOperations() = runTest {
-        Fixture().use { f ->
-            var fail = true
-            val owner = connection(f, open = { _, _ -> f.wire(cleanup = { if (fail) throw IOException("Unsettled stream") }) })
-            assertFalse(owner.refresh()); assertFalse(f.storage.closed)
-            assertEquals(1, owner.state.value.history.proofs.size)
-            assertFailsWith<IllegalStateException> { owner.refresh() }
-            assertFailsWith<IOException> { owner.closeAndJoin() }
-            assertFalse(f.storage.closed)
-            fail = false; owner.closeAndJoin(); assertTrue(f.storage.closed)
-        }
-    }
-
-    @Test fun lateOpeningTransportIsJoinedBeforeRetirementReleasesTheCache() = runTest {
-        Fixture().use { f ->
-            val opening = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>()
-            val owner = connection(f, open = { _, _ ->
-                opening.complete(Unit)
-                withContext(NonCancellable) { release.await(); f.wire() }
-            })
-            val running = async { owner.refresh() }; opening.await()
-            val retiring = async { owner.closeAndJoin() }
-            yield(); assertFalse(retiring.isCompleted); assertFalse(f.storage.closed)
-            release.complete(Unit); retiring.await(); running.join()
-            assertTrue(f.storage.closed); assertEquals(1, f.peers.single().joins); assertEquals(0, f.storage.writes)
+        // (b) Storage write failure.
+        run {
+            val f = Fixture().also { it.storage.failWrite = true }
+            val peers = mutableListOf<FakePeer>()
+            val connection = PhoneAuditSyncConnection(
+                record = f.record,
+                session = f.session,
+                open = { _, _, _ -> FakePeer { q -> f.unverified(q) }.also { peers += it } },
+                withCurrent = { action -> action(f.record); true },
+                roundLimits = { AuditRoundLimits(20, 1_000) },
+                dispatcher = dispatcher,
+            )
+            assertFalse(connection.refresh())
+            assertEquals(AuditSyncFailure.STORAGE, connection.state.value.failure)
+            assertNull(connection.state.value.lastCompletedAt)
+            assertTrue(f.cache.snapshot().proofs.isEmpty())
+            assertFalse(connection.refresh())
+            assertEquals(1, peers.size)
+            connection.closeAndJoin()
         }
     }
 
-    @Test fun aResultForAnotherQueryCannotReachTheCache() = runTest {
-        Fixture().use { f ->
-            Fixture().use { other ->
-                other.session.start(); val foreignQuery = other.query()
-                val foreign = other.wire()
-                val result = foreign.exchange(foreignQuery)
-                foreign.closeAndJoin()
-                val owner = connection(f, open = { _, _ -> object : AuditExchange {
-                    override suspend fun exchange(query: AuditQuery) = result
-                    override fun close() = Unit
-                    override suspend fun closeAndJoin() = Unit
-                } })
-                assertFalse(owner.refresh()); assertEquals(0, f.storage.writes)
-                assertNull(owner.state.value.lastCompletedAt); owner.closeAndJoin()
-            }
-        }
+    @Test fun unsettledCleanupKeepsCacheOwnedAndBlocksNewOperations() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val f = Fixture()
+        var firstPeer: FakePeer? = null
+        val connection = PhoneAuditSyncConnection(
+            record = f.record,
+            session = f.session,
+            open = { _, _, _ ->
+                FakePeer { q -> f.unverified(q) }.also {
+                    if (firstPeer == null) {
+                        it.failJoin = true
+                        firstPeer = it
+                    }
+                }
+            },
+            withCurrent = { action -> action(f.record); true },
+            roundLimits = { AuditRoundLimits(20, 1_000) },
+            dispatcher = dispatcher,
+        )
+        assertFalse(connection.refresh())
+        assertFalse(f.storage.closed)
+        assertEquals(1, f.cache.snapshot().proofs.size)
+        assertFailsWith<IllegalStateException> { connection.refresh() }
+        assertFailsWith<IOException> { connection.closeAndJoin() }
+        assertFalse(f.storage.closed)
+
+        firstPeer!!.failJoin = false
+        connection.closeAndJoin()
+        assertTrue(f.storage.closed)
     }
 
-    @Test fun anOperationCannotRetireItselfOrDeadlockItsParentJob() = runTest {
-        Fixture().use { f ->
-            lateinit var owner: PhoneAuditSyncConnection
-            owner = connection(f, open = { _, _ -> owner.closeAndJoin(); error("Must not return") })
-            assertFalse(owner.refresh()); assertEquals(0, f.storage.writes)
-            assertFalse(f.storage.closed)
-            owner.closeAndJoin(); assertTrue(f.storage.closed)
-        }
+    @Test fun lateOpeningTransportIsJoinedBeforeRetirementReleasesCache() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val f = Fixture()
+        val openStarted = CompletableDeferred<Unit>()
+        val allowOpenFinish = CompletableDeferred<Unit>()
+        val latePeer = FakePeer { awaitCancellation() }
+        val connection = PhoneAuditSyncConnection(
+            record = f.record,
+            session = f.session,
+            open = { _, _, _ ->
+                withContext(NonCancellable) {
+                    openStarted.complete(Unit)
+                    allowOpenFinish.await()
+                    latePeer
+                }
+            },
+            withCurrent = { action -> action(f.record); true },
+            roundLimits = { AuditRoundLimits(20, 5_000) },
+            dispatcher = dispatcher,
+        )
+        val active = async { connection.refresh() }
+        runCurrent()
+        assertTrue(openStarted.isCompleted)
+        val retiring = async { connection.closeAndJoin() }
+        runCurrent()
+        assertFalse(retiring.isCompleted)
+        assertFalse(f.storage.closed)
+
+        allowOpenFinish.complete(Unit)
+        runCurrent()
+        retiring.await()
+        runCatching { active.await() }
+        assertEquals(1, latePeer.joins)
+        assertEquals(0, f.storage.writes)
+        assertTrue(f.storage.closed)
+    }
+
+    @Test fun resultForAnotherQueryCannotReachCache() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val f = Fixture()
+        val otherFixture = Fixture().also { it.session.start() }
+        val foreignQuery = assertNotNull(otherFixture.session.next())
+        val foreignResult = otherFixture.unverified(foreignQuery, targetRecord = f.record)
+        val connection = PhoneAuditSyncConnection(
+            record = f.record,
+            session = f.session,
+            open = { _, _, _ -> FakePeer { foreignResult } },
+            withCurrent = { action -> action(f.record); true },
+            roundLimits = { AuditRoundLimits(20, 1_000) },
+            dispatcher = dispatcher,
+        )
+        assertFalse(connection.refresh())
+        assertEquals(0, f.storage.writes)
+        assertNull(connection.state.value.lastCompletedAt)
+        connection.closeAndJoin()
+        otherFixture.session.close()
+    }
+
+    @Test fun operationCannotRetireItselfOrDeadlockItsParentJob() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val f = Fixture()
+        lateinit var owner: PhoneAuditSyncConnection
+        owner = PhoneAuditSyncConnection(
+            record = f.record,
+            session = f.session,
+            open = { _, _, _ ->
+                owner.closeAndJoin()
+                error("unreachable")
+            },
+            withCurrent = { action -> action(f.record); true },
+            roundLimits = { AuditRoundLimits(20, 1_000) },
+            dispatcher = dispatcher,
+        )
+        assertFalse(owner.refresh())
+        assertEquals(0, f.storage.writes)
+        assertFalse(f.storage.closed)
+        owner.closeAndJoin()
+        assertTrue(f.storage.closed)
     }
 
     @Test fun failedCacheClosureCannotBeMistakenForAReleasedOwnerOnRetry() = runTest {
-        val f = Fixture(); val owner = connection(f)
-        assertTrue(owner.refresh()); f.storage.failClose = true
-        assertFailsWith<IOException> { owner.closeAndJoin() }
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val f = Fixture().also { it.storage.failClose = true }
+        val connection = PhoneAuditSyncConnection(
+            record = f.record,
+            session = f.session,
+            open = { _, _, _ -> error("unreachable") },
+            withCurrent = { action -> action(f.record); true },
+            roundLimits = { AuditRoundLimits(20, 1_000) },
+            dispatcher = dispatcher,
+        )
+        assertFailsWith<IOException> { connection.closeAndJoin() }
         assertFalse(f.storage.closed)
         f.storage.failClose = false
-        assertFailsWith<IllegalStateException> { owner.closeAndJoin() }
+        assertFailsWith<IllegalStateException> { connection.closeAndJoin() }
         assertFalse(f.storage.closed)
+    }
+
+    companion object {
+        private val bound = CborLimits(65_536, 8, 2_048)
+        private val rootKey: KeyPair = ecKey()
+        private val wrongRootKey: KeyPair = ecKey()
+        private val macTransportKey: KeyPair = ecKey()
+        private val phoneTransportKey: KeyPair = ecKey()
+        private val decisionKey: KeyPair = ecKey()
+        private val biometricKey: KeyPair = ecKey()
+        private val aesKey: SecretKey = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+
+        private fun ecKey(): KeyPair = KeyPairGenerator.getInstance("EC")
+            .apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
+
+        private fun id(n: Int) = ByteArray(16) { n.toByte() }
+        private fun number(n: ULong) = CborValue.Unsigned(n)
+        private fun bytes(n: Int) = CborValue.Bytes(id(n))
+        private fun fields(vararg values: Pair<ULong, CborValue>) = DeterministicCbor.encode(CborValue.Fields(mapOf(*values)), bound)
+        private fun sign(key: KeyPair, data: ByteArray): ByteArray = Signature.getInstance("SHA256withECDSAinP1363Format").run {
+            initSign(key.private); update(data); sign()
+        }
+
+        private fun localKey(role: EnrollmentKeyRole, pair: KeyPair) = EnrollmentKeyReference(
+            role,
+            id(role.ordinal + 10),
+            "remozio.${role.aliasPart}.v1.${"%032x".format(role.ordinal + 10)}",
+            if (role == EnrollmentKeyRole.TRANSPORT) pair.public.encoded else pair.public.encoded.takeLast(65).toByteArray(),
+        )
+
+        private fun enrollment(phone: Int = 3) = StoredPhoneEnrollment(
+            PhoneEnrollment(
+                id(1), id(20), id(21), id(phone), id(4), "Synthetic audit host",
+                rootKey.public.encoded.takeLast(65).toByteArray(),
+                macTransportKey.public.encoded,
+                localKey(EnrollmentKeyRole.TRANSPORT, phoneTransportKey),
+                localKey(EnrollmentKeyRole.DECISION, decisionKey),
+                localKey(EnrollmentKeyRole.BIOMETRIC, biometricKey),
+                ByteArray(32) { 5 }, null,
+            ),
+            EnrollmentPhase.ACTIVE,
+        )
     }
 }

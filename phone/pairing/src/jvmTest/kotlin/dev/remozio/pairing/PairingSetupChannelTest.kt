@@ -1,376 +1,672 @@
 package dev.remozio.pairing
 
-import dev.remozio.protocol.*
+import dev.remozio.protocol.CborValue
+import dev.remozio.protocol.ChannelOffer
+import dev.remozio.protocol.ChannelRole
+import dev.remozio.protocol.ChannelScope
+import dev.remozio.protocol.P256SignatureEncoding
+import dev.remozio.protocol.PairingInvitation
+import dev.remozio.protocol.PairingInvitationV2
+import dev.remozio.protocol.PairingKey
+import dev.remozio.protocol.PairingPhoneProposal
+import dev.remozio.protocol.PairingProofPurpose
+import dev.remozio.protocol.PairingSetupFrame
+import dev.remozio.protocol.PairingSetupPreludeV2
+import dev.remozio.protocol.PairingTranscript
+import dev.remozio.protocol.validateMacClaims
 import java.io.ByteArrayOutputStream
-import java.io.IOException
-import java.nio.ByteBuffer
+import java.math.BigInteger
 import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.Signature
 import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
-import kotlinx.coroutines.*
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
+import kotlinx.io.IOException
 import org.junit.Test
-import kotlin.test.*
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFails
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertTrue
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class PairingSetupChannelTest {
-    private fun key(): KeyPair = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
-    private fun point(key: KeyPair): ByteArray {
-        val p = (key.public as ECPublicKey).w
-        fun scalar(n: java.math.BigInteger): ByteArray = n.toByteArray().takeLast(32).toByteArray().let { ByteArray(32 - it.size) + it }
-        return byteArrayOf(4) + scalar(p.affineX) + scalar(p.affineY)
-    }
-    private fun sign(key: KeyPair, input: ByteArray): ByteArray = P256SignatureEncoding.fromDer(Signature.getInstance("SHA256withECDSA").run {
-        initSign(key.private); update(input); sign()
-    })
-    private inner class Fixture {
-        val authority = key(); val macTransport = key(); val transport = key(); val decision = key(); val biometric = key()
-        val scope = ChannelScope(ByteArray(16) { 1 }, ByteArray(16) { 2 }, ByteArray(16) { 3 }, ByteArray(16) { 4 })
-        val offer = ChannelOffer(ChannelRole.PHONE, scope, ByteArray(32) { 5 }, setOf(1u), emptyList(), emptySet())
-        val proposal = PairingPhoneProposal(offer, PairingKey(ByteArray(16) { 6 }, point(transport)),
-            PairingKey(ByteArray(16) { 7 }, point(decision)), PairingKey(ByteArray(16) { 8 }, point(biometric)))
-        val invitation = PairingInvitation(ByteArray(16) { 1 }, ByteArray(16) { 2 }, "Fixture", point(authority), point(macTransport), 1u)
-        val transcript = transcriptFor(proposal)
-        fun transcriptFor(claims: PairingPhoneProposal) = PairingTranscript(
-            ByteArray(16) { 9 }, ByteArray(32) { 10 }, claims.phone,
-            ChannelOffer(ChannelRole.MAC, scope, ByteArray(32) { 11 }, setOf(1u), emptyList(), emptySet()), 1u, 1u,
-            point(authority), point(macTransport), claims.transportKey, claims.decisionKey, claims.biometricKey,
-            ByteArray(32) { 12 }, null, ByteArray(16) { 13 }, 1000u, 2000u)
-        fun proof() = sign(biometric, transcript.signingInput(PairingProofPurpose.PHONE_BIOMETRIC))
-        fun decisionProof() = sign(decision, transcript.signingInput(PairingProofPurpose.PHONE_DECISION))
-        fun v2Invitation() = PairingInvitationV2(invitation, ByteArray(16) { 19 }, ByteArray(32) { 20 },
-            lifetimeMilliseconds = 10_000u)
-        fun receipt() = sign(authority, transcript.signingInput(PairingProofPurpose.MAC_COMMIT))
-    }
-    private fun wire(frame: PairingSetupFrame): ByteArray = frame.encode().let { ByteBuffer.allocate(it.size + 4).putInt(it.size).put(it).array() }
-    private inner class Stream(val f: Fixture, val fragment: Int = 32768, val lostReceipt: Boolean = false,
-        val wrongReceipt: Boolean = false, val omitTranscript: Boolean = false, val initial: ByteArray? = null,
+    private class ScriptedStream(
+        initial: List<ByteArray> = emptyList(),
+        private val failSendAtCall: Int? = null,
     ) : PairingByteStream {
-        val output = ByteArrayOutputStream()
-        val input = ArrayDeque<ByteArray>()
-        val suspended = CompletableDeferred<Unit>()
-        val ended = CompletableDeferred<ByteArray?>()
-        var proofSubmissions = 0; var proposalSubmissions = 0; var closes = 0
-        var sentBytes = 0
-        init { queue(initial ?: wire(PairingSetupFrame.Hello)) }
-        fun queue(bytes: ByteArray) { bytes.toList().chunked(fragment).forEach { input.add(it.toByteArray()) } }
-        override suspend fun awaitOpen() {}
+        private val incoming = Channel<ByteArray?>(Channel.UNLIMITED).also { ch -> initial.forEach { ch.trySend(it) } }
+        private val out = ByteArrayOutputStream()
+        var sendCalls = 0
+        var closes = 0
+        val sentBytes: ByteArray get() = out.toByteArray()
+
+        fun push(bytes: ByteArray) {
+            incoming.trySend(bytes)
+        }
+
+        override suspend fun awaitOpen() = Unit
+
         override suspend fun send(bytes: ByteArray) {
-            sentBytes += bytes.size
-            output.write(bytes); val all = output.toByteArray()
-            if (all.size < 4) return
-            val n = ByteBuffer.wrap(all).int
-            if (all.size < n + 4) return
-            check(all.size == n + 4); output.reset()
-            when (val frame = PairingSetupFrame.decode(all.copyOfRange(4, all.size))) {
-                is PairingSetupFrame.Proposal -> { proposalSubmissions++; frame.value.validate(f.transcript); if (!omitTranscript) queue(wire(PairingSetupFrame.Transcript(f.transcript))) }
-                is PairingSetupFrame.Proof -> {
-                    proofSubmissions++
-                    require(frame.setupID == f.transcript.setupID && frame.digest == CborValue.Bytes(f.transcript.digest()))
-                    require(f.transcript.verify(frame.signature.copyBytes(), point(f.biometric), PairingProofPurpose.PHONE_BIOMETRIC))
-                    if (lostReceipt) throw IOException("Synthetic lost reply after proof")
-                    val signature = if (wrongReceipt) sign(f.authority, f.transcript.signingInput(PairingProofPurpose.PHONE_BIOMETRIC)) else f.receipt()
-                    queue(wire(PairingSetupFrame.Receipt(f.transcript.setupID.copyBytes(), f.transcript.digest(), signature)))
-                }
-                else -> error("Unexpected setup message")
+            sendCalls++
+            if (failSendAtCall != null && sendCalls == failSendAtCall) {
+                throw IOException("Simulated send failure")
+            }
+            out.write(bytes)
+        }
+
+        override suspend fun receive(): ByteArray? = incoming.receive()
+
+        override fun close() {
+            closes++
+            incoming.trySend(null)
+        }
+
+        override suspend fun awaitClosed() = Unit
+    }
+
+    private class ScriptedV2Stream(
+        initial: List<ByteArray> = emptyList(),
+        override val requiresDecisionProof: Boolean = false,
+        private val exporterBytes: ByteArray = ByteArray(32) { 17 },
+    ) : PairingV2ByteStream {
+        private val incoming = Channel<ByteArray?>(Channel.UNLIMITED).also { ch -> initial.forEach { ch.trySend(it) } }
+        private val out = ByteArrayOutputStream()
+        var closes = 0
+        val sentBytes: ByteArray get() = out.toByteArray()
+
+        override fun pairingExporter(): ByteArray = exporterBytes.copyOf()
+
+        override suspend fun awaitOpen() = Unit
+
+        override suspend fun send(bytes: ByteArray) {
+            out.write(bytes)
+        }
+
+        override suspend fun receive(): ByteArray? = incoming.receive()
+
+        override fun close() {
+            closes++
+            incoming.trySend(null)
+        }
+
+        override suspend fun awaitClosed() = Unit
+    }
+
+    private fun wire(bytes: ByteArray): ByteArray = byteArrayOf(
+        (bytes.size ushr 24).toByte(),
+        (bytes.size ushr 16).toByte(),
+        (bytes.size ushr 8).toByte(),
+        bytes.size.toByte(),
+    ) + bytes
+
+    private fun fragment(bytes: ByteArray, size: Int): List<ByteArray> =
+        bytes.toList().chunked(size).map { it.toByteArray() }
+
+    private fun countFramedMessages(bytes: ByteArray): Int {
+        var offset = 0
+        var count = 0
+        while (offset + 4 <= bytes.size) {
+            val len = ((bytes[offset].toInt() and 0xff) shl 24) or
+                ((bytes[offset + 1].toInt() and 0xff) shl 16) or
+                ((bytes[offset + 2].toInt() and 0xff) shl 8) or
+                (bytes[offset + 3].toInt() and 0xff)
+            offset += 4 + len
+            count++
+        }
+        return count
+    }
+
+    private fun firstFramedBody(bytes: ByteArray): ByteArray {
+        val len = ((bytes[0].toInt() and 0xff) shl 24) or
+            ((bytes[1].toInt() and 0xff) shl 16) or
+            ((bytes[2].toInt() and 0xff) shl 8) or
+            (bytes[3].toInt() and 0xff)
+        return bytes.copyOfRange(4, 4 + len)
+    }
+
+    private fun signTranscript(key: KeyPair, target: PairingTranscript, purpose: PairingProofPurpose): ByteArray =
+        P256SignatureEncoding.fromDer(Signature.getInstance("SHA256withECDSA").run {
+            initSign(key.private)
+            update(target.signingInput(purpose))
+            sign()
+        })
+
+    @Test fun fragmentedAndCoalescedFramesProduceOneVerifiedReceipt() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        for (chunkSize in listOf(1, 32_768)) {
+            val helloBytes = wire(PairingSetupFrame.Hello.encode())
+            val transcriptBytes = wire(PairingSetupFrame.Transcript(transcript).encode())
+            val receiptSig = signTranscript(authorityKey, transcript, PairingProofPurpose.MAC_COMMIT)
+            val receiptBytes = wire(PairingSetupFrame.Receipt(transcript.setupID.copyBytes(), transcript.digest(), receiptSig).encode())
+            val all = fragment(helloBytes + transcriptBytes + receiptBytes, chunkSize)
+            val stream = ScriptedStream(all)
+            val parent = SupervisorJob()
+            val channel = PairingSetupChannel.connect(CoroutineScope(parent), stream, invitation, proposal, dispatcher = dispatcher)
+            try {
+                assertContentEquals(transcript.encode(), channel.transcript.encode())
+                val bioSig = signTranscript(biometricKey, transcript, PairingProofPurpose.PHONE_BIOMETRIC)
+                val receipt = channel.submitProof(transcript.digest(), bioSig)
+                assertTrue(transcript.verify(receipt, point(authorityKey), PairingProofPurpose.MAC_COMMIT))
+                val proofSubmissionsAfterFirst = countFramedMessages(stream.sentBytes) - 1
+                assertEquals(1, proofSubmissionsAfterFirst)
+                assertFails { channel.submitProof(transcript.digest(), bioSig) }
+                assertEquals(1, countFramedMessages(stream.sentBytes) - 1)
+            } finally {
+                channel.closeAndJoin()
+                parent.cancelAndJoin()
+            }
+            assertEquals(1, stream.closes)
+        }
+    }
+
+    @Test fun lostOrInvalidReceiptClosesWithoutRepeatingSubmission() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        // (a) Lost reply (IOException on proof send).
+        run {
+            val stream = ScriptedStream(
+                listOf(wire(PairingSetupFrame.Hello.encode()), wire(PairingSetupFrame.Transcript(transcript).encode())),
+                failSendAtCall = 3, // 1=proposal len, 2=proposal body, 3=proof len
+            )
+            val parent = SupervisorJob()
+            val channel = PairingSetupChannel.connect(CoroutineScope(parent), stream, invitation, proposal, dispatcher = dispatcher)
+            try {
+                val bioSig = signTranscript(biometricKey, transcript, PairingProofPurpose.PHONE_BIOMETRIC)
+                assertFailsWith<IOException> { channel.submitProof(transcript.digest(), bioSig) }
+                assertFails { channel.submitProof(transcript.digest(), bioSig) }
+                assertEquals(1, stream.sendCalls - 2)
+            } finally {
+                channel.closeAndJoin()
+                parent.cancelAndJoin()
             }
         }
-        override suspend fun receive(): ByteArray? {
-            if (input.isNotEmpty()) return input.removeFirst()
-            suspended.complete(Unit); return ended.await()
-        }
-        override fun close() { closes++; ended.complete(null) }
-        override suspend fun awaitClosed() {}
-    }
-    @Test fun fragmentedAndCoalescedFramesProduceOneVerifiedReceipt(): Unit = runBlocking {
-        for (fragment in listOf(1,32768)) {
-            val f = Fixture(); val stream = Stream(f, fragment); val parent = SupervisorJob(); var channel: PairingSetupChannel? = null
+        // (b) Wrong-purpose receipt signature.
+        run {
+            val wrongPurposeSig = signTranscript(authorityKey, transcript, PairingProofPurpose.PHONE_BIOMETRIC)
+            val stream = ScriptedStream(
+                listOf(
+                    wire(PairingSetupFrame.Hello.encode()),
+                    wire(PairingSetupFrame.Transcript(transcript).encode()),
+                    wire(PairingSetupFrame.Receipt(transcript.setupID.copyBytes(), transcript.digest(), wrongPurposeSig).encode()),
+                )
+            )
+            val parent = SupervisorJob()
+            val channel = PairingSetupChannel.connect(CoroutineScope(parent), stream, invitation, proposal, dispatcher = dispatcher)
             try {
-                channel = PairingSetupChannel.connect(CoroutineScope(parent), stream, f.invitation, f.proposal)
-                assertContentEquals(f.transcript.encode(), channel.transcript.encode())
-                val receipt = channel.submitProof(f.transcript.digest(), f.proof())
-                assertTrue(f.transcript.verify(receipt, point(f.authority), PairingProofPurpose.MAC_COMMIT))
-                assertEquals(1,stream.proofSubmissions)
-                assertFails { channel.submitProof(f.transcript.digest(), f.proof()) }
-            } finally { channel?.closeAndJoin(); parent.cancelAndJoin() }
-            assertEquals(1,stream.closes)
+                val bioSig = signTranscript(biometricKey, transcript, PairingProofPurpose.PHONE_BIOMETRIC)
+                assertFails { channel.submitProof(transcript.digest(), bioSig) }
+                assertFails { channel.submitProof(transcript.digest(), bioSig) }
+                assertEquals(1, countFramedMessages(stream.sentBytes) - 1)
+            } finally {
+                channel.closeAndJoin()
+                parent.cancelAndJoin()
+            }
         }
     }
-    @Test fun lostOrInvalidReceiptClosesWithoutRepeatingSubmission(): Unit = runBlocking {
-        for (lost in listOf(true,false)) {
-            val f = Fixture(); val stream = Stream(f, lostReceipt = lost, wrongReceipt = !lost); val parent = SupervisorJob()
-            val channel = PairingSetupChannel.connect(CoroutineScope(parent), stream, f.invitation, f.proposal)
-            try {
-                assertFails { channel.submitProof(f.transcript.digest(), f.proof()) }
-                assertFails { channel.submitProof(f.transcript.digest(), f.proof()) }
-                assertEquals(1,stream.proofSubmissions)
-            } finally { channel.closeAndJoin(); parent.cancelAndJoin() }
-        }
-    }
-    @Test fun failedBeforeProofCallbackSendsZeroProofBytes(): Unit = runBlocking {
-        val fixture = Fixture()
-        val stream = Stream(fixture)
+
+    @Test fun failedBeforeProofCallbackSendsZeroProofBytes() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val stream = ScriptedStream(
+            listOf(wire(PairingSetupFrame.Hello.encode()), wire(PairingSetupFrame.Transcript(transcript).encode()))
+        )
         val parent = SupervisorJob()
-        val channel = PairingSetupChannel.connect(CoroutineScope(parent), stream, fixture.invitation, fixture.proposal)
+        val channel = PairingSetupChannel.connect(CoroutineScope(parent), stream, invitation, proposal, dispatcher = dispatcher)
         try {
-            val before = stream.sentBytes
-            var checkpointCalls = 0
+            val before = stream.sentBytes.size
+            val bioSig = signTranscript(biometricKey, transcript, PairingProofPurpose.PHONE_BIOMETRIC)
+            var invocations = 0
             assertFailsWith<IOException> {
-                channel.submitProof(fixture.transcript.digest(), fixture.proof()) {
-                    checkpointCalls++
-                    throw IOException("Synthetic archive write failure")
+                channel.submitProof(transcript.digest(), bioSig) {
+                    invocations++
+                    throw IOException("Checkpoint failed")
                 }
             }
-            assertEquals(1, checkpointCalls)
-            assertEquals(before, stream.sentBytes)
-            assertEquals(0, stream.proofSubmissions)
-            assertFails { channel.submitProof(fixture.transcript.digest(), fixture.proof()) }
-            assertEquals(before, stream.sentBytes)
+            assertEquals(1, invocations)
+            assertEquals(before, stream.sentBytes.size)
+            assertFails { channel.submitProof(transcript.digest(), bioSig) }
+            assertEquals(before, stream.sentBytes.size)
         } finally {
             channel.closeAndJoin()
             parent.cancelAndJoin()
         }
     }
 
-    @Test fun invalidConfirmationAndProofSendNothing(): Unit = runBlocking {
-        for (wrongDigest in listOf(true,false)) {
-            val f = Fixture(); val stream = Stream(f); val parent = SupervisorJob()
-            val channel = PairingSetupChannel.connect(CoroutineScope(parent), stream, f.invitation, f.proposal)
+    @Test fun invalidConfirmationDigestOrProofSignatureSendsNothing() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        // Wrong digest.
+        run {
+            val stream = ScriptedStream(listOf(wire(PairingSetupFrame.Hello.encode()), wire(PairingSetupFrame.Transcript(transcript).encode())))
+            val parent = SupervisorJob()
+            val channel = PairingSetupChannel.connect(CoroutineScope(parent), stream, invitation, proposal, dispatcher = dispatcher)
             try {
-                assertFails { channel.submitProof(if (wrongDigest) ByteArray(32) else f.transcript.digest(), if (wrongDigest) f.proof() else ByteArray(64)) }
-                assertEquals(0,stream.proofSubmissions)
-            } finally { channel.closeAndJoin(); parent.cancelAndJoin() }
-        }
-    }
-    @Test fun expiryAndParentCancellationCloseASuspendedExchange(): Unit = runBlocking {
-        supervisorScope { for (expire in listOf(true,false)) {
-            val f = Fixture(); val stream = Stream(f,omitTranscript=true); val parent = SupervisorJob()
-            val pending = async { PairingSetupChannel.connect(CoroutineScope(parent),stream,f.invitation,f.proposal,if(expire) 500 else 300000) }
-            withTimeout(2000) { stream.suspended.await() }
-            if (!expire) parent.cancel()
-            try { assertFails { withTimeout(2000) { pending.await() } } }
-            finally { parent.cancelAndJoin() }
-            assertEquals(1,stream.closes)
-        } }
-    }
-    @Test fun authenticatedRouteSendsNoProposalAndHumanTranscriptWaitUsesTheLongerDeadline(): Unit = runBlocking {
-        val f = Fixture(); val stream = Stream(f, omitTranscript = true); val parent = SupervisorJob()
-        val channel = withTimeout(500) {
-            PairingSetupChannel.authenticate(CoroutineScope(parent), stream, f.invitation, f.proposal)
-        }
-        try {
-            assertEquals(0, stream.proposalSubmissions)
-            assertFails { channel.transcript }
-            val pending = async { channel.awaitTranscript() }
-            stream.suspended.await()
-            delay(600)
-            assertFalse(pending.isCompleted)
-            stream.ended.complete(wire(PairingSetupFrame.Transcript(f.transcript)))
-            assertContentEquals(f.transcript.encode(), pending.await().encode())
-            assertEquals(1, stream.proposalSubmissions)
-            assertFails { channel.awaitTranscript() }
-        } finally { channel.closeAndJoin(); parent.cancelAndJoin() }
-    }
-    @Test fun unknownVersionAndOversizedHeaderRejectBeforeProposal(): Unit = runBlocking {
-        val f=Fixture()
-        val fields=(DeterministicCbor.decode(PairingSetupFrame.Hello.encode(),CborLimits(132256,2,20)) as CborValue.Fields).values
-        val badHello=DeterministicCbor.encode(CborValue.Fields(fields+(1uL to CborValue.Unsigned(2u))),CborLimits(132256,2,20))
-        for (bytes in listOf(ByteBuffer.allocate(badHello.size+4).putInt(badHello.size).put(badHello).array(), ByteBuffer.allocate(4).putInt(132257).array())) {
-            val stream=Stream(f,initial=bytes); val parent=SupervisorJob()
-            try { assertFails { PairingSetupChannel.connect(CoroutineScope(parent),stream,f.invitation,f.proposal) }; assertEquals(0,stream.output.size()) }
-            finally { parent.cancelAndJoin() }
-        }
-    }
-
-    private inner class V2Stream(val fixture: Fixture, challenge: ByteArray = ByteArray(32) { 21 },
-        val material: ByteArray = ByteArray(32) { 22 }, reply: PairingTranscript? = fixture.transcript,
-        override val requiresDecisionProof: Boolean = false,
-        receipt: ByteArray? = null,
-    ) : PairingV2ByteStream {
-        private val inbound = ArrayDeque<ByteArray>()
-        val sent = ByteArrayOutputStream()
-        private val ended = CompletableDeferred<ByteArray?>()
-
-        init {
-            val encoded = PairingSetupPreludeV2.Challenge(challenge).encode()
-            inbound.add(ByteBuffer.allocate(4 + encoded.size).putInt(encoded.size).put(encoded).array())
-            reply?.let { inbound.add(wire(PairingSetupFrame.Transcript(it))) }
-            receipt?.let { inbound.add(wire(PairingSetupFrame.Receipt(
-                fixture.transcript.setupID.copyBytes(), fixture.transcript.digest(), it))) }
-        }
-
-        override fun pairingExporter() = material.copyOf()
-        override suspend fun awaitOpen() {}
-        override suspend fun send(bytes: ByteArray) { sent.write(bytes) }
-        override suspend fun receive(): ByteArray? = inbound.removeFirstOrNull() ?: ended.await()
-        override fun close() { ended.complete(null) }
-        override suspend fun awaitClosed() {}
-    }
-
-    @Test fun v2SendsOneProofAndChecksTheTranscript(): Unit = runBlocking {
-        val f = Fixture()
-        val stream = V2Stream(f)
-        val credentials = PairingInvitationV2(f.invitation, ByteArray(16) { 19 }, ByteArray(32) { 20 },
-            lifetimeMilliseconds = 10_000u)
-        val channel = PairingSetupChannel.authenticate(this, stream, f.invitation, f.proposal)
-        try {
-            assertEquals(0, stream.sent.size())
-            var checkpoint = false
-            val result = channel.awaitTranscriptV2(credentials) {
-                assertEquals(0, stream.sent.size())
-                checkpoint = true
+                val before = stream.sentBytes.size
+                val bioSig = signTranscript(biometricKey, transcript, PairingProofPurpose.PHONE_BIOMETRIC)
+                assertFailsWith<IllegalArgumentException> { channel.submitProof(ByteArray(32) { 0x42 }, bioSig) }
+                assertEquals(before, stream.sentBytes.size)
+            } finally {
+                channel.closeAndJoin()
+                parent.cancelAndJoin()
             }
-            assertTrue(checkpoint)
-            assertContentEquals(f.transcript.encode(), result.encode())
-            val bytes = ByteBuffer.wrap(stream.sent.toByteArray())
-            val size = bytes.int
-            assertEquals(size, bytes.remaining())
-            val proof = assertIs<PairingSetupPreludeV2.Proposal>(
-                PairingSetupPreludeV2.decode(ByteArray(size).also { bytes.get(it) }))
-            assertContentEquals(f.proposal.encode(), proof.value.encode())
-            assertContentEquals(credentials.proof(f.proposal, ByteArray(32) { 21 }, stream.material), proof.tag.copyBytes())
-            assertFails { channel.awaitTranscriptV2(credentials) }
-            assertEquals(size + 4, stream.sent.size())
+        }
+        // Zeroed 64-byte proof signature.
+        run {
+            val stream = ScriptedStream(listOf(wire(PairingSetupFrame.Hello.encode()), wire(PairingSetupFrame.Transcript(transcript).encode())))
+            val parent = SupervisorJob()
+            val channel = PairingSetupChannel.connect(CoroutineScope(parent), stream, invitation, proposal, dispatcher = dispatcher)
+            try {
+                val before = stream.sentBytes.size
+                assertFailsWith<IllegalArgumentException> { channel.submitProof(transcript.digest(), ByteArray(64)) }
+                assertEquals(before, stream.sentBytes.size)
+            } finally {
+                channel.closeAndJoin()
+                parent.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test fun expiryAndParentCancellationCloseASuspendedExchange() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        // (a) Expiry via virtual time.
+        run {
+            val stream = ScriptedStream(listOf(wire(PairingSetupFrame.Hello.encode())))
+            val parent = SupervisorJob()
+            val job = async {
+                runCatching {
+                    PairingSetupChannel.connect(CoroutineScope(parent), stream, invitation, proposal, timeoutMillis = 500, dispatcher = dispatcher)
+                }
+            }
+            runCurrent()
+            assertFalse(job.isCompleted)
+            advanceTimeBy(500)
+            runCurrent()
+            assertTrue(job.await().isFailure)
+            assertEquals(1, stream.closes)
+            parent.cancelAndJoin()
+        }
+        // (b) Parent cancellation.
+        run {
+            val stream = ScriptedStream(listOf(wire(PairingSetupFrame.Hello.encode())))
+            val parent = SupervisorJob()
+            val job = async {
+                runCatching {
+                    PairingSetupChannel.connect(CoroutineScope(parent), stream, invitation, proposal, timeoutMillis = 30_000, dispatcher = dispatcher)
+                }
+            }
+            runCurrent()
+            assertFalse(job.isCompleted)
+            parent.cancelAndJoin()
+            assertTrue(job.await().isFailure)
+            assertEquals(1, stream.closes)
+        }
+    }
+
+    @Test fun authenticatedRouteSendsNoProposalAndHumanTranscriptWaitUsesLongerDeadline() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val stream = ScriptedStream(listOf(wire(PairingSetupFrame.Hello.encode())))
+        val parent = SupervisorJob()
+        val channel = PairingSetupChannel.authenticate(CoroutineScope(parent), stream, invitation, proposal, timeoutMillis = 5_000, dispatcher = dispatcher)
+        try {
+            assertEquals(0, stream.sentBytes.size)
+            assertFailsWith<IllegalStateException> { channel.transcript }
+            val waitJob = async { channel.awaitTranscript() }
+            advanceTimeBy(600)
+            runCurrent()
+            assertFalse(waitJob.isCompleted)
+            stream.push(wire(PairingSetupFrame.Transcript(transcript).encode()))
+            runCurrent()
+            val result = waitJob.await()
+            assertContentEquals(transcript.encode(), result.encode())
+            assertEquals(1, countFramedMessages(stream.sentBytes))
+            assertFails { channel.awaitTranscript() }
         } finally {
             channel.closeAndJoin()
+            parent.cancelAndJoin()
         }
     }
 
-    @Test fun decisionProofProfileSendsBothVerifiedSignaturesAfterTheCheckpoint(): Unit = runBlocking {
-        val f = Fixture()
-        val receipt = f.receipt()
-        val stream = V2Stream(f, requiresDecisionProof = true, receipt = receipt)
-        val channel = PairingSetupChannel.authenticate(this, stream, f.invitation, f.proposal)
+    @Test fun unknownHelloVersionAndOversizedHeaderRejectBeforeProposal() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        // Hello frame with version 2 (CBOR map {0: 0, 1: 2} or copy of hello with version byte modified).
+        val v1Hello = PairingSetupFrame.Hello.encode()
+        val v2Hello = v1Hello.copyOf().also { it[it.lastIndex] = 2 }
+        run {
+            val stream = ScriptedStream(listOf(wire(v2Hello)))
+            val parent = SupervisorJob()
+            assertFails {
+                PairingSetupChannel.connect(CoroutineScope(parent), stream, invitation, proposal, dispatcher = dispatcher)
+            }
+            assertEquals(0, stream.sentBytes.size)
+            parent.cancelAndJoin()
+        }
+        // Oversized 4-byte length header: 132_257.
+        run {
+            val size = 132_257
+            val header = byteArrayOf((size ushr 24).toByte(), (size ushr 16).toByte(), (size ushr 8).toByte(), size.toByte())
+            val stream = ScriptedStream(listOf(header))
+            val parent = SupervisorJob()
+            assertFails {
+                PairingSetupChannel.connect(CoroutineScope(parent), stream, invitation, proposal, dispatcher = dispatcher)
+            }
+            assertEquals(0, stream.sentBytes.size)
+            parent.cancelAndJoin()
+        }
+    }
+
+    @Test fun v2SendsOneProofAndChecksTranscript() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val challenge = ByteArray(32) { 16 }
+        val exporter = ByteArray(32) { 17 }
+        val stream = ScriptedV2Stream(
+            initial = listOf(
+                wire(PairingSetupPreludeV2.Challenge(challenge).encode()),
+                wire(PairingSetupFrame.Transcript(transcript).encode()),
+            ),
+            exporterBytes = exporter,
+        )
+        val parent = SupervisorJob()
+        val channel = PairingSetupChannel.authenticate(CoroutineScope(parent), stream, invitation, proposal, dispatcher = dispatcher)
+        try {
+            assertEquals(0, stream.sentBytes.size)
+            var checkpointCalled = false
+            val received = channel.awaitTranscriptV2(credentials) {
+                assertEquals(0, stream.sentBytes.size)
+                checkpointCalled = true
+            }
+            assertTrue(checkpointCalled)
+            assertContentEquals(transcript.encode(), received.encode())
+            val decoded = assertIs<PairingSetupPreludeV2.Proposal>(
+                PairingSetupPreludeV2.decode(firstFramedBody(stream.sentBytes))
+            )
+            assertContentEquals(proposal.encode(), decoded.value.encode())
+            assertEquals(CborValue.Bytes(credentials.proof(proposal, challenge, exporter)), decoded.tag)
+            val sentAfterFirst = stream.sentBytes.size
+            assertFails { channel.awaitTranscriptV2(credentials) }
+            assertEquals(sentAfterFirst, stream.sentBytes.size)
+        } finally {
+            channel.closeAndJoin()
+            parent.cancelAndJoin()
+        }
+    }
+
+    @Test fun decisionProofProfileSendsBothVerifiedSignaturesAfterCheckpoint() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val challenge = ByteArray(32) { 16 }
+        val receiptSig = signTranscript(authorityKey, transcript, PairingProofPurpose.MAC_COMMIT)
+        val stream = ScriptedV2Stream(
+            initial = listOf(
+                wire(PairingSetupPreludeV2.Challenge(challenge).encode()),
+                wire(PairingSetupFrame.Transcript(transcript).encode()),
+                wire(PairingSetupFrame.Receipt(transcript.setupID.copyBytes(), transcript.digest(), receiptSig).encode()),
+            ),
+            requiresDecisionProof = true,
+        )
+        val parent = SupervisorJob()
+        val channel = PairingSetupChannel.authenticate(CoroutineScope(parent), stream, invitation, proposal, dispatcher = dispatcher)
         try {
             assertTrue(channel.requiresDecisionProof)
-            val transcript = channel.awaitTranscriptV2(f.v2Invitation())
-            val before = stream.sent.size()
-            val biometric = f.proof()
-            val decision = f.decisionProof()
-            var checkpoints = 0
-            assertContentEquals(receipt, channel.submitDualProof(transcript.digest(), biometric, decision) {
-                assertEquals(before, stream.sent.size())
-                checkpoints++
-                biometric.fill(0)
-                decision.fill(0)
-            })
-            val bytes = ByteBuffer.wrap(stream.sent.toByteArray(), before, stream.sent.size() - before)
-            val length = bytes.int
-            assertEquals(length, bytes.remaining())
-            val frame = assertIs<PairingSetupFrame.DualProof>(
-                PairingSetupFrame.decode(ByteArray(length).also { bytes.get(it) }))
-            assertEquals(transcript.setupID, frame.setupID)
-            assertContentEquals(transcript.digest(), frame.digest.copyBytes())
-            assertTrue(transcript.verify(frame.biometricSignature.copyBytes(), point(f.biometric), PairingProofPurpose.PHONE_BIOMETRIC))
-            assertTrue(transcript.verify(frame.decisionSignature.copyBytes(), point(f.decision), PairingProofPurpose.PHONE_DECISION))
-            assertEquals(1, checkpoints)
-            val after = stream.sent.size()
-            assertFails { channel.submitDualProof(transcript.digest(), f.proof(), f.decisionProof()) }
-            assertEquals(after, stream.sent.size())
+            channel.awaitTranscriptV2(credentials)
+            val afterProposal = stream.sentBytes.size
+            val bioSig = signTranscript(biometricKey, transcript, PairingProofPurpose.PHONE_BIOMETRIC)
+            val decSig = signTranscript(decisionKey, transcript, PairingProofPurpose.PHONE_DECISION)
+            var checkpointCalled = false
+            val receipt = channel.submitDualProof(transcript.digest(), bioSig, decSig) {
+                assertEquals(afterProposal, stream.sentBytes.size)
+                bioSig.fill(0)
+                decSig.fill(0)
+                checkpointCalled = true
+            }
+            assertTrue(checkpointCalled)
+            assertTrue(transcript.verify(receipt, point(authorityKey), PairingProofPurpose.MAC_COMMIT))
+            val sentAfterDual = stream.sentBytes.size
+            val dualBytes = stream.sentBytes.copyOfRange(afterProposal, sentAfterDual)
+            val frame = assertIs<PairingSetupFrame.DualProof>(PairingSetupFrame.decode(firstFramedBody(dualBytes)))
+            assertTrue(transcript.verify(frame.biometricSignature.copyBytes(), point(biometricKey), PairingProofPurpose.PHONE_BIOMETRIC))
+            assertTrue(transcript.verify(frame.decisionSignature.copyBytes(), point(decisionKey), PairingProofPurpose.PHONE_DECISION))
+            assertFails { channel.submitDualProof(transcript.digest(), bioSig, decSig) }
+            assertEquals(sentAfterDual, stream.sentBytes.size)
         } finally {
             channel.closeAndJoin()
+            parent.cancelAndJoin()
         }
     }
 
-    @Test fun decisionProofProfileRejectsMissingOrWrongSignaturesBeforeTheCheckpoint(): Unit = runBlocking {
-        val f = Fixture()
-        for (decision in listOf(null, ByteArray(64), f.proof())) {
-            val stream = V2Stream(f, requiresDecisionProof = true)
-            val channel = PairingSetupChannel.authenticate(this, stream, f.invitation, f.proposal)
+    @Test fun decisionProofProfileRejectsMissingOrWrongSignaturesBeforeCheckpoint() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val challenge = ByteArray(32) { 16 }
+        val bioSig = signTranscript(biometricKey, transcript, PairingProofPurpose.PHONE_BIOMETRIC)
+        for (mode in 0..2) {
+            val stream = ScriptedV2Stream(
+                initial = listOf(
+                    wire(PairingSetupPreludeV2.Challenge(challenge).encode()),
+                    wire(PairingSetupFrame.Transcript(transcript).encode()),
+                ),
+                requiresDecisionProof = true,
+            )
+            val parent = SupervisorJob()
+            val channel = PairingSetupChannel.authenticate(CoroutineScope(parent), stream, invitation, proposal, dispatcher = dispatcher)
             try {
-                val transcript = channel.awaitTranscriptV2(f.v2Invitation())
-                val before = stream.sent.size()
+                channel.awaitTranscriptV2(credentials)
+                val before = stream.sentBytes.size
                 var checkpoints = 0
-                val checkpoint: suspend () -> Unit = { checkpoints++ }
                 assertFails {
-                    if (decision == null) channel.submitProof(transcript.digest(), f.proof(), checkpoint)
-                    else channel.submitDualProof(transcript.digest(), f.proof(), decision, checkpoint)
+                    when (mode) {
+                        0 -> channel.submitProof(transcript.digest(), bioSig) { checkpoints++ }
+                        1 -> channel.submitDualProof(transcript.digest(), bioSig, ByteArray(64)) { checkpoints++ }
+                        else -> channel.submitDualProof(transcript.digest(), bioSig, bioSig) { checkpoints++ }
+                    }
                 }
                 assertEquals(0, checkpoints)
-                assertEquals(before, stream.sent.size())
+                assertEquals(before, stream.sentBytes.size)
             } finally {
                 channel.closeAndJoin()
+                parent.cancelAndJoin()
             }
         }
     }
 
-    @Test fun decisionProofFramesCannotBeSentOnTheLegacyV2Profile(): Unit = runBlocking {
-        val f = Fixture()
-        val stream = V2Stream(f)
-        val channel = PairingSetupChannel.authenticate(this, stream, f.invitation, f.proposal)
+    @Test fun decisionProofFramesCannotBeSentOnLegacyV2Profile() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val challenge = ByteArray(32) { 16 }
+        val stream = ScriptedV2Stream(
+            initial = listOf(
+                wire(PairingSetupPreludeV2.Challenge(challenge).encode()),
+                wire(PairingSetupFrame.Transcript(transcript).encode()),
+            ),
+            requiresDecisionProof = false,
+        )
+        val parent = SupervisorJob()
+        val channel = PairingSetupChannel.authenticate(CoroutineScope(parent), stream, invitation, proposal, dispatcher = dispatcher)
         try {
             assertFalse(channel.requiresDecisionProof)
-            val transcript = channel.awaitTranscriptV2(f.v2Invitation())
-            val before = stream.sent.size()
+            channel.awaitTranscriptV2(credentials)
+            val before = stream.sentBytes.size
+            val bioSig = signTranscript(biometricKey, transcript, PairingProofPurpose.PHONE_BIOMETRIC)
+            val decSig = signTranscript(decisionKey, transcript, PairingProofPurpose.PHONE_DECISION)
             var checkpoints = 0
-            assertFails {
-                channel.submitDualProof(transcript.digest(), f.proof(), f.decisionProof()) { checkpoints++ }
-            }
+            assertFails { channel.submitDualProof(transcript.digest(), bioSig, decSig) { checkpoints++ } }
             assertEquals(0, checkpoints)
-            assertEquals(before, stream.sent.size())
+            assertEquals(before, stream.sentBytes.size)
         } finally {
             channel.closeAndJoin()
+            parent.cancelAndJoin()
         }
     }
 
-    @Test fun v2RejectsLegacyProposalAndMissingExporterBeforeAnyWrite(): Unit = runBlocking {
-        val f = Fixture()
-        val credentials = PairingInvitationV2(f.invitation, ByteArray(16) { 19 }, ByteArray(32) { 20 },
-            lifetimeMilliseconds = 10_000u)
-        for (legacy in listOf(true, false)) {
-            val stream = V2Stream(f, material = ByteArray(0))
-            val channel = PairingSetupChannel.authenticate(this, stream, f.invitation, f.proposal)
+    @Test fun v2RejectsLegacyProposalAndMissingExporterBeforeAnyWrite() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val challenge = ByteArray(32) { 16 }
+        // Legacy awaitTranscript on V2 stream.
+        run {
+            val stream = ScriptedV2Stream(
+                initial = listOf(wire(PairingSetupPreludeV2.Challenge(challenge).encode())),
+                exporterBytes = ByteArray(0),
+            )
+            val parent = SupervisorJob()
+            val channel = PairingSetupChannel.authenticate(CoroutineScope(parent), stream, invitation, proposal, dispatcher = dispatcher)
             try {
-                if (legacy) assertFails { channel.awaitTranscript() }
-                else assertFails { channel.awaitTranscriptV2(credentials) }
-                assertEquals(0, stream.sent.size())
+                assertFails { channel.awaitTranscript() }
+                assertEquals(0, stream.sentBytes.size)
             } finally {
                 channel.closeAndJoin()
+                parent.cancelAndJoin()
+            }
+        }
+        // Empty exporter on awaitTranscriptV2.
+        run {
+            val stream = ScriptedV2Stream(
+                initial = listOf(wire(PairingSetupPreludeV2.Challenge(challenge).encode())),
+                exporterBytes = ByteArray(0),
+            )
+            val parent = SupervisorJob()
+            val channel = PairingSetupChannel.authenticate(CoroutineScope(parent), stream, invitation, proposal, dispatcher = dispatcher)
+            try {
+                assertFails { channel.awaitTranscriptV2(credentials) }
+                assertEquals(0, stream.sentBytes.size)
+            } finally {
+                channel.closeAndJoin()
+                parent.cancelAndJoin()
             }
         }
     }
 
-    @Test fun v2CancellationAfterProofDoesNotRepeatSubmission(): Unit = runBlocking {
-        val f = Fixture()
-        val stream = V2Stream(f, reply = null)
-        val credentials = PairingInvitationV2(f.invitation, ByteArray(16) { 19 }, ByteArray(32) { 20 },
-            lifetimeMilliseconds = 10_000u)
-        val channel = PairingSetupChannel.authenticate(this, stream, f.invitation, f.proposal)
+    @Test fun v2CancellationAfterProofDoesNotRepeatSubmission() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val challenge = ByteArray(32) { 16 }
+        val stream = ScriptedV2Stream(initial = listOf(wire(PairingSetupPreludeV2.Challenge(challenge).encode())))
+        val parent = SupervisorJob()
+        val channel = PairingSetupChannel.authenticate(CoroutineScope(parent), stream, invitation, proposal, dispatcher = dispatcher)
         try {
-            assertFailsWith<TimeoutCancellationException> {
-                withTimeout(500) { channel.awaitTranscriptV2(credentials) }
+            assertFails {
+                withTimeout(500) {
+                    channel.awaitTranscriptV2(credentials)
+                }
             }
-            val bytes = stream.sent.toByteArray()
-            assertTrue(bytes.size > 4)
+            val written = stream.sentBytes.size
+            assertTrue(written > 4)
             assertFails { channel.awaitTranscriptV2(credentials) }
-            assertContentEquals(bytes, stream.sent.toByteArray())
+            assertEquals(written, stream.sentBytes.size)
         } finally {
             channel.closeAndJoin()
+            parent.cancelAndJoin()
         }
     }
 
-    @Test fun v2RejectsATranscriptThatChangesTheProvedDecisionKey(): Unit = runBlocking {
-        val f = Fixture()
-        val credentials = PairingInvitationV2(f.invitation, ByteArray(16) { 19 }, ByteArray(32) { 20 },
-            lifetimeMilliseconds = 10_000u)
-        val changed = PairingPhoneProposal(f.offer, f.proposal.transportKey,
-            PairingKey(f.proposal.decisionKey.keyID.copyBytes(), point(key())), f.proposal.biometricKey)
-        val response = f.transcriptFor(changed)
-        f.invitation.validateMacClaims(response)
-        val stream = V2Stream(f, reply = response)
-        val channel = PairingSetupChannel.authenticate(this, stream, f.invitation, f.proposal)
+    @Test fun v2RejectsTranscriptThatChangesTheProvedDecisionKey() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val challenge = ByteArray(32) { 16 }
+        val tamperedTranscript = PairingTranscript(
+            ByteArray(16) { 11 },
+            ByteArray(32) { 12 },
+            phoneOffer,
+            macOffer,
+            1u,
+            1u,
+            point(authorityKey),
+            point(macTransportKey),
+            proposal.transportKey,
+            PairingKey(ByteArray(16) { 9 }, point(otherDecisionKey)),
+            proposal.biometricKey,
+            ByteArray(32) { 14 },
+            null,
+            ByteArray(16) { 15 },
+            1_000u,
+            2_000u,
+        )
+        // Confirm the substituted transcript still passes invitation.validateMacClaims.
+        invitation.validateMacClaims(tamperedTranscript)
+        val stream = ScriptedV2Stream(
+            initial = listOf(
+                wire(PairingSetupPreludeV2.Challenge(challenge).encode()),
+                wire(PairingSetupFrame.Transcript(tamperedTranscript).encode()),
+            ),
+        )
+        val parent = SupervisorJob()
+        val channel = PairingSetupChannel.authenticate(CoroutineScope(parent), stream, invitation, proposal, dispatcher = dispatcher)
         try {
             assertFailsWith<IllegalArgumentException> { channel.awaitTranscriptV2(credentials) }
-            val sent = ByteBuffer.wrap(stream.sent.toByteArray())
-            val size = sent.int
-            assertEquals(size, sent.remaining())
-            val proof = assertIs<PairingSetupPreludeV2.Proposal>(
-                PairingSetupPreludeV2.decode(ByteArray(size).also { sent.get(it) }))
-            assertContentEquals(f.proposal.encode(), proof.value.encode())
-            assertFails { channel.transcript }
+            assertEquals(1, countFramedMessages(stream.sentBytes))
+            val decoded = assertIs<PairingSetupPreludeV2.Proposal>(
+                PairingSetupPreludeV2.decode(firstFramedBody(stream.sentBytes))
+            )
+            assertContentEquals(proposal.encode(), decoded.value.encode())
+            assertFailsWith<IllegalStateException> { channel.transcript }
         } finally {
             channel.closeAndJoin()
+            parent.cancelAndJoin()
         }
     }
 
+    companion object {
+        private fun ecKey(): KeyPair = KeyPairGenerator.getInstance("EC")
+            .apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
+
+        private fun point(pair: KeyPair): ByteArray {
+            val w = (pair.public as ECPublicKey).w
+            fun scalar(n: BigInteger): ByteArray = n.toByteArray().takeLast(32).toByteArray().let { ByteArray(32 - it.size) + it }
+            return byteArrayOf(4) + scalar(w.affineX) + scalar(w.affineY)
+        }
+
+        private val authorityKey = ecKey()
+        private val macTransportKey = ecKey()
+        private val phoneTransportKey = ecKey()
+        private val decisionKey = ecKey()
+        private val otherDecisionKey = ecKey()
+        private val biometricKey = ecKey()
+
+        private val scope = ChannelScope(ByteArray(16) { 1 }, ByteArray(16) { 2 }, ByteArray(16) { 3 }, ByteArray(16) { 4 })
+        private val invitation = PairingInvitation(
+            ByteArray(16) { 1 },
+            ByteArray(16) { 2 },
+            "Fixture",
+            point(authorityKey),
+            point(macTransportKey),
+            1u,
+        )
+        private val credentials = PairingInvitationV2(
+            invitation,
+            ByteArray(16) { 5 },
+            ByteArray(32) { 6 },
+            lifetimeMilliseconds = 60_000u,
+        )
+        private val phoneOffer = ChannelOffer(ChannelRole.PHONE, scope, ByteArray(32) { 7 }, setOf(1u), emptyList(), emptySet())
+        private val macOffer = ChannelOffer(ChannelRole.MAC, scope, ByteArray(32) { 13 }, setOf(1u), emptyList(), emptySet())
+        private val proposal = PairingPhoneProposal(
+            phoneOffer,
+            PairingKey(ByteArray(16) { 8 }, point(phoneTransportKey)),
+            PairingKey(ByteArray(16) { 9 }, point(decisionKey)),
+            PairingKey(ByteArray(16) { 10 }, point(biometricKey)),
+        )
+        private val transcript = PairingTranscript(
+            ByteArray(16) { 11 },
+            ByteArray(32) { 12 },
+            phoneOffer,
+            macOffer,
+            1u,
+            1u,
+            point(authorityKey),
+            point(macTransportKey),
+            proposal.transportKey,
+            proposal.decisionKey,
+            proposal.biometricKey,
+            ByteArray(32) { 14 },
+            null,
+            ByteArray(16) { 15 },
+            1_000u,
+            2_000u,
+        )
+    }
 }

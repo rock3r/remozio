@@ -231,9 +231,10 @@ class PairingSetupChannel private constructor(
         // Injected streams cannot prove TLS peer identity or hardware key custody. Tests use them.
         internal suspend fun authenticate(parent: CoroutineScope, stream: PairingByteStream, invitation: PairingInvitation,
             proposal: PairingPhoneProposal, timeoutMillis: Long = 300_000,
+            dispatcher: CoroutineDispatcher = Dispatchers.IO,
         ): PairingSetupChannel {
             val owner = SupervisorJob(requireNotNull(parent.coroutineContext[Job]))
-            val scope = CoroutineScope(owner + Dispatchers.IO)
+            val scope = CoroutineScope(owner + dispatcher)
             var result: PairingSetupChannel? = null
             try {
                 result = PairingSetupChannel(owner, scope, stream, invitation, proposal, timeoutMillis)
@@ -248,9 +249,10 @@ class PairingSetupChannel private constructor(
 
         internal suspend fun connect(parent: CoroutineScope, stream: PairingByteStream, invitation: PairingInvitation,
             proposal: PairingPhoneProposal, timeoutMillis: Long = 300_000,
+            dispatcher: CoroutineDispatcher = Dispatchers.IO,
         ): PairingSetupChannel {
             val owner = SupervisorJob(requireNotNull(parent.coroutineContext[Job]))
-            val scope = CoroutineScope(owner + Dispatchers.IO)
+            val scope = CoroutineScope(owner + dispatcher)
             var result: PairingSetupChannel? = null
             try {
                 result = PairingSetupChannel(owner, scope, stream, invitation, proposal, timeoutMillis)
