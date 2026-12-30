@@ -42,6 +42,7 @@ internal class WakeHints(
     private val ends = mutableMapOf<CborValue.Bytes, Long>()
     private val explained = mutableSetOf<CborValue.Bytes>()
     private val arrivals = mutableMapOf<CborValue.Bytes, Long>()
+    private val reported = mutableSetOf<CborValue.Bytes>()
 
     init { require(waitMillis > 0 && shownRequestWaitMillis >= waitMillis && alertIntervalMillis > 0 && requestCoversWakeMillis > 0) }
 
@@ -81,6 +82,7 @@ internal class WakeHints(
 
     private fun finish(recordID: CborValue.Bytes, step: WakeStep) {
         arrivals.remove(recordID)?.let { measured(step, clock() - it) }
+        reported -= recordID
         waiting.value -= recordID
         quiet -= recordID
         explained -= recordID
@@ -107,10 +109,14 @@ internal class WakeHints(
         alertIfWaiting(recordID)
     }
 
-    /** Work without a usable arrival time is not measured. The first of several wakes counts. */
+    /**
+     * Work without a usable arrival time is not measured. The first of several wakes counts. After its alert, a new wake
+     * counts instead, because the Mac may never answer the old one.
+     */
     @Synchronized
     private fun arrived(recordID: CborValue.Bytes, receivedAt: Long) {
-        if (recordID in waiting.value && receivedAt in 1..clock()) arrivals.putIfAbsent(recordID, receivedAt)
+        if (recordID !in waiting.value || receivedAt !in 1..clock()) return
+        if (reported.remove(recordID)) arrivals[recordID] = receivedAt else arrivals.putIfAbsent(recordID, receivedAt)
     }
 
     @Synchronized
@@ -124,7 +130,7 @@ internal class WakeHints(
         // A connection that is still open brings every new request itself.
         if (explained.remove(recordID) && connected(recordID)) { arrivals -= recordID; return }
         // The arrival stays, so that a later answer of the Mac is measured too.
-        arrivals[recordID]?.let { measured(WakeStep.UNKNOWN_REQUEST_SHOWN, clock() - it) }
+        arrivals[recordID]?.let { measured(WakeStep.UNKNOWN_REQUEST_SHOWN, clock() - it); reported += recordID }
         val now = clock()
         val alert = alerted[recordID]?.let { now - it >= alertIntervalMillis } ?: true
         if (showGeneric(recordID, alert) == WakeNotificationResult.POSTED && alert) alerted[recordID] = now

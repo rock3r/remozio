@@ -647,7 +647,7 @@ struct PairedPhonesSheet: View {
                                                 if wakeable.contains(phone) {
                                                     Text("Gets notifications").font(.caption).foregroundStyle(.secondary)
                                                 } else {
-                                                    Text("Gets no notifications yet. On this phone, open Remozio and go to Settings > Notifications.")
+                                                    Text("Gets no notifications yet. Open Remozio on this phone. If that does not help, check Notifications in its settings.")
                                                         .font(.caption).fixedSize(horizontal: false, vertical: true)
                                                 }
                                             }
