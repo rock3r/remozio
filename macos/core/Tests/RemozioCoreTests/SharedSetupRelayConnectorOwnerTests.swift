@@ -17,7 +17,7 @@ final class SharedSetupRelayConnectorOwnerTests: XCTestCase, @unchecked Sendable
             let f = try DNSRecordFixture(); dns = f; _ = try f.retainCreated()
             let h = f.base.h, account = h.f.account
             let activity: ServiceReleaseActivityReference? = native ? try .init(services: h.services,
-                identities: [.transport: .init(device: 1, inode: 100), .gateway: .init(device: 1, inode: 101)]) : nil
+                identities: [.transport: .init(testVolume: 1, fileID: 100), .gateway: .init(testVolume: 1, fileID: 101)]) : nil
             let material = try RuntimePreparationMaterial.create(services: h.services, notValidBefore: Date().addingTimeInterval(-60),
                 notValidAfter: Date().addingTimeInterval(600), serviceActivity: activity)
             runtime = try material.reference

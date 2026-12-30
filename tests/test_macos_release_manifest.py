@@ -57,6 +57,9 @@ class ReleaseManifestBuildTests(unittest.TestCase):
                 if value[0] == 'runtime.activation-plan':
                     value[1] = [1, 2]
                     value[2] = [1, 2] if role == 8 else []
+                if value[0] == 'runtime.service-release-activity-reference':
+                    value[1] = [1]
+                    value[2] = [1] if role == 8 else []
                 if value[0] == 'setup.local-ipc':
                     value[1] = list(range(1, 11))
                     value[2] = list(range(1, 11))
@@ -640,7 +643,7 @@ class ReleaseManifestBuildTests(unittest.TestCase):
         activity = 'runtime.service-release-activity-reference'
         material = 'runtime.preparation-material'
         for role, declarations in by_role.items():
-            for name, versions in ((reference, [1, 2, 3]), (activity, [1])):
+            for name, versions in ((reference, [1, 2, 3]), (activity, [2])):
                 if role in (2, 4, 6, 8):
                     self.assertEqual(declarations[name], {0: name, 1: versions, 2: versions if role == 8 else [], 3: {}})
                 else:

@@ -21,7 +21,7 @@ final class ServiceReleaseActivityBarrier: @unchecked Sendable {
     private let owner: uid_t
     private let group: gid_t
     private let reader: uid_t
-    private let expected: PreparationFileIdentity
+    private let expected: UpdateAdmissionLockIdentity
     private let exclusiveAllowed: Bool
     private let verifyCurrent: @Sendable () throws -> Void
     private let verifyPolling: @Sendable () throws -> Void
@@ -35,7 +35,7 @@ final class ServiceReleaseActivityBarrier: @unchecked Sendable {
     static func fileName(_ role: ServiceAccountRole) -> String {
         role == .transport ? "transport.activity.lock" : "gateway.activity.lock"
     }
-    static func open(services: ServiceAccountPlan, role: ServiceAccountRole, expected: PreparationFileIdentity,
+    static func open(services: ServiceAccountPlan, role: ServiceAccountRole, expected: UpdateAdmissionLockIdentity,
                      verifyCurrent: @escaping @Sendable () throws -> Void,
                      verifyPolling: (@Sendable () throws -> Void)? = nil) throws -> ServiceReleaseActivityBarrier {
         guard let claim = services.claims.first(where: { $0.role == role }) else { throw GatewayPreparationError.changedScope }
@@ -49,7 +49,7 @@ final class ServiceReleaseActivityBarrier: @unchecked Sendable {
         return try .init(directory: directory, role: role, owner: 0, group: claim.number, reader: claim.number,
             expected: expected, exclusiveAllowed: false, verifyCurrent: verifyCurrent, verifyPolling: verifyPolling)
     }
-    static func openForUpdate(services: ServiceAccountPlan, role: ServiceAccountRole, expected: PreparationFileIdentity,
+    static func openForUpdate(services: ServiceAccountPlan, role: ServiceAccountRole, expected: UpdateAdmissionLockIdentity,
                               verifyCurrent: @escaping @Sendable () throws -> Void) throws -> ServiceReleaseActivityBarrier {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         guard let claim = services.claims.first(where: { $0.role == role }) else { throw GatewayPreparationError.changedScope }
@@ -59,7 +59,7 @@ final class ServiceReleaseActivityBarrier: @unchecked Sendable {
     }
     // Ordinary fixtures use retained ancestry and the current owner. No native entry accepts caller paths or ownership.
     init(directory: ReleaseDestinationLease, role: ServiceAccountRole, owner: uid_t, group: gid_t, reader: uid_t,
-         expected: PreparationFileIdentity, exclusiveAllowed: Bool, verifyCurrent: @escaping @Sendable () throws -> Void = {},
+         expected: UpdateAdmissionLockIdentity, exclusiveAllowed: Bool, verifyCurrent: @escaping @Sendable () throws -> Void = {},
          verifyPolling: (@Sendable () throws -> Void)? = nil) throws {
         self.directory = directory; self.role = role; self.owner = owner; self.group = group; self.reader = reader
         self.expected = expected; self.exclusiveAllowed = exclusiveAllowed; self.verifyCurrent = verifyCurrent
@@ -158,13 +158,13 @@ final class ServiceReleaseActivityBarrier: @unchecked Sendable {
         try Self.inspect(fd, parent: parent, role: role, owner: owner, group: group, expected: expected)
     }
     private static func inspect(_ fd: Int32, parent: Int32, role: ServiceAccountRole, owner: uid_t, group: gid_t,
-                                expected: PreparationFileIdentity) throws {
+                                expected: UpdateAdmissionLockIdentity) throws {
         var held = stat(), named = stat()
         guard fstat(fd, &held) == 0, fstatat(parent, fileName(role), &named, AT_SYMLINK_NOFOLLOW) == 0 else {
             throw JournalLeaseError.system(errno)
         }
-        guard held.st_dev == named.st_dev, held.st_ino == named.st_ino,
-              UInt32(bitPattern: held.st_dev) == expected.device, held.st_ino == expected.inode else { throw JournalLeaseError.identityChanged }
+        try UpdateAdmissionLockIdentity.requireSameFile(held, named)
+        guard try UpdateAdmissionLockIdentity.read(from: fd) == expected else { throw JournalLeaseError.identityChanged }
         guard held.st_uid == owner, held.st_gid == group, held.st_mode & 0o7777 == 0o440,
               held.st_size == 0, held.st_nlink == 1 else { throw JournalLeaseError.unsafeMetadata }
         let flags = fcntl(fd, F_GETFD), status = fcntl(fd, F_GETFL)

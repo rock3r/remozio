@@ -29,7 +29,7 @@ final class RuntimeActivationFixture {
         try machine.retainServiceAccountPlan(services); try machine.completeServiceAccountPlan(services)
         let now = Date()
         let activity: ServiceReleaseActivityReference? = nativeConsumerHosts ? try .init(services: services,
-            identities: [.transport: .init(device: 1, inode: 100), .gateway: .init(device: 1, inode: 101)]) : nil
+            identities: [.transport: .init(testVolume: 1, fileID: 100), .gateway: .init(testVolume: 1, fileID: 101)]) : nil
         material = try .create(services: services, notValidBefore: now.addingTimeInterval(-60),
             notValidAfter: now.addingTimeInterval(600), serviceActivity: activity,
             auditDeliveryVersion: (materialAuditDelivery ?? auditDelivery) ? 1 : nil)
