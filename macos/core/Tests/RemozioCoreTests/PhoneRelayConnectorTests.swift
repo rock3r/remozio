@@ -187,6 +187,7 @@ final class PhoneRelayConnectorTests: XCTestCase, @unchecked Sendable {
             var address: PushRelayEndpoint?
             var paths: [String] = []
             var refusals: [PhoneRelaySocketError] = []
+            var events: [PhoneRelayEvent] = []
         }
         let state: Mutex<State>
         let port = PhoneRelayPort()
@@ -200,7 +201,7 @@ final class PhoneRelayConnectorTests: XCTestCase, @unchecked Sendable {
                         try self.key.signature(for: $0).rawRepresentation
                     }
                 return try .decode(upgrade.encode())
-            }, port: self.port, timing: timing, open: { request, subprotocol in
+            }, port: self.port, timing: timing, log: { event in self.state.withLock { $0.events.append(event) } }, open: { request, subprotocol in
                 let refusal = self.state.withLock { state in
                     state.paths.append(request.url!.absoluteString)
                     return state.refusals.isEmpty ? nil : state.refusals.removeFirst()
@@ -324,6 +325,36 @@ final class PhoneRelayConnectorTests: XCTestCase, @unchecked Sendable {
         try await withRelay(refusals: [.refused(status: 429, retryAfterSeconds: 1)]) { mac, _, _ in
             XCTAssertGreaterThanOrEqual(ContinuousClock.now - started, .seconds(1))
             XCTAssertEqual(mac.state.withLock { $0.paths.count }, 2)
+        }
+    }
+
+    func testTheLogNamesEachStepOfAPhoneConnection() async throws {
+        try await withRelay(refusals: [.refused(status: 403, retryAfterSeconds: nil), .failed]) { mac, relay, echo in
+            let phone = try relay.phoneArrives()
+            try await until { echo.open.withLock { $0.count == 1 } }
+            phone.close()
+            try await until { mac.state.withLock { $0.events.count == 5 } }
+            mac.state.withLock { $0.address = nil }
+            try await until { mac.state.withLock { $0.events.count == 6 } }
+            let lines = mac.state.withLock { $0.events.map(\.line) }
+            // The times differ in each run.
+            XCTAssertEqual(lines.map { $0.replacing(/(elapsed|lived)_ms=\d+/) { "\($0.1)_ms=N" } }, [
+                "relay_control_ended reason=refused status=403 retry_ms=20",
+                "relay_control_ended reason=unreachable retry_ms=40",
+                "relay_control_opened elapsed_ms=N",
+                "relay_phone_opened elapsed_ms=N",
+                "relay_phone_ended lived_ms=N",
+                "relay_control_ended reason=changed lived_ms=N retry_ms=0",
+            ])
+        }
+    }
+
+    func testTheLogSaysWhyAPhoneDidNotReachTheListener() async throws {
+        try await withRelay { mac, relay, _ in
+            mac.state.withLock { $0.refusals = [.refused(status: 429, retryAfterSeconds: nil)] }
+            _ = try relay.phoneArrives()
+            try await until { mac.state.withLock { $0.events.count == 2 } }
+            guard case .phoneFailed(.relay, status: 429, _) = mac.state.withLock({ $0.events[1] }) else { return XCTFail("wrong reason") }
         }
     }
 
