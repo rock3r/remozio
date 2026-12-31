@@ -134,7 +134,7 @@ final class UninstallLegacyActivityTests: XCTestCase {
         let (fixture, inventory) = try fresh()
         XCTAssertThrowsError(try coordinator(fixture, inventory: inventory, releaseDigest: Data(repeating: 0, count: 32)))
         let writer = try fixture.open()
-        _ = try writer.begin(parent: "/synthetic/staged-release", ancestry: [.init(device: 1, inode: 2)])
+        _ = try writer.begin(parent: "/synthetic/staged-release", ancestry: [.init(testVolume: 1, fileID: 2)])
         try writer.close()
         XCTAssertThrowsError(try coordinator(fixture, inventory: inventory))
         let (damaged, damagedInventory) = try fresh()

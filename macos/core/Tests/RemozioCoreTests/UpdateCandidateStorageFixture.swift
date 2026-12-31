@@ -29,7 +29,7 @@ final class UpdateCandidateStorageFixture {
             formats.append(try .init(name: UpdateSchedulingCandidateRecord.formatName, readers: [1], writers: [1]))
             if admission { formats.append(try .init(name: UpdateAdmissionRegistrationRecord.formatName, readers: [1, 2], writers: [2])) }
             if activation { formats.append(try .init(name: MachineUpdateActivationRecord.formatName, readers: [1, 2, 5, 6], writers: [5, 6])) }
-            if replacement { formats.append(try .init(name: MachineUpdateReplacementRecord.formatName, readers: [1], writers: [1])) }
+            if replacement { formats.append(try .init(name: MachineUpdateReplacementRecord.formatName, readers: [2], writers: [2])) }
             if installedReadiness {
                 for required in try MachineUpdateAuthorityReadinessJobTransition.formatRequirements where required.role == component.role {
                     if let index = formats.firstIndex(where: { $0.name == required.name }) {
@@ -60,7 +60,7 @@ final class UpdateCandidateStorageFixture {
         try UpdateSchedulingCurrentCandidate.enableStorageInLease(installedRelease: release, policy: policy, store: store)
     }
     func copy(release candidate: SignedReleaseEvidence? = nil) throws -> PreparationIntentRecord {
-        let intent = try store.begin(parent: destination.path, ancestry: destination.preparationAncestry())
+        let intent = try store.begin(parent: destination.path, ancestry: destination.storedAncestry())
         let path = URL(fileURLWithPath: destination.path).appendingPathComponent(intent.bundleName)
         try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false)
         XCTAssertEqual(chmod(path.path, 0o755), 0)
@@ -69,7 +69,7 @@ final class UpdateCandidateStorageFixture {
         XCTAssertEqual(chmod(payload.path, 0o644), 0)
         let signed = candidate ?? release
         let record = try store.recordCopy(id: intent.id, expectedRevision: intent.revision,
-            identity: destination.preparationCopyIdentity(name: intent.bundleName), digest: DurableReleasePreparation.digest(signed))
+            identity: destination.storedCopyIdentity(name: intent.bundleName), digest: DurableReleasePreparation.digest(signed))
         inspectedCopies[record.id] = signed
         return record
     }
@@ -108,8 +108,8 @@ final class UpdateCandidateStorageFixture {
         let candidate = try XCTUnwrap(store.updateCandidate())
         return try .captureInLease(activation: activation, machine: store, directory: directory, quiescence: quiet,
             readPolicies: policyCaptures, inspectCandidate: {
-                guard try self.destination.preparationAncestry() == candidate.preparation.ancestry,
-                      try self.destination.preparationCopyIdentity(name: candidate.preparation.bundleName) == candidate.preparation.copyIdentity else {
+                guard try self.destination.storedAncestry() == candidate.preparation.ancestry,
+                      try self.destination.storedCopyIdentity(name: candidate.preparation.bundleName) == candidate.preparation.copyIdentity else {
                     throw MachineUpdateActivationError.changedScope
                 }
                 _ = try self.destination.inspectCopiedTree(name: candidate.preparation.bundleName)

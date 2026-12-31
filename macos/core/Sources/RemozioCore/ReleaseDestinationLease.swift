@@ -149,6 +149,28 @@ public final class ReleaseDestinationLease {
             return .init(device: UInt32(bitPattern: info.st_dev), inode: info.st_ino)
         }
     }
+    /// The folder identities to keep in a stored record. macOS can give a volume another device number at each restart,
+    /// so `preparationAncestry` is only for checks inside one running process. The first folder `/` is always the running
+    /// system. It is left out, because a macOS update can replace that volume.
+    func storedAncestry() throws -> [UpdateAdmissionLockIdentity] {
+        try validate()
+        return try nodes.filter { !($0.parent == nil && $0.name == "/") }.map { try UpdateAdmissionLockIdentity.read(from: $0.fd) }
+    }
+    /// The identity of a bundle in this folder to keep in a stored record.
+    func storedCopyIdentity(name: String) throws -> UpdateAdmissionLockIdentity {
+        let named = try preparationCopyIdentity(name: name)
+        return try withDirectory { parent in
+            let fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { throw JournalLeaseError.system(errno) }
+            defer { Darwin.close(fd) }
+            var held = stat()
+            guard fstat(fd, &held) == 0 else { throw JournalLeaseError.system(errno) }
+            let identity = try UpdateAdmissionLockIdentity.read(from: fd)
+            guard PreparationFileIdentity(device: UInt32(bitPattern: held.st_dev), inode: held.st_ino) == named,
+                  try preparationCopyIdentity(name: name) == named else { throw JournalLeaseError.identityChanged }
+            return identity
+        }
+    }
     private func retain(_ fd: Int32, parent: Int32?, name: String) throws {
         guard fd >= 0 else { throw JournalLeaseError.system(errno) }
         do {
