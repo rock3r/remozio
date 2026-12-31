@@ -216,6 +216,10 @@
 "Allow Remozio in System Settings" = "Allow Remozio in System Settings";
 "Could not check this Mac" = "Could not check this Mac";
 "Remozio is not running" = "Remozio is not running";
+"Remozio needs a repair" = "Remozio needs a repair";
+"Its saved data did not pass a safety check. You cannot approve commands now." = "Its saved data did not pass a safety check. You cannot approve commands now.";
+"Remozio needs a repair before it can be removed. Its saved data did not pass a safety check." = "Remozio needs a repair before it can be removed. Its saved data did not pass a safety check.";
+"Remozio needs a repair before the setup can continue." = "Remozio needs a repair before the setup can continue.";
 "Could not check your phones" = "Could not check your phones";
 "No phone paired yet" = "No phone paired yet";
 "Pair your phone again" = "Pair your phone again";

@@ -6,6 +6,8 @@ public enum UninstallDrainStatus: UInt64, Sendable {
     case inactive = 0, admissionClosed = 1, activityQuiesced = 2, recoveryRequired = 3, retry = 4, cancelOnly = 5
     case removalCommitted = 6
     case activityTimedOut = 7
+    /// No uninstall started, but the saved state failed a check. `recoveryRequired` is only for an uninstall.
+    case repairRequired = 8
 
     static func readFailure(_ error: Error) -> Self {
         if let lease = error as? JournalLeaseError {

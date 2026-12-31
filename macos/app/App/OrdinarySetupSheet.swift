@@ -64,6 +64,7 @@ struct FocusRingScrollView<Content: View>: View {
 }
 
 struct OrdinarySetupSheet<Legacy: View>: View {
+    let needsRepair: Bool
     let legacy: () -> Legacy
     @Environment(\.dismiss) private var dismiss
     @State private var controls = MacOrdinarySetupControls()
@@ -73,7 +74,10 @@ struct OrdinarySetupSheet<Legacy: View>: View {
     @State private var custodyAccepted = false
     @State private var work: Task<Void, Never>?
 
-    init(@ViewBuilder legacy: @escaping () -> Legacy) { self.legacy = legacy }
+    init(needsRepair: Bool = false, @ViewBuilder legacy: @escaping () -> Legacy) {
+        self.needsRepair = needsRepair
+        self.legacy = legacy
+    }
 
     private var request: AccountEnrollmentRequest? {
         let selected = controls.progress.progress?.allowedTargetUIDs ?? targets
@@ -86,6 +90,8 @@ struct OrdinarySetupSheet<Legacy: View>: View {
                                                 requestIsValid: request != nil) {
         case .progressRead:
             return OrdinarySetupContent.readingProgress
+        case .serviceReady where needsRepair:
+            return OrdinarySetupContent.needsRepair
         case .serviceReady:
             return "Setup progress is not available yet. Remozio is trying again."
         case .availableProgress:
@@ -113,7 +119,7 @@ struct OrdinarySetupSheet<Legacy: View>: View {
                 OrdinarySetupContent(ownerName: NSFullUserName(), users: users,
                     savedTargets: controls.progress.progress?.allowedTargetUIDs, step: controls.step, rows: controls.rows,
                     notice: controls.notice, working: controls.working && !controls.retrying,
-                    retrying: controls.retrying, reading: controls.reading, completed: controls.completed,
+                    retrying: controls.retrying && !needsRepair, reading: controls.reading, completed: controls.completed,
                     continuing: controls.isContinuing, canStart: controls.canStart && request != nil && custodyAccepted,
                     startBlockedReason: startBlockedReason, canCancel: controls.canCancel, canClose: controls.canClose,
                     targets: $targets, policyAccepted: $policyAccepted,
@@ -154,6 +160,8 @@ struct OrdinarySetupSheet<Legacy: View>: View {
 struct OrdinarySetupContent: View {
     /// The setup service refuses to continue only an account that has a saved import.
     static let importedSetup: LocalizedStringKey = "This setup started with a setup file. To continue, open the same file with Import setup file… in the “…” menu of the main window."
+
+    static let needsRepair: LocalizedStringKey = "Remozio needs a repair before the setup can continue."
 
     static let readingProgress: LocalizedStringKey = "Reading the setup progress. This can take a minute when the Mac is busy."
 
