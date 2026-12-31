@@ -7,14 +7,19 @@ enum RuntimePublishedArtifactValidation {
         let path: String
         let bytes: Data
         let access: Access
+        /// Set only for the policy file, whose grants can change after setup.
+        var elevationPolicy: CommandElevationPolicy? = nil
         var description: String { "RuntimePublishedArtifact(redacted)" }
         var debugDescription: String { description }
+
+        func accepts(_ actual: Data) -> Bool { actual == bytes || elevationPolicy?.acceptsCurrent(actual) == true }
     }
     static func artifacts(bundle: RuntimeConfigurationBundle, material: RuntimePreparationMaterial) throws -> [Artifact] {
         guard let transport = material.services.claims.first(where: { $0.role == .transport }) else { throw RuntimePreparationError.incomplete }
         let owner = material.services.ownerUID, paths = bundle.paths
         var result: [Artifact] = [
-            .init(path: paths.policy, bytes: bundle.elevationPolicy.canonicalBytes, access: .privateRoot),
+            .init(path: paths.policy, bytes: bundle.elevationPolicy.canonicalBytes, access: .privateRoot,
+                elevationPolicy: bundle.elevationPolicy),
             .init(path: paths.commandConfiguration, bytes: bundle.command.canonicalBytes, access: .privateRoot),
             .init(path: paths.transportIdentity, bytes: material.transportIdentity, access: .servicePrivate(transport.number)),
             .init(path: paths.transportConfiguration, bytes: bundle.transport.canonicalBytes, access: .publicRoot),
@@ -36,7 +41,7 @@ enum RuntimePublishedArtifactValidation {
         try verifyCurrent()
         for artifact in try artifacts(bundle: bundle, material: material) {
             try verifyCurrent(); let actual = try read(artifact); try verifyCurrent()
-            if actual == artifact.bytes { continue }
+            if artifact.accepts(actual) { continue }
             guard artifact.path == bundle.paths.commandConfiguration,
                   bundle.command.presence.pairing?.decisionProofRequired == true,
                   let (retained, intent) = try retainedColdDisable?(), retained.canonicalBytes == actual else {

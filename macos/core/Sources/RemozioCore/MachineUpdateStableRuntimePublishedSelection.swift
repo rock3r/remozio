@@ -114,7 +114,7 @@ struct MachineUpdateStableRuntimePublishedSelection: CustomStringConvertible, Cu
         try verify()
         for artifact in artifacts {
             try verify(); let actual = try read(artifact); try verify()
-            guard actual == artifact.bytes else { throw AdministrativeSetupPublicationError.conflictingConfiguration }
+            guard artifact.accepts(actual) else { throw AdministrativeSetupPublicationError.conflictingConfiguration }
         }
         try verify()
     }
