@@ -11,6 +11,7 @@ struct RenderSetupPreview {
         let states: [(String, MainWindowState, Bool)] = [
             ("checking", .checking, false), ("needs-installation", .needsInstallation, false), ("needs-setup", .needsSetup, false), ("setup-unfinished", .setupUnfinished, false),
             ("uninstall-unfinished", .uninstallUnfinished, false),
+            ("needs-repair", .needsRepair, false),
             ("system-approval", .needsSystemApproval, false), ("not-running", .notRunning, false), ("no-phone", .noPhone, false),
             ("new-pairing", .needsNewPairing, false), ("ready", .ready(phones: 1, name: "Pixel 11 Pro"), false),
             ("ready-unnamed", .ready(phones: 1), false), ("ready-late", .ready(phones: 2), true),
@@ -121,6 +122,7 @@ struct RenderSetupPreview {
             ("reading", [.unknown, .unknown, .unknown, .unknown], nil, true),
             ("retrying", [.unknown, .unknown, .unknown, .unknown], .unavailable, false),
             ("unavailable", [.unknown, .unknown, .unknown, .unknown], .unavailable, false),
+            ("needs-repair", [.unknown, .unknown, .unknown, .unknown], .unavailable, false),
             ("running", [.done, .done, .running, .pending], .running, true),
             ("incomplete", [.done, .done, .incomplete, .pending], .incomplete, false),
             ("interrupted", [.done, .done, .interrupted, .pending], .interrupted, false),
@@ -134,13 +136,15 @@ struct RenderSetupPreview {
                 MacOrdinarySetupControls.Row(phase: $0, state: $1, elapsedMilliseconds: $1 == .running ? 240_000 : nil)
             }
             let retrying = name == "retrying", reading = name == "reading"
-            let firstRun = name == "choices" || name == "unavailable" || retrying || reading
+            let needsRepair = name == "needs-repair"
+            let firstRun = name == "choices" || needsRepair || name == "unavailable" || retrying || reading
             let step: MacOrdinarySetupControls.Step = reading ? .reading : firstRun || name == "reopened" ? .choices : .progress
             let view = OrdinarySetupContent(ownerName: "Taylor", users: SampleModel.users,
                 savedTargets: firstRun ? nil : [0], step: step, rows: rows,
                 notice: notice, working: working, retrying: retrying, reading: reading, completed: name == "done", continuing: !firstRun,
                 canStart: !working && notice != .unavailable && notice != .retained,
                 startBlockedReason: reading ? OrdinarySetupContent.readingProgress
+                    : needsRepair ? OrdinarySetupContent.needsRepair
                     : retrying ? "Setup progress is not available yet. Remozio is trying again."
                     : notice == .unavailable ? "Setup progress is unavailable. Refresh to try again."
                     : notice == .retained ? OrdinarySetupContent.importedSetup : nil,

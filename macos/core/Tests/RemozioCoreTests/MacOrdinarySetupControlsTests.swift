@@ -218,6 +218,25 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         XCTAssertTrue(model.canStart)
     }
 
+    /// The automatic reads end after a while, but the reason stays the same until a read succeeds.
+    func testANeededRepairIsTheReasonDuringAndAfterTheAutomaticReads() async {
+        let seen = Mutex([MacOrdinarySetupControls.StartRequirement?]()), box = Mutex<MacOrdinarySetupControls?>(nil)
+        let attempts = MacOrdinarySetupControls.retryDelays.count + 1
+        let model = loading(Driver(progressFailure: AdministrativeSetupChannelError.closed, progressFailureCount: attempts)) { _ in
+            let model = box.withLock { $0 }
+            let requirement = await model?.missingStartRequirement(policyAccepted: true, custodyAccepted: true, requestIsValid: true, needsRepair: true)
+            seen.withLock { $0.append(requirement) }
+        }
+        box.withLock { $0 = model }
+        await model.load()
+        XCTAssertEqual(seen.withLock { $0 }, Array(repeating: .repair, count: attempts - 1))
+        XCTAssertFalse(model.retrying)
+        XCTAssertEqual(model.missingStartRequirement(policyAccepted: false, custodyAccepted: false, requestIsValid: false, needsRepair: true),
+            .repair)
+        await model.refresh()
+        XCTAssertNil(model.missingStartRequirement(policyAccepted: true, custodyAccepted: true, requestIsValid: true, needsRepair: true))
+    }
+
     func testLoadStopsAfterTheLastDelayAndLeavesRefresh() async {
         let waits = Mutex([Duration]()), attempts = MacOrdinarySetupControls.retryDelays.count + 1
         let driver = Driver(progressFailure: AdministrativeSetupChannelError.closed, progressFailureCount: attempts)

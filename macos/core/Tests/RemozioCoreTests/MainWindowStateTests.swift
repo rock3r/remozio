@@ -7,9 +7,10 @@ final class MainWindowStateTests: XCTestCase {
                        notice: MacSetupServiceNotice? = nil, configured: Bool? = true,
                        problem: MacServiceProblem? = nil, destination: RequestDestination? = nil,
                        phones: MainWindowState.Phones? = nil, phonesUnavailable: Bool = false,
-                       checkingSetup: Bool = false, unfinishedSetup: Bool = false, unfinishedUninstall: Bool = false) -> MainWindowState {
+                       checkingSetup: Bool = false, unfinishedSetup: Bool = false, unfinishedUninstall: Bool = false,
+                       needsRepair: Bool = false) -> MainWindowState {
         .init(service: service, operation: operation, notice: notice, configured: configured, checkingSetup: checkingSetup, unfinishedSetup: unfinishedSetup,
-            unfinishedUninstall: unfinishedUninstall, problem: problem, destination: destination,
+            unfinishedUninstall: unfinishedUninstall, needsRepair: needsRepair, problem: problem, destination: destination,
             phones: phones, phonesUnavailable: phonesUnavailable)
     }
 
@@ -53,6 +54,20 @@ final class MainWindowStateTests: XCTestCase {
             XCTAssertEqual(actual.action, .finishUninstall)
         }
         XCTAssertEqual(state(.requiresApproval, unfinishedUninstall: true), .needsSystemApproval)
+    }
+
+    /// Neither the setup nor a restart of the services can repair the saved state, so the window offers no action.
+    func testASavedStateThatNeedsARepairComesBeforeTheSetupAndTheServices() {
+        for (configured, unfinishedSetup): (Bool, Bool) in [(true, false), (false, false), (true, true)] {
+            let actual = state(configured: configured, problem: .keepsStopping(.code(78)), checkingSetup: true,
+                unfinishedSetup: unfinishedSetup, needsRepair: true)
+            XCTAssertEqual(actual, .needsRepair)
+            XCTAssertNil(actual.action)
+            XCTAssertFalse(actual.working)
+        }
+        XCTAssertEqual(state(unfinishedUninstall: true, needsRepair: true), .uninstallUnfinished)
+        XCTAssertEqual(state(.requiresApproval, needsRepair: true), .needsSystemApproval)
+        XCTAssertEqual(state(destination: .phones, phones: .init(usable: 1, needNewPairing: 0), needsRepair: true), .ready(phones: 1))
     }
 
     /// After a restart during an uninstall, "Remozio is not running" sent the user to the setup.

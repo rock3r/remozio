@@ -251,6 +251,22 @@ final class SetupUninstallXPCWireTests: XCTestCase {
         try checkStatusReply(.recoveryRequired, code: 3)
     }
 
+    func testAStateThatNeedsARepairHasItsOwnStatusCode() throws {
+        try checkStatusReply(.repairRequired, code: 8)
+    }
+
+    /// Only an uninstall record makes a failed read an uninstall that must be recovered.
+    func testAFailedReadWithoutAnUninstallRecordNeedsARepair() {
+        typealias Owner = SetupUninstallServiceOwner
+        XCTAssertEqual(Owner.status(readFailure: .recoveryRequired, requireFenceAbsent: {}), .repairRequired)
+        XCTAssertEqual(Owner.status(readFailure: .retry, requireFenceAbsent: {}), .retry)
+        for failure: UninstallDrainStatus in [.recoveryRequired, .retry] {
+            XCTAssertEqual(Owner.status(readFailure: failure, requireFenceAbsent: { throw UpdateAdmissionBarrierError.busy }), failure)
+        }
+        XCTAssertEqual(Owner.status(readFailure: .recoveryRequired, requireFenceAbsent: { throw JournalLeaseError.busy }), .retry)
+        XCTAssertEqual(Owner.status(readFailure: .retry, requireFenceAbsent: { throw JournalLeaseError.unsafeMetadata }), .recoveryRequired)
+    }
+
     func testCommittedStatusAndRefusalHaveDedicatedCodes() throws {
         try checkStatusReply(.removalCommitted, code: 6)
         let removal = SetupUninstallReplyError(UninstallDrainError.removalCommitted)

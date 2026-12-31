@@ -197,6 +197,9 @@ private struct MainWindow: View {
                 // Setup or import may have finished the setup, so what the window read before does not count any more.
                 if closed != nil { checkedSetupOnce = checkedSetupOnce || savedSetup.settled; savedSetup = .init() }
             }
+            .onChange(of: savedSetup.progress.loaded) { _, loaded in
+                if loaded { uninstall.unfinished.setupCouldBeRead() }
+            }
             .task(id: readsSavedSetup) {
                 guard readsSavedSetup else { return }
                 await savedSetup.watchUnfinishedSetup()
@@ -211,7 +214,7 @@ private struct MainWindow: View {
                     switch sheet {
                     case .pairing: PairingSheet()
                     case .pairedPhones: PairedPhonesSheet(rePairControls: rePairControls)
-                    case .setup: OrdinarySetupSheet { AccountSetupSheet() }
+                    case .setup: OrdinarySetupSheet(needsRepair: needsRepair) { AccountSetupSheet() }
                     case .importSetup:
                         SetupFilePreview(setup: setup, accountPreparation: { AnyView(AccountSetupSheet(importingSetupFile: true)) })
                     }
@@ -224,10 +227,13 @@ private struct MainWindow: View {
         .init(service: setupChecked ? setup.state : nil, operation: setup.operation, notice: setup.notice,
             configured: presence.checked ? presence.configured : nil,
             checkingSetup: checksSetup, unfinishedSetup: savedSetup.hasUnfinishedSetup,
-            unfinishedUninstall: uninstall.unfinished.found, problem: services.problem,
+            unfinishedUninstall: uninstall.unfinished.found, needsRepair: needsRepair, problem: services.problem,
             destination: presence.status?.routing.destination,
             phones: phones.map { .init($0) }, phonesUnavailable: phonesUnavailable)
     }
+
+    /// The last answer counts until the setup service can read the setup again.
+    private var needsRepair: Bool { uninstall.unfinished.needsRepair && (!savedSetup.settled || savedSetup.notice == .unavailable) }
 
     private var lateNotifications: Bool {
         guard let phones else { return false }

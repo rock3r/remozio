@@ -126,7 +126,7 @@ public final class MacUninstallControls {
                 }
             case .activityTimedOut:
                 throw SetupUninstallReplyError.activityTimedOut
-            case .inactive, .cancelOnly, .recoveryRequired:
+            case .inactive, .cancelOnly, .recoveryRequired, .repairRequired:
                 throw SetupUninstallReplyError.uninstallRecoveryRequired
             }
         }
@@ -195,6 +195,8 @@ public final class MacUninstallControls {
 @MainActor @Observable
 public final class MacUnfinishedUninstall {
     public private(set) var found = false
+    /// No uninstall started, but the service refuses to use the saved state of Remozio.
+    public private(set) var needsRepair = false
     /// False until the service answers. Several failed reads count as an answer, because a broken service never gives one.
     public private(set) var checked = false
     @ObservationIgnored private let openChannel: @MainActor () async throws -> MacSetupRecoveryChannel
@@ -222,6 +224,7 @@ public final class MacUnfinishedUninstall {
             if let status, status != .retry {
                 guard !Task.isCancelled else { return }
                 // The other states either need no attention or cannot continue from the app.
+                needsRepair = status == .repairRequired
                 found = status == .admissionClosed || status == .activityQuiesced || status == .removalCommitted
                 checked = true
                 if !found { return }
@@ -229,6 +232,9 @@ public final class MacUnfinishedUninstall {
             do { try await pause() } catch { return }
         }
     }
+
+    /// The saved state passed the checks again, so an earlier answer about a repair no longer counts.
+    public func setupCouldBeRead() { needsRepair = false }
 
     private func read() async -> UninstallDrainStatus? {
         guard let channel = try? await openChannel() else { return nil }

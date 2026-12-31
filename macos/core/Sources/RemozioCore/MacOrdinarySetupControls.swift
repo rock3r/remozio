@@ -109,7 +109,7 @@ public final class MacOrdinarySetupControls {
         case authorizing, running, stopping, cancelled, authorizationFailed, interrupted, incomplete, retained, unavailable
     }
     public enum StartRequirement: Equatable, Sendable {
-        case progressRead, serviceReady, availableProgress, commandPolicyAndFileCustody, commandPolicy, fileCustody, validTargetUIDs, setupFile
+        case progressRead, serviceReady, availableProgress, repair, commandPolicyAndFileCustody, commandPolicy, fileCustody, validTargetUIDs, setupFile
     }
     public struct Row: Identifiable, Equatable, Sendable {
         public let phase: Phase
@@ -167,12 +167,13 @@ public final class MacOrdinarySetupControls {
     public var canStart: Bool {
         mode == .compound && progress.loaded && !working && !completed && notice != .retained && notice != .unavailable
     }
+    /// `needsRepair` says why progress cannot be read. It does not matter once progress can be read again.
     public func missingStartRequirement(policyAccepted: Bool, custodyAccepted: Bool,
-                                        requestIsValid: Bool) -> StartRequirement? {
-        if retrying { return .serviceReady }
+                                        requestIsValid: Bool, needsRepair: Bool = false) -> StartRequirement? {
+        if retrying { return needsRepair ? .repair : .serviceReady }
         if mode == .compound && reading && !completed { return .progressRead }
         if notice == .retained && !completed { return .setupFile }
-        guard canStart else { return needsRefreshToStart ? .availableProgress : nil }
+        guard canStart else { return needsRefreshToStart ? (needsRepair ? .repair : .availableProgress) : nil }
         switch (policyAccepted, custodyAccepted) {
         case (false, false): return .commandPolicyAndFileCustody
         case (false, true): return .commandPolicy

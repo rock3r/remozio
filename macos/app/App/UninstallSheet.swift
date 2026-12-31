@@ -137,6 +137,8 @@ struct UninstallSheet: View {
                     progress("Checking if Remozio can be removed…")
                 } else if controls.status == .retry {
                     Text("Remozio is busy. Try again.")
+                } else if controls.status == .repairRequired {
+                    Text("Remozio needs a repair before it can be removed. Its saved data did not pass a safety check.")
                 } else if controls.status == .recoveryRequired || controls.status == .cancelOnly || controls.removalResult == .unconfirmed {
                     Text("Use the matching Remozio Uninstall Recovery package to finish removing Remozio.")
                 } else {

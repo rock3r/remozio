@@ -73,11 +73,19 @@ final class MacUninstallControlsTests: XCTestCase {
 
     @MainActor func testTheMainWindowOnlyReadsAnUnfinishedUninstall() async throws {
         for (status, expected): (UninstallDrainStatus, Bool) in [(.admissionClosed, true), (.activityQuiesced, true), (.removalCommitted, true),
-            (.inactive, false), (.activityTimedOut, false), (.recoveryRequired, false), (.cancelOnly, false)] {
+            (.inactive, false), (.activityTimedOut, false), (.recoveryRequired, false), (.cancelOnly, false), (.repairRequired, false)] {
             let (unfinished, _, _, events) = await watch([try SetupUninstallWire.status(status)])
             XCTAssertEqual(unfinished.found, expected, "\(status)")
+            XCTAssertEqual(unfinished.needsRepair, status == .repairRequired, "\(status)")
             XCTAssertEqual(events.all, ["status"])
         }
+    }
+
+    @MainActor func testAReadableSetupEndsAnEarlierRepairAnswer() async throws {
+        let (unfinished, _, _, _) = await watch([try SetupUninstallWire.status(.repairRequired)])
+        XCTAssertTrue(unfinished.needsRepair)
+        unfinished.setupCouldBeRead()
+        XCTAssertFalse(unfinished.needsRepair)
     }
 
     @MainActor func testTheWatchWaitsForAServiceThatIsNotReadyAfterARestart() async throws {
@@ -99,7 +107,7 @@ final class MacUninstallControlsTests: XCTestCase {
     }
 
     @MainActor func testAnUninstallThatTheServiceGivesUpIsNoLongerUnfinished() async throws {
-        for end: UninstallDrainStatus in [.activityTimedOut, .inactive, .recoveryRequired] {
+        for end: UninstallDrainStatus in [.activityTimedOut, .inactive, .recoveryRequired, .repairRequired] {
             // A read that fails in between says nothing new.
             let (unfinished, seen, reads, _) = await watch([try SetupUninstallWire.status(.admissionClosed), nil,
                 try SetupUninstallWire.status(end), try SetupUninstallWire.status(.admissionClosed)])
@@ -107,6 +115,18 @@ final class MacUninstallControlsTests: XCTestCase {
             XCTAssertEqual(seen, [true, true])
             XCTAssertEqual(reads, 3)
         }
+    }
+
+    @MainActor func testASavedStateThatNeedsARepairCannotBeUninstalled() async throws {
+        let (controls, events) = harness(status: [try SetupUninstallWire.status(.repairRequired)])
+        defer { controls.close() }
+        await controls.refresh()
+        await controls.uninstall()
+        XCTAssertEqual(controls.status, .repairRequired)
+        XCTAssertNil(controls.failure)
+        XCTAssertFalse(controls.canStart)
+        XCTAssertTrue(controls.canCancel)
+        XCTAssertEqual(events.all, ["status"])
     }
 
     @MainActor func testFullDiskAccessPreflightDoesNotAskForAdministratorApproval() async throws {

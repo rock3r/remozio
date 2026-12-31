@@ -47,9 +47,11 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
     }
 
     // Ordinary-owner fixtures drive the same service critical section and worker tick.
-    static func openOwned(coordinator: UninstallDrainCoordinator) throws -> SetupUninstallServiceOwner {
+    static func openOwned(coordinator: UninstallDrainCoordinator,
+                          requireFenceAbsent: @escaping () throws -> Void = { throw UpdateAdmissionBarrierError.busy })
+        throws -> SetupUninstallServiceOwner {
         try RuntimeMaintenanceOwnedControl.require()
-        return .init(openCoordinator: { coordinator }, requireFenceAbsent: { throw UpdateAdmissionBarrierError.busy },
+        return .init(openCoordinator: { coordinator }, requireFenceAbsent: requireFenceAbsent,
             verifyHost: { _ in }, admissionReopened: {})
     }
 
@@ -162,18 +164,23 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
                 try verifyHost(.status)
                 diagnostic.begin(.fallbackOperator)
                 try UninstallDrainCoordinator.requireOperator(invocation)
-                do {
-                    diagnostic.begin(.fallbackFence)
-                    try requireFenceAbsent()
-                    return readFailure
-                } catch UpdateAdmissionBarrierError.busy { return readFailure }
-                catch { return .readFailure(error) }
+                diagnostic.begin(.fallbackFence)
+                return Self.status(readFailure: readFailure, requireFenceAbsent: requireFenceAbsent)
             }
         } busy: {
             diagnostic.begin(.operatorIdentity)
             try UninstallDrainCoordinator.requireOperator(invocation)
             return .retry
         }
+    }
+
+    /// An uninstall record means that an uninstall must be recovered. Without one, Remozio itself needs a repair.
+    static func status(readFailure: UninstallDrainStatus, requireFenceAbsent: () throws -> Void) -> UninstallDrainStatus {
+        do {
+            try requireFenceAbsent()
+            return readFailure == .recoveryRequired ? .repairRequired : readFailure
+        } catch UpdateAdmissionBarrierError.busy { return readFailure }
+        catch { return .readFailure(error) }
     }
 
     private func statusLocked(_ status: UninstallDrainStatus) -> UninstallDrainStatus {
@@ -185,7 +192,10 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
             // A verified read can resume a parked worker. The durable fence remains closed.
             scheduleDrainLocked()
             return .admissionClosed
-        case .inactive, .retry, .recoveryRequired, .cancelOnly, .activityTimedOut:
+        case .recoveryRequired:
+            // An open coordinator reports its own failed read, also when no uninstall started.
+            return Self.status(readFailure: status, requireFenceAbsent: requireFenceAbsent)
+        case .inactive, .retry, .repairRequired, .cancelOnly, .activityTimedOut:
             return status
         }
     }
