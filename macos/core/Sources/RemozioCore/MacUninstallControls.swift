@@ -189,3 +189,42 @@ public final class MacUninstallControls {
         return .unavailable
     }
 }
+
+/// Tells the main window that an earlier uninstall stopped halfway, for example because the Mac restarted.
+/// It only reads. `MacUninstallControls` continues the uninstall when its sheet opens.
+@MainActor @Observable
+public final class MacUnfinishedUninstall {
+    public private(set) var found = false
+    @ObservationIgnored private let openChannel: @MainActor () async throws -> MacSetupRecoveryChannel
+    @ObservationIgnored private let pause: @MainActor () async throws -> Void
+
+    public convenience init() {
+        self.init(openChannel: { try await MacAccountSetupConnection.openRecoveryClient(lane: .uninstall) },
+                  pause: { try await Task.sleep(for: .seconds(2)) })
+    }
+
+    init(openChannel: @escaping @MainActor () async throws -> MacSetupRecoveryChannel, pause: @escaping @MainActor () async throws -> Void) {
+        self.openChannel = openChannel
+        self.pause = pause
+    }
+
+    /// The service can be busy with another read, so this looks at most three times.
+    public func check() async {
+        for attempt in 0..<3 {
+            if attempt > 0 { do { try await pause() } catch { return } }
+            guard !Task.isCancelled else { return }
+            guard let status = await read(), status != .retry else { continue }
+            guard !Task.isCancelled else { return }
+            // The other states either need no attention or cannot continue from the app.
+            found = status == .admissionClosed || status == .activityQuiesced || status == .removalCommitted
+            return
+        }
+    }
+
+    private func read() async -> UninstallDrainStatus? {
+        guard let channel = try? await openChannel() else { return nil }
+        let status = try? await channel.uninstallStatus()
+        await channel.close()
+        return status
+    }
+}

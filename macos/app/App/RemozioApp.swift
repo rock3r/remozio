@@ -8,6 +8,7 @@ struct RemozioApp: App {
     @State private var presence = PresenceControls()
     @State private var login = MacLoginItemControls()
     @State private var setup = MacSetupServiceControls()
+    @State private var uninstall = UninstallFlow()
     @State private var sheets = MainWindowSheets(Self.previewsAccountSetup ? .setup : nil)
     @AppStorage(PortableAppPreferences.menuBarKey) private var showMenuBarExtra = true
 
@@ -31,12 +32,13 @@ struct RemozioApp: App {
 
     var body: some Scene {
         Window("Remozio", id: "main") {
-            MainWindow(presence: presence, setup: setup, sheets: sheets)
+            MainWindow(presence: presence, setup: setup, uninstall: uninstall, sheets: sheets,
+                terminateAfterUninstall: applicationDelegate.terminateAfterUninstall)
                 .task { presence.start() }
                 .windowFullScreenBehavior(.disabled)
         }
         .windowResizability(.contentSize)
-        .commands { MainWindowCommands(presence: presence, setup: setup, sheets: sheets) }
+        .commands { MainWindowCommands(presence: presence, setup: setup, uninstall: uninstall, sheets: sheets) }
 
         MenuBarExtra(isInserted: menuBarVisibility) {
             RemozioMenu(display: presence.display, setMode: presence.setMode, cancel: presence.cancel)
@@ -60,7 +62,7 @@ struct RemozioApp: App {
                 PresenceSettingsSection(display: presence.display, setMode: presence.setMode)
                     .task { presence.start() }
                 PushRelaySettingsSection()
-                UninstallSettingsSection(terminate: applicationDelegate.terminateAfterUninstall)
+                UninstallSettingsSection(flow: uninstall, terminate: applicationDelegate.terminateAfterUninstall)
             }
             .settingsWindow()
         }
@@ -88,6 +90,7 @@ private struct MainWindowCommands: Commands {
     @Environment(\.openWindow) private var openWindow
     let presence: PresenceControls
     let setup: MacSetupServiceControls
+    let uninstall: UninstallFlow
     let sheets: MainWindowSheets
 
     var body: some Commands {
@@ -96,8 +99,8 @@ private struct MainWindowCommands: Commands {
     }
 
     private func items(_ group: MainWindowMenuItems.Group) -> some View {
-        MainWindowMenuItems(sheets: sheets, connected: presence.status != nil, setupEnabled: setup.state == .enabled,
-            groups: [group], beforeOpening: { openWindow(id: "main") })
+        MainWindowMenuItems(sheets: sheets, connected: presence.status != nil, setupEnabled: setup.state == .enabled && uninstall.allowsSetup,
+            importEnabled: uninstall.allowsSetup, groups: [group], beforeOpening: { openWindow(id: "main") })
     }
 }
 
@@ -105,7 +108,9 @@ private struct MainWindow: View {
     @Environment(\.scenePhase) private var scenePhase
     let presence: PresenceControls
     let setup: MacSetupServiceControls
+    let uninstall: UninstallFlow
     @Bindable var sheets: MainWindowSheets
+    let terminateAfterUninstall: @MainActor (String?) -> Void
     @State private var rePairControls = MacPairingControls()
     @State private var setupChecked = false
     @State private var services = MacServiceControls()
@@ -117,7 +122,8 @@ private struct MainWindow: View {
         MainWindowContent(state: state, notificationsMayBeLate: presence.status != nil && lateNotifications, onAction: perform)
             .toolbar {
                 Menu("More", systemImage: "ellipsis") {
-                    MainWindowMenuItems(sheets: sheets, connected: presence.status != nil, setupEnabled: setup.state == .enabled)
+                    MainWindowMenuItems(sheets: sheets, connected: presence.status != nil,
+                        setupEnabled: setup.state == .enabled && uninstall.allowsSetup, importEnabled: uninstall.allowsSetup)
                     Divider()
                     SettingsLink()
                 }
@@ -168,6 +174,11 @@ private struct MainWindow: View {
                 guard readsSavedSetup else { return }
                 await savedSetup.watchUnfinishedSetup()
             }
+            .task(id: checksUninstall) {
+                guard checksUninstall else { return }
+                await uninstall.unfinished.check()
+            }
+            .modifier(UninstallPresentation(flow: uninstall, host: .mainWindow, terminate: terminateAfterUninstall))
             .sheet(item: $sheets.current) { sheet in
                 switch sheet {
                 case .pairing: PairingSheet()
@@ -181,7 +192,8 @@ private struct MainWindow: View {
 
     private var state: MainWindowState {
         .init(service: setupChecked ? setup.state : nil, operation: setup.operation, notice: setup.notice,
-            configured: presence.checked ? presence.configured : nil, unfinishedSetup: savedSetup.hasUnfinishedSetup, problem: services.problem,
+            configured: presence.checked ? presence.configured : nil, unfinishedSetup: savedSetup.hasUnfinishedSetup,
+            unfinishedUninstall: uninstall.unfinished.found, problem: services.problem,
             destination: presence.status?.routing.destination,
             phones: phones.map { .init($0) }, phonesUnavailable: phonesUnavailable)
     }
@@ -203,6 +215,7 @@ private struct MainWindow: View {
             PermissionGuide.shared.show(.background) { setup.state == .enabled && services.problem != .turnedOff }
         case .tryAgain: Task { await refreshSetup() }
         case .finishSetup, .checkSetup: sheets.open(.setup)
+        case .finishUninstall: uninstall.open(from: .mainWindow)
         case .startServices: Task { await services.start() }
         case .pairPhone: sheets.open(.pairing)
         case .showPhones: sheets.open(.pairedPhones)
@@ -222,8 +235,13 @@ private struct MainWindow: View {
 
     /// A running approval service proves that the setup finished.
     private var readsSavedSetup: Bool {
-        scenePhase == .active && sheets.current == nil && setup.state == .enabled && presence.checked && presence.status == nil
+        scenePhase == .active && sheets.current == nil && !uninstall.showing && !uninstall.unfinished.found
+            && setup.state == .enabled && presence.checked && presence.status == nil
     }
+
+    /// During an uninstall the setup service refuses to report the setup. Only then can there be an unfinished one,
+    /// so a Mac without one never pays for this check.
+    private var checksUninstall: Bool { readsSavedSetup && savedSetup.notice == .unavailable }
 
     private struct ServicesReading: Equatable { let authorityAnswers: Bool }
 

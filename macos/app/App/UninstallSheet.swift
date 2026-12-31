@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import OSLog
 import RemozioCore
 import SwiftUI
@@ -9,25 +10,46 @@ private enum UninstallUI {
     static let confirmButton = "uninstall.sheet.confirm"
 }
 
+/// The one uninstall that this app can show. Settings starts it, and the main window can finish an earlier one.
+@MainActor @Observable
+final class UninstallFlow {
+    enum Host { case settings, mainWindow }
+
+    let unfinished: MacUnfinishedUninstall
+    fileprivate(set) var showing = false
+    fileprivate(set) var host: Host?
+    fileprivate(set) var controls: MacUninstallControls?
+    fileprivate(set) var windowNumber: Int?
+
+    init(unfinished: MacUnfinishedUninstall = MacUnfinishedUninstall()) { self.unfinished = unfinished }
+
+    /// An uninstall has already removed parts of Remozio, so a setup cannot start before it ends.
+    var allowsSetup: Bool { !showing && !unfinished.found }
+
+    fileprivate var removalCompleted: Bool {
+        if case .completed? = controls?.removalResult { true } else { false }
+    }
+
+    /// Two sheets would work on the same uninstall, so a second one never opens.
+    func open(from host: Host, controls: MacUninstallControls = MacUninstallControls()) {
+        guard !showing, !removalCompleted else { return }
+        windowNumber = NSApp.keyWindow?.windowNumber
+        self.host = host
+        self.controls = controls
+        showing = true
+    }
+}
+
 struct UninstallSettingsSection: View {
     private let makeControls: @MainActor () -> MacUninstallControls
     private let terminate: @MainActor (String?) -> Void
-    @State private var showingUninstall = false
-    @State private var uninstallControls: MacUninstallControls
-    @State private var settingsWindowNumber: Int?
-    @State private var completionMessage = String(localized: "Remozio was removed")
-    @State private var fullDiskAccessWarning = String(localized: "If Remozio is still listed under Full Disk Access in System Settings, remove it.")
-    @State private var preferencesDomain = Bundle.main.bundleIdentifier
+    @State private var flow: UninstallFlow
 
-    init(makeControls: @escaping @MainActor () -> MacUninstallControls = { MacUninstallControls() },
+    init(flow: UninstallFlow = UninstallFlow(), makeControls: @escaping @MainActor () -> MacUninstallControls = { MacUninstallControls() },
          terminate: @escaping @MainActor (String?) -> Void) {
         self.makeControls = makeControls
         self.terminate = terminate
-        _uninstallControls = State(initialValue: makeControls())
-    }
-
-    private var removalCompleted: Bool {
-        if case .completed? = uninstallControls.removalResult { true } else { false }
+        _flow = State(initialValue: flow)
     }
 
     var body: some View {
@@ -35,34 +57,48 @@ struct UninstallSettingsSection: View {
             LabeledContent("Remove Remozio from this Mac") {
                 Button("Uninstall…") {
                     UninstallUI.log.notice("uninstall_ui event=settings_open")
-                    settingsWindowNumber = NSApp.keyWindow?.windowNumber
-                    uninstallControls = makeControls()
-                    showingUninstall = true
+                    flow.open(from: .settings, controls: makeControls())
                 }
                 .accessibilityIdentifier(UninstallUI.settingsButton)
-                .disabled(removalCompleted)
+                .disabled(flow.removalCompleted || flow.showing)
             }
         }
-        .sheet(isPresented: $showingUninstall, onDismiss: presentUninstallCompletion) {
-            UninstallSheet(controls: uninstallControls)
-        }
-        .onChange(of: removalCompleted) { _, completed in
-            guard completed else { return }
-            showingUninstall = false
-            presentUninstallCompletion()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndSheetNotification)) { event in
-            guard let window = event.object as? NSWindow, window.windowNumber == settingsWindowNumber else { return }
-            presentUninstallCompletion()
-        }
+        .modifier(UninstallPresentation(flow: flow, host: .settings, terminate: terminate))
+    }
+}
+
+/// Shows the uninstall sheet on one window, and reports a finished removal after the sheet is gone.
+struct UninstallPresentation: ViewModifier {
+    let flow: UninstallFlow
+    let host: UninstallFlow.Host
+    let terminate: @MainActor (String?) -> Void
+    @State private var completionMessage = String(localized: "Remozio was removed")
+    @State private var fullDiskAccessWarning = String(localized: "If Remozio is still listed under Full Disk Access in System Settings, remove it.")
+    @State private var preferencesDomain = Bundle.main.bundleIdentifier
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(isPresented: Binding(get: { flow.showing && flow.host == host }, set: { if !$0, flow.host == host { flow.showing = false } }),
+                   onDismiss: presentCompletion) {
+                if let controls = flow.controls { UninstallSheet(controls: controls) }
+            }
+            .onChange(of: flow.removalCompleted) { _, completed in
+                guard completed, flow.host == host else { return }
+                flow.showing = false
+                presentCompletion()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndSheetNotification)) { event in
+                guard let window = event.object as? NSWindow, window.windowNumber == flow.windowNumber else { return }
+                presentCompletion()
+            }
     }
 
-    private func presentUninstallCompletion() {
+    private func presentCompletion() {
         Task { @MainActor in
-            let settingsWindow = settingsWindowNumber.flatMap { NSApp.window(withWindowNumber: $0) }
-            guard !showingUninstall, settingsWindow?.attachedSheet == nil else { return }
-            uninstallControls.close()
-            uninstallControls.reportCompletionAfterDismissal { fullDiskAccessReset in
+            let window = flow.windowNumber.flatMap { NSApp.window(withWindowNumber: $0) }
+            guard flow.host == host, !flow.showing, window?.attachedSheet == nil, let controls = flow.controls else { return }
+            controls.close()
+            controls.reportCompletionAfterDismissal { fullDiskAccessReset in
                 let alert = NSAlert()
                 alert.messageText = completionMessage
                 if !fullDiskAccessReset { alert.informativeText = fullDiskAccessWarning }

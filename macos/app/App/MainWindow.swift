@@ -12,6 +12,7 @@ extension MainWindowState {
         case .settingUp: String(localized: "Starting the setup…")
         case .setupFailed: String(localized: "The setup could not start")
         case .setupUnfinished: String(localized: "Setup did not finish")
+        case .uninstallUnfinished: String(localized: "Uninstall did not finish")
         case .needsSystemApproval: String(localized: "Allow Remozio in System Settings")
         case .setupUnavailable: String(localized: "Could not check this Mac")
         case .notRunning, .services(.notLoaded(startFailed: false)): String(localized: "Remozio is not running")
@@ -37,6 +38,7 @@ extension MainWindowState {
         case .needsSetup: String(localized: "Set up Remozio to start.")
         case .setupFailed: String(localized: "Try again.")
         case .setupUnfinished: String(localized: "Finish it to start Remozio.")
+        case .uninstallUnfinished: String(localized: "Finish it to remove Remozio from this Mac.")
         case .needsSystemApproval: String(localized: "macOS needs your permission before the setup can continue.")
         case .setupUnavailable: String(localized: "Try again.")
         case .notRunning: String(localized: "You cannot approve commands now. Check the setup.")
@@ -67,6 +69,7 @@ extension MainWindowState.Action {
         switch self {
         case .setUp: "Set up…"
         case .finishSetup: "Finish setup…"
+        case .finishUninstall: "Finish uninstall…"
         case .openSystemSettings: "Open System Settings…"
         case .tryAgain: "Try again"
         case .checkSetup: "Check the setup…"
@@ -138,6 +141,7 @@ struct MainWindowMenuItems: View {
     let sheets: MainWindowSheets
     let connected: Bool
     let setupEnabled: Bool
+    var importEnabled = true
     var groups = Group.allCases
     var beforeOpening: () -> Void = {}
 
@@ -149,7 +153,7 @@ struct MainWindowMenuItems: View {
         if groups.count > 1 { Divider() }
         if groups.contains(.setup) {
             item("Set up command approvals…", .setup, enabled: setupEnabled)
-            item("Import setup file…", .importSetup, enabled: true)
+            item("Import setup file…", .importSetup, enabled: importEnabled)
         }
     }
 

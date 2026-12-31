@@ -3,12 +3,13 @@ public enum MainWindowState: Equatable, Sendable {
     case checking
     case needsInstallation, needsReinstallation
     case needsSetup, settingUp, setupFailed, setupUnfinished, needsSystemApproval, setupUnavailable
+    case uninstallUnfinished
     case notRunning, services(MacServiceProblem)
     case checkingPhones, phonesUnavailable, noPhone, needsNewPairing
     /// `name` is the name of the only phone, when it has one.
     case ready(phones: Int, name: String? = nil), readyOnThisMac
 
-    public enum Action: Equatable, Sendable { case setUp, finishSetup, openSystemSettings, tryAgain, checkSetup, startServices, pairPhone, showPhones }
+    public enum Action: Equatable, Sendable { case setUp, finishSetup, finishUninstall, openSystemSettings, tryAgain, checkSetup, startServices, pairPhone, showPhones }
 
     /// What the app knows about the paired phones. `usable` leaves out phones that must be paired again.
     public struct Phones: Equatable, Sendable {
@@ -32,7 +33,7 @@ public enum MainWindowState: Equatable, Sendable {
 
     /// A nil `service` or `configured` means that the app did not read it yet.
     public init(service: MacSetupServiceState?, operation: MacSetupServiceOperation?, notice: MacSetupServiceNotice?,
-         configured: Bool?, unfinishedSetup: Bool = false, problem: MacServiceProblem? = nil, destination: RequestDestination?, phones: Phones?, phonesUnavailable: Bool) {
+         configured: Bool?, unfinishedSetup: Bool = false, unfinishedUninstall: Bool = false, problem: MacServiceProblem? = nil, destination: RequestDestination?, phones: Phones?, phonesUnavailable: Bool) {
         // A running approval service is the result that counts. The setup service is only the way to get there.
         if let destination {
             // The approval service can answer while the service that reaches the phones is down.
@@ -50,6 +51,8 @@ public enum MainWindowState: Equatable, Sendable {
         case .notFound: .needsReinstallation
         case .notRegistered: notice == .registrationFailed ? .setupFailed : .needsSetup
         case .requiresApproval: .needsSystemApproval
+        // An uninstall has already removed parts of Remozio, so nothing else can continue before it.
+        case .enabled where unfinishedUninstall: .uninstallUnfinished
         case .enabled where unfinishedSetup: .setupUnfinished
         case .enabled: !configured ? .needsSetup : problem.map { .services($0) } ?? .notRunning
         case .unavailable: .setupUnavailable
@@ -60,6 +63,7 @@ public enum MainWindowState: Equatable, Sendable {
         switch self {
         case .needsSetup, .setupFailed: .setUp
         case .setupUnfinished: .finishSetup
+        case .uninstallUnfinished: .finishUninstall
         case .needsSystemApproval: .openSystemSettings
         case .setupUnavailable: .tryAgain
         case .services(.notLoaded): .startServices

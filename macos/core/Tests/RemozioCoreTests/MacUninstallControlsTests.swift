@@ -53,6 +53,36 @@ final class MacUninstallControlsTests: XCTestCase {
         return (controls, events)
     }
 
+    @MainActor func testTheMainWindowOnlyReadsAnUnfinishedUninstall() async throws {
+        for (status, expected): (UninstallDrainStatus, Bool) in [(.admissionClosed, true), (.activityQuiesced, true), (.removalCommitted, true),
+            (.inactive, false), (.activityTimedOut, false), (.recoveryRequired, false), (.cancelOnly, false)] {
+            let events = Events()
+            let driver = Driver(events: events, status: [try SetupUninstallWire.status(status)])
+            let unfinished = MacUnfinishedUninstall(openChannel: { MacSetupRecoveryChannel(lane: .uninstall, driver: driver) }, pause: {})
+            await unfinished.check()
+            XCTAssertEqual(unfinished.found, expected, "\(status)")
+            XCTAssertEqual(events.all, ["status"])
+        }
+    }
+
+    @MainActor func testTheCheckForAnUnfinishedUninstallTriesAgainAFewTimes() async throws {
+        let events = Events()
+        var answers = [SetupUninstallWire.failure(.unavailable), try SetupUninstallWire.status(.retry), try SetupUninstallWire.status(.removalCommitted)]
+        var pauses = 0
+        let unfinished = MacUnfinishedUninstall(openChannel: {
+            MacSetupRecoveryChannel(lane: .uninstall, driver: Driver(events: events, status: [answers.removeFirst()]))
+        }, pause: { pauses += 1 })
+        await unfinished.check()
+        XCTAssertTrue(unfinished.found)
+        XCTAssertEqual(pauses, 2)
+
+        var opened = 0
+        let unreachable = MacUnfinishedUninstall(openChannel: { opened += 1; throw AdministrativeSetupChannelError.closed }, pause: {})
+        await unreachable.check()
+        XCTAssertFalse(unreachable.found)
+        XCTAssertEqual(opened, 3)
+    }
+
     @MainActor func testFullDiskAccessPreflightDoesNotAskForAdministratorApproval() async throws {
         let (controls, events) = harness(status: [SetupUninstallWire.failure(.fullDiskAccessDenied)])
         defer { controls.close() }
