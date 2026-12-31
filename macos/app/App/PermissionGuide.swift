@@ -107,6 +107,7 @@ final class PermissionGuide {
         // The list goes from front to back. Windows above the panel's own level cover the panel, not the other way round.
         let frames = windows.compactMap { info -> (owner: pid_t, layer: Int, frame: CGRect)? in
             guard let owner = info[kCGWindowOwnerPID] as? pid_t, owner != getpid(),
+                  info[kCGWindowAlpha] as? Double ?? 1 > 0,
                   let layer = info[kCGWindowLayer] as? Int, (0...NSWindow.Level.floating.rawValue).contains(layer),
                   let bounds = info[kCGWindowBounds] as? NSDictionary, var frame = CGRect(dictionaryRepresentation: bounds) else { return nil }
             // The window list counts from the top of the primary screen. AppKit counts from its bottom.

@@ -173,12 +173,12 @@ struct SetupFilePreview: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxHeight: 520)
+                .frame(maxHeight: SheetPlacement.scrollHeight(520))
             } else { fileForm }
             actions
         }
         .padding(24).frame(width: 540)
-        .frame(minHeight: preview == nil ? 280 : 480, idealHeight: preview == nil ? 330 : 640, maxHeight: 760)
+        .frame(minHeight: preview == nil ? 280 : 480, idealHeight: preview == nil ? 330 : SheetPlacement.scrollHeight(520) + 120, maxHeight: 760)
         .fixedSize(horizontal: false, vertical: true)
         .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.data]) { result in
             switch result {
