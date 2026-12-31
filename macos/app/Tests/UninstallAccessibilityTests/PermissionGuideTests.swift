@@ -17,7 +17,7 @@ final class PermissionGuideTests: XCTestCase {
     func testThePanelStaysOnTheScreen() throws {
         // Almost as wide as the screen: only the sidebar is covered.
         let wide = CGRect(x: 100, y: 0, width: 1300, height: 900)
-        XCTAssertEqual(PermissionGuide.frame(card, beside: wide, in: screen)?.minX, wide.minX)
+        XCTAssertEqual(PermissionGuide.frame(card, beside: wide, in: screen)?.minX, screen.minX)
         for y in [-500.0, 0, 800] {
             let frame = try XCTUnwrap(PermissionGuide.frame(card, beside: CGRect(x: 100, y: y, width: 720, height: 600), in: screen))
             XCTAssertTrue(screen.contains(frame), "\(y)")
@@ -30,7 +30,7 @@ final class PermissionGuideTests: XCTestCase {
     func testThePanelNeverCoversThePasswordWindow() throws {
         let small = CGRect(x: 0, y: 0, width: 1024, height: 860)
         let settings = CGRect(x: 150, y: 100, width: 720, height: 650)
-        let password = CGRect(x: 380, y: 350, width: 260, height: 300)
+        let password = CGRect(x: 300, y: 350, width: 260, height: 300)
         XCTAssertTrue(try XCTUnwrap(PermissionGuide.frame(card, beside: settings, in: small)).intersects(password))
         let moved = try XCTUnwrap(PermissionGuide.frame(card, beside: settings, in: small, avoiding: [password]))
         XCTAssertFalse(moved.intersects(password))

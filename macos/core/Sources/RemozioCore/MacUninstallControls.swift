@@ -195,6 +195,8 @@ public final class MacUninstallControls {
 @MainActor @Observable
 public final class MacUnfinishedUninstall {
     public private(set) var found = false
+    /// False until the service answers. Several failed reads count as an answer, because a broken service never gives one.
+    public private(set) var checked = false
     @ObservationIgnored private let openChannel: @MainActor () async throws -> MacSetupRecoveryChannel
     @ObservationIgnored private let pause: @MainActor () async throws -> Void
 
@@ -212,11 +214,16 @@ public final class MacUnfinishedUninstall {
     /// After a restart the service first answers nobody, and then it can be busy with the uninstall itself.
     /// It can also give up an uninstall and let Remozio work again, so an unfinished one is read again.
     public func watch() async {
+        var failures = 0
         while !Task.isCancelled {
-            if let status = await read(), status != .retry {
+            let status = await read()
+            failures = status == nil ? failures + 1 : 0
+            if failures == 3, !Task.isCancelled { checked = true }
+            if let status, status != .retry {
                 guard !Task.isCancelled else { return }
                 // The other states either need no attention or cannot continue from the app.
                 found = status == .admissionClosed || status == .activityQuiesced || status == .removalCommitted
+                checked = true
                 if !found { return }
             }
             do { try await pause() } catch { return }

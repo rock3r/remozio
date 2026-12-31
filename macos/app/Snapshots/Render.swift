@@ -124,6 +124,7 @@ struct RenderSetupPreview {
             ("running", [.done, .done, .running, .pending], .running, true),
             ("incomplete", [.done, .done, .incomplete, .pending], .incomplete, false),
             ("interrupted", [.done, .done, .interrupted, .pending], .interrupted, false),
+            ("reopened", [.done, .done, .interrupted, .pending], .interrupted, false),
             ("imported", [.done, .done, .pending, .pending], .retained, false),
             ("done", [.done, .done, .done, .done], nil, false),
         ]
@@ -134,8 +135,9 @@ struct RenderSetupPreview {
             }
             let retrying = name == "retrying", reading = name == "reading"
             let firstRun = name == "choices" || name == "unavailable" || retrying || reading
+            let step: MacOrdinarySetupControls.Step = reading ? .reading : firstRun || name == "reopened" ? .choices : .progress
             let view = OrdinarySetupContent(ownerName: "Taylor", users: SampleModel.users,
-                savedTargets: firstRun ? nil : [0], rows: rows,
+                savedTargets: firstRun ? nil : [0], step: step, rows: rows,
                 notice: notice, working: working, retrying: retrying, reading: reading, completed: name == "done", continuing: !firstRun,
                 canStart: !working && notice != .unavailable && notice != .retained,
                 startBlockedReason: reading ? OrdinarySetupContent.readingProgress
@@ -149,7 +151,7 @@ struct RenderSetupPreview {
             host.appearance = app.appearance
             // The sheet takes this size, whatever the size of the window behind it.
             host.frame = NSRect(origin: .zero, size: host.fittingSize)
-            guard host.frame.width == 560, host.frame.height > 250 else { fatalError("\(name) is squeezed to \(host.frame.size)") }
+            guard host.frame.width == 560, host.frame.height > (reading ? 120 : 250) else { fatalError("\(name) is squeezed to \(host.frame.size)") }
             let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
             window.contentView = host
             host.layoutSubtreeIfNeeded()

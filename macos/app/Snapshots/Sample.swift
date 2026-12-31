@@ -106,6 +106,7 @@ final class SampleModel {
         default: true }
     }
     private var approved = false
+    var setupStep: MacOrdinarySetupControls.Step { setupStarted || setupCompleted ? .progress : .choices }
     var setupCompleted: Bool { phases.allSatisfy { $0 == .done } }
     var rows: [MacOrdinarySetupControls.Row] {
         zip(MacOrdinarySetupControls.Phase.allCases, phases).map {
@@ -141,7 +142,7 @@ final class SampleModel {
         case .approval: main = .needsSystemApproval
         case .setupStart: main = .setupFailed
         case .setup:
-            approved = true; setupStarted = true
+            approved = true; setupStarted = true; policyAccepted = true; custodyAccepted = true
             phases = [.done, .done, .interrupted, .pending]; setupNotice = .interrupted
             main = .notRunning
         case .progress:

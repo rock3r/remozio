@@ -163,7 +163,6 @@
 "Running · %llu min" = "Running · %llu min";
 "Services started" = "Services started";
 "Setup is unavailable. Refresh to check the installed service." = "Setup is unavailable. Refresh to check the installed service.";
-"Setup progress" = "Setup progress";
 "Setup progress is not available yet. Remozio is trying again." = "Setup progress is not available yet. Remozio is trying again.";
 "Setup progress is unavailable. Refresh to try again." = "Setup progress is unavailable. Refresh to try again.";
 "Setup was interrupted. Continue resumes from saved progress." = "Setup was interrupted. Continue resumes from saved progress.";
@@ -171,7 +170,7 @@
 "Start setup…" = "Start setup…";
 "Stopping after the current operation settles." = "Stopping after the current operation settles.";
 "This setup started with a setup file. To continue, open the same file with Import setup file… in the Setup menu." = "This setup started with a setup file. To continue, open the same file with Import setup file… in the Setup menu.";
-"This step needs more work. Continue resumes from saved progress." = "This step needs more work. Continue resumes from saved progress.";
+"Setup did not finish. Continue resumes from saved progress." = "Setup did not finish. Continue resumes from saved progress.";
 "Waiting for administrator approval." = "Waiting for administrator approval.";
 "macOS did not grant administrator approval." = "macOS did not grant administrator approval.";
 
@@ -256,6 +255,7 @@
 "It is running, but this app cannot connect to it." = "It is running, but this app cannot connect to it.";
 "It uses the name of a Remozio service. Install Remozio again with its package." = "It uses the name of a Remozio service. Install Remozio again with its package.";
 "Start again…" = "Start again…";
+"Settings…" = "Settings…";
 "Show in menu bar" = "Show in menu bar";
 "Open at login" = "Open at login";
 "macOS needs your approval in System Settings first." = "macOS needs your approval in System Settings first.";
