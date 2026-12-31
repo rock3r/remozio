@@ -3,7 +3,7 @@ import Foundation
 
 /// Setup recovers only a retained first registration. Recovery never starts a new registration.
 enum UpdateAdmissionFirstRegistrationRecovery {
-    enum Outcome: Equatable { case absent, aborted, reconciled, recoveryRequired }
+    enum Outcome: Equatable { case absent, aborted, reconciled, repaired, recoveryRequired }
 
     static func isPending(machineDirectory: String) throws -> Bool {
         let directory = try ReleaseDestinationLease.acquire(path: machineDirectory)
@@ -28,7 +28,18 @@ enum UpdateAdmissionFirstRegistrationRecovery {
         defer { custody.close() }
         let store = try PreparationIntentStore.open(directoryPath: machineDirectory, macID: configuration.macID)
         defer { try? store.close() }
-        return try recoverInLease(directory: directory, custody: custody, owner: 0, activity: token, store: store, verifyHost: verifyHost)
+        return try continueInLease(directory: directory, custody: custody, owner: 0, activity: token, store: store, verifyHost: verifyHost)
+    }
+
+    /// A repair that already started comes first. It ends with the normal recovery.
+    static func continueInLease(directory: ReleaseDestinationLease, custody: ProtectedSetupDirectory, owner: uid_t,
+        activity: ReleaseActivityToken, store: PreparationIntentStore, verifyHost: (InstallationInventory) throws -> Void) throws -> Outcome {
+        guard try directory.withDirectory({ try UpdateAdmissionRepairRecord.isPresent(parent: $0) }) else {
+            return try recoverInLease(directory: directory, custody: custody, owner: owner, activity: activity, store: store, verifyHost: verifyHost)
+        }
+        _ = try UpdateAdmissionRepair.resumeInLease(directory: directory, custody: custody, owner: owner, activity: activity,
+            store: store, verifyHost: verifyHost)
+        return .repaired
     }
 
     /// Another service takes the shared lock for a moment before the intent refuses it. Recovery runs only once per
@@ -68,9 +79,7 @@ enum UpdateAdmissionFirstRegistrationRecovery {
             guard runtime.schemaVersion == intent.sourceSchema || runtime.schemaVersion == 16,
                   let inventoryBytes = runtime.inventory else { return .recoveryRequired }
             let inventory = try InstallationInventory.decode(inventoryBytes, expectedMacID: runtime.macID)
-            guard inventory.revision == intent.inventoryRevision, inventory.releaseDigest == intent.releaseDigest,
-                  inventory.macID == registration.macID, inventory.installationID == registration.installationID,
-                  inventory.accounts.map(\.accountID) == registration.accounts.map(\.accountID) else { return .recoveryRequired }
+            guard intent.matches(registration, inventory: inventory) else { return .recoveryRequired }
             func verifyIntent() throws {
                 try verifyHost(inventory)
                 try verifyBoundary()

@@ -1945,17 +1945,23 @@ public final class PreparationIntentStore {
     func abortFirstUpdateAdmissionRegistration(directory: ReleaseDestinationLease,
         intent: UpdateAdmissionFirstRegistrationIntent, inventory: InstallationInventory,
         removeFiles: (_ verifyUncommitted: () throws -> Void) throws -> Void) throws {
+        try withUncommittedFirstUpdateAdmission(directory: directory, schema: intent.sourceSchema, inventory: inventory, removeFiles)
+    }
+
+    /// Holds the machine writer around file work that is safe only while no registration was committed. It writes nothing.
+    func withUncommittedFirstUpdateAdmission(directory: ReleaseDestinationLease, schema: Int64, inventory: InstallationInventory,
+        _ body: (_ verifyUncommitted: () throws -> Void) throws -> Void) throws {
         try transaction(write: true) {
             func verifyUncommitted() throws {
                 try identity(macID); try requireUpdateAdmissionDirectory(directory)
-                guard (6...14).contains(intent.sourceSchema), try scalar("PRAGMA user_version") == intent.sourceSchema,
+                guard (6...14).contains(schema), try scalar("PRAGMA user_version") == schema,
                       try loadInventoryRecord() == inventory,
                       try scalar("SELECT count(*) FROM sqlite_master WHERE name IN ('update_scheduling_candidate_v1', 'update_admission_registration_v1')") == 0 else {
                     throw PreparationStoreError.staleRevision
                 }
             }
             try verifyUncommitted()
-            try removeFiles(verifyUncommitted)
+            try body(verifyUncommitted)
             try verifyUncommitted()
         }
     }
