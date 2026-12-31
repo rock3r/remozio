@@ -4923,6 +4923,34 @@ final class MachineUpdateReplacementTests: XCTestCase {
         }
     }
 
+    func testStablePublishedSelectionAcceptsChangedGrantsForTheSameScopeOnly() throws {
+        try withStablePublishedSelectionFixture { f, snapshot, view in
+            let setup = f.bundle.elevationPolicy
+            func policy(account: Data, caller: UInt32) throws -> Data {
+                try CommandElevationPolicy(macID: setup.macID, accountID: account, callerUID: caller,
+                    allowedTargetUIDs: setup.allowedTargetUIDs.symmetricDifference([12_345]),
+                    independentPolicyDisclosureAccepted: true).canonicalBytes
+            }
+            func validate(_ installed: Data) throws {
+                func read(_ artifact: RuntimePublishedArtifactValidation.Artifact) throws -> Data {
+                    let bytes = try f.read(artifact)
+                    return bytes == setup.canonicalBytes ? installed : bytes
+                }
+                try MachineUpdateStableRuntimePublishedSelection.capture(snapshot: snapshot, view: view,
+                    material: f.material, candidate: f.fixture.candidate, currentCodePolicy: f.current.policy.policy,
+                    retained: f.snapshot, readPolicyBoundary: f.boundary, verifyCurrent: f.verifyMarker, read: read)
+                    .validate(readPolicyBoundary: f.boundary, verifyCurrent: f.verifyMarker, read: read)
+            }
+            try validate(policy(account: setup.accountID, caller: setup.callerUID))
+            for bytes in try [policy(account: Data(repeating: 9, count: 16), caller: setup.callerUID),
+                              policy(account: setup.accountID, caller: setup.callerUID + 1)] {
+                XCTAssertThrowsError(try validate(bytes)) {
+                    XCTAssertEqual($0 as? AdministrativeSetupPublicationError, .conflictingConfiguration)
+                }
+            }
+        }
+    }
+
     func testRetainedSelectionReadsOnlyScopedInjectedFilesAndPreservesTheirBytes() throws {
         try withRetainedSelectionFixture { f in
             let before = try f.fixture.machine.stableMachineUpdateSnapshot(candidate: f.fixture.candidate)

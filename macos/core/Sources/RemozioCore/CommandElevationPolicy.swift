@@ -9,6 +9,12 @@ extension CommandElevationPolicy {
     /// Requires Root-owned private metadata. Setup must record the user's disclosure acceptance before installation.
     public static func load(path: String) throws -> Self { try decode(ProtectedServiceConfiguration.read(path: path)) }
 
+    /// Setup chose the first grants. The installed file holds the current ones, so only its scope must stay the same.
+    func acceptsCurrent(_ installed: Data) -> Bool {
+        guard let current = try? Self.decode(installed) else { return false }
+        return current.macID == macID && current.accountID == accountID && current.callerUID == callerUID
+    }
+
     /// Resolve credentials only after the authenticated scope, caller and target pass the explicit grants.
     public func resolveTarget(macID: Data, accountID: Data, callerUID: UInt32, requestedTargetUID: UInt32) throws -> CommandTarget {
         try authorize(macID: macID, accountID: accountID, callerUID: callerUID, requestedTargetUID: requestedTargetUID)

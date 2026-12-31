@@ -270,7 +270,8 @@ enum RuntimePublicationController {
             try AdministrativeSetupPublication.publishRuntimeFile(bytes, file: file, directory: directory, owner: 0,
                 verifyCurrent: verifyCurrent, verifyBoundary: verifyBoundary)
         }
-        try publish(bundle.elevationPolicy.canonicalBytes, .elevationPolicy, privateState)
+        try publish(AdministrativeSetupPublication.currentElevationPolicy(setup: bundle.elevationPolicy, directory: privateState,
+            owner: 0, verify: verifyCurrent), .elevationPolicy, privateState)
         try publish(bundle.command.canonicalBytes, .commandConfiguration, privateState)
         try publish(material.transportIdentity, .transportIdentity(ownerUID: transport.number, groupID: transport.number), shared)
         try publish(bundle.transport.canonicalBytes, .transportConfiguration, shared)

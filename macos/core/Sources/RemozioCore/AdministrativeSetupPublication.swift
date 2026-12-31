@@ -604,6 +604,26 @@ public enum AdministrativeSetupPublication {
         return result
     }
 
+    /// The installed grants, which can differ from the ones chosen in setup. Without a file, the ones from setup.
+    static func currentElevationPolicy(setup: CommandElevationPolicy, directory: ProtectedSetupDirectory, owner: uid_t,
+                                       verify: () throws -> Void = {}) throws -> Data {
+        guard getuid() == owner, geteuid() == owner else { throw JournalLeaseError.unsafeMetadata }
+        let file = File.elevationPolicy
+        try verify(); try directory.validate()
+        let exists = try directory.withDirectory { parent in
+            var info = stat()
+            if fstatat(parent, file.name, &info, AT_SYMLINK_NOFOLLOW) == 0 { return true }
+            guard errno == ENOENT else { throw JournalLeaseError.system(errno) }
+            return false
+        }
+        guard exists else { return setup.canonicalBytes }
+        let installed = try ProtectedServiceConfiguration.read(anchor: directory.path, relativePath: file.name,
+            owner: owner, privateFile: true, ancestorOwner: owner)
+        guard setup.acceptsCurrent(installed) else { throw AdministrativeSetupPublicationError.conflictingConfiguration }
+        try directory.validate(); try verify()
+        return installed
+    }
+
     // Read-only retention check. Missing established artifacts never become implicit creation here.
     static func validateRetained(_ bytes: Data, file: File, directory: ProtectedSetupDirectory, owner: uid_t,
                                  verify: () throws -> Void = {}) throws {

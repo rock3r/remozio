@@ -62,7 +62,8 @@ enum RuntimeActivationFiles {
             try AdministrativeSetupPublication.validateRetained(bytes, file: file, directory: directory, owner: 0, verify: verifyCurrent)
         }
         try retained(raw, .runtimeRecord, privateState)
-        try retained(account.policyBytes, .elevationPolicy, privateState)
+        try retained(AdministrativeSetupPublication.currentElevationPolicy(setup: account.commandPolicy, directory: privateState,
+            owner: 0, verify: verifyCurrent), .elevationPolicy, privateState)
         try retained(commandBytes, .commandConfiguration, privateState)
         try retained(material.transportIdentity, .transportIdentity(ownerUID: transport.number, groupID: transport.number), shared)
         try retained(bundle.transport.canonicalBytes, .transportConfiguration, shared)
