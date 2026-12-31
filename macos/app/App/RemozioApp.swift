@@ -39,6 +39,7 @@ struct RemozioApp: App {
         }
         .windowResizability(.contentSize)
         .commands { MainWindowCommands(presence: presence, setup: setup, uninstall: uninstall, sheets: sheets) }
+        .onChange(of: showMenuBarExtra) { _, inMenuBar in applicationDelegate.showDockIcon(!inMenuBar) }
 
         MenuBarExtra(isInserted: menuBarVisibility) {
             RemozioMenu(display: presence.display, setMode: presence.setMode, cancel: presence.cancel)
@@ -74,6 +75,29 @@ struct RemozioApp: App {
 @MainActor
 final class RemozioApplicationDelegate: NSObject, NSApplicationDelegate {
     private(set) var allowsPreferenceWrites = true
+
+    /// The menu bar item is enough to reach the app. Without it, the Dock icon is the way back.
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        showDockIcon(UserDefaults.standard.object(forKey: PortableAppPreferences.menuBarKey) as? Bool == false)
+    }
+
+    /// When an app without a Dock icon starts, macOS leaves its window behind the windows of other apps, and refuses a
+    /// plain `activate()`. Nobody asked for the window when macOS starts the app at login, so then it stays behind.
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let start = NSAppleEventManager.shared().currentAppleEvent
+        let atLogin = start?.eventID == kAEOpenApplication
+            && start?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+        if !atLogin { NSApp.activate(ignoringOtherApps: true) }
+    }
+
+    func showDockIcon(_ shown: Bool) {
+        let policy: NSApplication.ActivationPolicy = shown ? .regular : .accessory
+        guard NSApp.activationPolicy() != policy else { return }
+        let active = NSApp.isActive
+        NSApp.setActivationPolicy(policy)
+        // When the Dock icon goes away, macOS puts the windows behind those of other apps and refuses a plain `activate()`.
+        if active { Task { NSApp.activate(ignoringOtherApps: true) } }
+    }
 
     func terminateAfterUninstall(preferencesDomain: String?) {
         allowsPreferenceWrites = false
@@ -116,6 +140,8 @@ private struct MainWindow: View {
     @State private var setupChecked = false
     @State private var services = MacServiceControls()
     @State private var savedSetup = MacOrdinarySetupControls()
+    /// A sheet that closes starts a new read. The window does not go back to "checking" for it.
+    @State private var checkedSetupOnce = false
     @State private var phones: PairedPhoneSnapshot?
     @State private var phonesUnavailable = false
 
@@ -169,7 +195,7 @@ private struct MainWindow: View {
             }
             .onChange(of: sheets.current) { closed, _ in
                 // Setup or import may have finished the setup, so what the window read before does not count any more.
-                if closed != nil { savedSetup = .init() }
+                if closed != nil { checkedSetupOnce = checkedSetupOnce || savedSetup.settled; savedSetup = .init() }
             }
             .task(id: readsSavedSetup) {
                 guard readsSavedSetup else { return }
@@ -196,7 +222,8 @@ private struct MainWindow: View {
 
     private var state: MainWindowState {
         .init(service: setupChecked ? setup.state : nil, operation: setup.operation, notice: setup.notice,
-            configured: presence.checked ? presence.configured : nil, unfinishedSetup: savedSetup.hasUnfinishedSetup,
+            configured: presence.checked ? presence.configured : nil,
+            checkingSetup: checksSetup, unfinishedSetup: savedSetup.hasUnfinishedSetup,
             unfinishedUninstall: uninstall.unfinished.found, problem: services.problem,
             destination: presence.status?.routing.destination,
             phones: phones.map { .init($0) }, phonesUnavailable: phonesUnavailable)
@@ -249,6 +276,11 @@ private struct MainWindow: View {
     private var checksUninstall: Bool {
         if uninstall.unfinished.found { return scenePhase == .active && sheets.current == nil && !uninstall.showing && setup.state == .enabled }
         return readsSavedSetup && savedSetup.notice == .unavailable
+    }
+
+    /// After a restart, the setup service needs time before it can say what waits to be finished.
+    private var checksSetup: Bool {
+        readsSavedSetup && ((!savedSetup.settled && !checkedSetupOnce) || (savedSetup.notice == .unavailable && !uninstall.unfinished.checked))
     }
 
     private struct ServicesReading: Equatable { let authorityAnswers: Bool }

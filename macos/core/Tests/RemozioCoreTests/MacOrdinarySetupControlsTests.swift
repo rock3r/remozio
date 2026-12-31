@@ -225,6 +225,7 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         await model.load()
         XCTAssertEqual(waits.withLock { $0 }, MacOrdinarySetupControls.retryDelays)
         XCTAssertFalse(model.retrying)
+        XCTAssertTrue(model.settled)
         XCTAssertFalse(model.canStart)
         XCTAssertEqual(model.notice, .unavailable)
         XCTAssertEqual(model.missingStartRequirement(policyAccepted: true, custodyAccepted: true, requestIsValid: true),
@@ -255,6 +256,7 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         var iterator = waiting.stream.makeAsyncIterator()
         _ = await iterator.next()
         XCTAssertTrue(model.retrying)
+        XCTAssertFalse(model.settled)
         XCTAssertTrue(model.canClose)
         XCTAssertFalse(model.canStart)
         XCTAssertEqual(model.missingStartRequirement(policyAccepted: true, custodyAccepted: true, requestIsValid: true),
@@ -276,11 +278,13 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         XCTAssertTrue(model.reading)
         XCTAssertTrue(model.canClose)
         XCTAssertFalse(model.canStart)
+        XCTAssertEqual(model.step, .reading)
         XCTAssertEqual(model.missingStartRequirement(policyAccepted: true, custodyAccepted: true, requestIsValid: true), .progressRead)
         await driver.releaseProgress()
         await read.value
         XCTAssertFalse(model.reading)
         XCTAssertTrue(model.canStart)
+        XCTAssertEqual(model.step, .choices)
     }
 
     func testPhaseStatusFailureStopsBeforeAccountProgressAndCanRetry() async {
@@ -467,6 +471,7 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         try await model.start(request(), custodyAccepted: true)
         XCTAssertFalse(model.canStart)
         XCTAssertEqual(model.missingStartRequirement(policyAccepted: true, custodyAccepted: true, requestIsValid: true), .setupFile)
+        XCTAssertEqual(model.step, .progress)
     }
 
     func testCancelWaitsForTheTerminalResultBeforeEnablingContinue() async throws {
@@ -483,6 +488,7 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         var iterator = entered.stream.makeAsyncIterator()
         _ = await iterator.next()
         XCTAssertEqual(model.notice, .running)
+        XCTAssertEqual(model.step, .progress)
         XCTAssertTrue(model.canCancel)
         XCTAssertFalse(model.canClose)
         model.cancel()
@@ -493,6 +499,8 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         resume.continuation.yield()
         await attempt.value
         XCTAssertEqual(model.notice, .interrupted)
+        // The choices are made, so Continue needs no other page.
+        XCTAssertEqual(model.step, .progress)
         XCTAssertTrue(model.canStart)
         XCTAssertTrue(model.canClose)
         let events = await driver.recorded()
@@ -517,10 +525,13 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         XCTAssertEqual(model.rows[2], .init(phase: .runtimeFiles, state: .running, elapsedMilliseconds: 240_000))
         XCTAssertFalse(model.canClose)
         XCTAssertFalse(model.canCancel)
+        XCTAssertEqual(model.step, .progress)
         next.continuation.yield()
         await refresh.value
         XCTAssertTrue(model.canClose)
         XCTAssertEqual(model.notice, .interrupted)
+        // Another copy of the app asked for the consent, so this one must ask too.
+        XCTAssertEqual(model.step, .choices)
         let events = await driver.recorded()
         XCTAssertFalse(events.contains("authorize"))
     }

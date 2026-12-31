@@ -16,11 +16,13 @@ struct TargetUserPicker: View {
             let system = users.filter(\.isSystem)
             if !system.isEmpty {
                 DisclosureGroup("System users") {
-                    ScrollView {
+                    FocusRingScrollView {
                         LazyVStack(alignment: .leading, spacing: 8) { ForEach(system, content: row) }
-                            .padding(.top, 4)
                     }
                     .frame(height: 150)
+                    // The group cuts what its content draws outside, too. This puts the list below the name of the group.
+                    .padding(.leading, 12)
+                    .padding(.top, 5)
                 }
             }
         }
@@ -45,6 +47,19 @@ struct TargetUserPicker: View {
         let known = users.filter { uids.contains($0.uid) }
         let missing = uids.subtracting(known.map(\.uid)).sorted().map { String(localized: "user ID \(String($0))") }
         return (known.map(\.name) + missing).joined(separator: ", ")
+    }
+}
+
+/// A scroll view cuts what its content draws outside its own bounds. This one leaves space for focus rings at the edges.
+struct FocusRingScrollView<Content: View>: View {
+    static var space: CGFloat { 5 }
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        ScrollView {
+            content().frame(maxWidth: .infinity, alignment: .leading).padding(Self.space)
+        }
+        .padding(-Self.space)
     }
 }
 
@@ -96,7 +111,7 @@ struct OrdinarySetupSheet<Legacy: View>: View {
             case .legacy: legacy()
             case .compound:
                 OrdinarySetupContent(ownerName: NSFullUserName(), users: users,
-                    savedTargets: controls.progress.progress?.allowedTargetUIDs, rows: controls.rows,
+                    savedTargets: controls.progress.progress?.allowedTargetUIDs, step: controls.step, rows: controls.rows,
                     notice: controls.notice, working: controls.working && !controls.retrying,
                     retrying: controls.retrying, reading: controls.reading, completed: controls.completed,
                     continuing: controls.isContinuing, canStart: controls.canStart && request != nil && custodyAccepted,
@@ -138,13 +153,14 @@ struct OrdinarySetupSheet<Legacy: View>: View {
 
 struct OrdinarySetupContent: View {
     /// The setup service refuses to continue only an account that has a saved import.
-    static let importedSetup: LocalizedStringKey = "This setup started with a setup file. To continue, open the same file with Import setup file… in the Setup menu."
+    static let importedSetup: LocalizedStringKey = "This setup started with a setup file. To continue, open the same file with Import setup file… in the “…” menu of the main window."
 
     static let readingProgress: LocalizedStringKey = "Reading the setup progress. This can take a minute when the Mac is busy."
 
     let ownerName: String
     let users: [MacTargetUser]
     let savedTargets: Set<UInt32>?
+    let step: MacOrdinarySetupControls.Step
     let rows: [MacOrdinarySetupControls.Row]
     let notice: MacOrdinarySetupControls.Notice?
     let working: Bool
@@ -171,14 +187,14 @@ struct OrdinarySetupContent: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Set up command approvals")
                             .sheetTitle()
-                        if !working {
-                            Text(completed ? "Pair a phone to use command approvals." : "Review the choices below. macOS asks for administrator approval once for each setup run.")
-                                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        if let introduction {
+                            Text(introduction).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                     }
-                    if !completed && !working { choices }
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Setup progress").font(.headline).accessibilityAddTraits(.isHeader)
+                    switch step {
+                    case .reading: EmptyView()
+                    case .choices: choices
+                    case .progress:
                         VStack(spacing: 0) {
                             ForEach(rows) { row in
                                 if row.phase != .account { Divider().padding(.leading, 38) }
@@ -225,6 +241,11 @@ struct OrdinarySetupContent: View {
         }
         .frame(width: 560)
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var introduction: LocalizedStringKey? {
+        if completed { return "Pair a phone to use command approvals." }
+        return step == .choices ? "Review the choices below. macOS asks for administrator approval once for each setup run." : nil
     }
 
     private var choices: some View {
@@ -304,7 +325,7 @@ struct OrdinarySetupContent: View {
         case .cancelled: "Administrator approval was cancelled."
         case .authorizationFailed: "macOS did not grant administrator approval."
         case .interrupted: "Setup was interrupted. Continue resumes from saved progress."
-        case .incomplete: "This step needs more work. Continue resumes from saved progress."
+        case .incomplete: "Setup did not finish. Continue resumes from saved progress."
         // Until setup completes, the footer shows these next to the disabled button.
         case .retained: nil
         case .unavailable: completed ? "Setup progress is unavailable. Refresh to try again." : nil

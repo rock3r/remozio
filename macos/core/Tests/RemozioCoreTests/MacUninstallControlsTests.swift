@@ -88,6 +88,16 @@ final class MacUninstallControlsTests: XCTestCase {
         XCTAssertEqual(seen, [false, false, false, false, false, false, true])
     }
 
+    /// Until then, the main window says that it is checking and not that Remozio stopped.
+    @MainActor func testABusyServiceIsNotAnAnswerButABrokenOneIs() async throws {
+        let busy = try SetupUninstallWire.status(.retry)
+        for (answers, checked): ([Data?], Bool) in [([busy, busy, busy, busy], false), ([nil, nil], false), ([nil, nil, busy, nil, nil], false),
+            ([nil, nil, nil], true), ([busy, try SetupUninstallWire.status(.inactive)], true), ([try SetupUninstallWire.status(.admissionClosed)], true)] {
+            let (unfinished, _, _, _) = await watch(answers)
+            XCTAssertEqual(unfinished.checked, checked, "\(answers.map { $0 != nil })")
+        }
+    }
+
     @MainActor func testAnUninstallThatTheServiceGivesUpIsNoLongerUnfinished() async throws {
         for end: UninstallDrainStatus in [.activityTimedOut, .inactive, .recoveryRequired] {
             // A read that fails in between says nothing new.

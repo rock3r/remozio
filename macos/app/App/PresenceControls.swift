@@ -174,7 +174,8 @@ struct WaitingRequestItems: View {
     private static func show(_ message: String) {
         let alert = NSAlert()
         alert.messageText = message
-        NSApplication.shared.activate()
+        // The answer can arrive when the user is in another app.
+        NSApplication.shared.activate(ignoringOtherApps: true)
         alert.runModal()
     }
 }
@@ -211,6 +212,7 @@ struct PresenceSettingsSection: View {
 
 struct RemozioMenu: View {
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
     let display: PresenceDisplay
     let setMode: @MainActor (RoutingMode) async -> Void
     let cancel: @MainActor (Data) async -> String?
@@ -228,7 +230,12 @@ struct RemozioMenu: View {
             openWindow(id: "main")
             NSApplication.shared.activate()
         }
-        SettingsLink()
+        // `SettingsLink` does not activate an app that has no Dock icon, so its window could open behind others.
+        Button("Settings…") {
+            openSettings()
+            NSApplication.shared.activate()
+        }
+        .keyboardShortcut(",")
         Divider()
         Button("Quit Remozio") { NSApplication.shared.terminate(nil) }
             .keyboardShortcut("q")

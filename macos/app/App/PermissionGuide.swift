@@ -88,13 +88,14 @@ final class PermissionGuide {
         if !panel.isVisible { panel.orderFrontRegardless() }
     }
 
-    /// Right of the window, or left of it. With no space on either side it covers the sidebar, not the list.
+    /// Right of the window, or left of it. With no space on either side it goes to the left edge of the screen,
+    /// where it covers the sidebar and not the names in the list.
     /// It moves to an edge of the screen when it would cover another window, such as the one that asks for a password.
     /// The result is nil when no place is free.
     nonisolated static func frame(_ size: CGSize, beside window: CGRect, in area: CGRect, avoiding inFront: [CGRect] = []) -> CGRect? {
         var x = window.maxX
         if x + size.width > area.maxX { x = window.minX - size.width }
-        if x < area.minX { x = max(area.minX, window.minX) }
+        if x < area.minX { x = area.minX }
         let y = max(min(window.midY - size.height / 2, area.maxY - size.height), area.minY)
         return [x, area.minX, area.maxX - size.width].map { CGRect(origin: CGPoint(x: $0, y: y), size: size) }
             .first { place in !inFront.contains { $0.intersects(place) } }
