@@ -32,6 +32,8 @@ Preserve `MachineUpdateRetainedSetupPromotionSourceValidationTests` and its 13 X
 
 ## JVM/native TLS interoperability
 
+Open the purpose-specific channels through `ApprovalChannelConnector` on the real direct and opaque relay routes. The engine and enrolled channel cases hand `ClientTLSKeyManager` to the TLS engine and release its key references after each case. The raw socket cases exercise the JVM socket client against the same native peer.
+
 Preserve class `dev.remozio.phone.crypto.TLSInteropTest`, and preserve every method name below. Gradle selects the class for `approvalFlowTest`, the `routing*` methods for `routingFlowTest`, and both `audit*` and `routing*` for `auditTransportFlowTest`. Keep the `remozio.test.tlsPeer`, `remozio.test.commandCapture`, `remozio.test.routingEvidence`, and `remozio.test.auditTransportEvidence` wiring. Routing/audit suites retain the corresponding bounded synthetic peer log in the configured evidence output directory, including failed fixture setup when a log exists. The native peer receives a synthetic macOS PKCS#12 identity and the phone SPKI pin through its existing controller protocol. Check that the existing `WebSocketTLSRelay` and `EngineWebSocketFixture` remain reusable by other tests. Use loopback, disposable P-256 keys and actual TLS 1.3, ALPN and native fixture behavior. In-process certificate creation is suitable if it preserves real mutual authentication and distinct, correctly dated identities. Give each mutable native peer/journal an independent lifetime.
 
 ### TLS record and carrier behavior
@@ -66,7 +68,7 @@ Preserve class `dev.remozio.phone.crypto.TLSInteropTest`, and preserve every met
 | JUnit method | Required observations |
 | --- | --- |
 | `negotiatedHostsExchangeSessionBoundMessagesThroughTheHttpsRelay` | Negotiate with real native peer through HTTPS connector, scoped to synthetic enrolled values. Require version 1 and exact large and small payloads. Captured carrier bytes omit cleartext marker. |
-| `pendingSnapshotPurposeCrossesNativeTlsDirectlyAndThroughTheRelay` | Direct and opaque relay routes bind the correct enrolled scope and distinct pending snapshot purpose. An encoded bounded query echoes exactly. Relay capture omits the pending snapshot domain. |
+| `pendingSnapshotPurposeCrossesNativeTlsDirectlyAndThroughTheRelay` | Direct and opaque relay routes bind the correct enrolled scope and distinct pending snapshot purpose. The configured request capability is offered and an encoded bounded query echoes exactly. Relay capture omits the pending snapshot domain. |
 | `pendingSnapshotPurposeRejectsWrongScopeBeforeApplicationData` | A wrong phone in an otherwise valid scope yields `IOException` when connecting with pending snapshot purpose. Propagate coroutine cancellation. |
 | `recoveryPurposeCarriesPreflightAndMaximumTokenOverNativeTlsAndOpaqueRelay` | On both routes, negotiate recovery purpose with no command or audit capabilities even at a 1,024-byte ordinary peer budget. A probe produces correlated `Ready`; a 4,096-byte token resume produces a correlated state with exact scope, SHA-256 token digest, `MAPPING_OBSERVED`, and age 4 ms. Relay capture omits token marker. |
 | `recoveryPurposeRefusalPrecedesAnyTokenOverNativeTls` | A native peer without recovery support replies `INCOMPATIBLE` to the probe before a token is sent. |
@@ -88,7 +90,7 @@ Preserve class `dev.remozio.phone.crypto.TLSInteropTest`, and preserve every met
 
 | JUnit method | Required observations |
 | --- | --- |
-| `routingStatusUsesNativeTlsRootSignaturesAndAnOpaqueRelay` | Real native journal reports verified fresh `PRESENT`, revision 1 and `MANUAL_PRESENT` both directly and over relay. Relay receives both access headers and expected WebSocket subprotocol, captures bytes without the routing domain, and journal has one event. |
+| `routingStatusUsesNativeTlsRootSignaturesAndAnOpaqueRelay` | Real native journal reports verified `PRESENT`, revision 1 and `MANUAL_PRESENT` both directly and over relay. The controlled clock proves freshness immediately below the lifetime and expiry at the boundary. Relay receives both access headers and expected WebSocket subprotocol, captures bytes without the routing domain, and journal has one event. |
 | `routingAwayAndHistoricalReceiptUseTheDurableRootJournal` | Challenge revision 1 and sign with real enrolled decision key. Apply over a new channel for `AWAY` at applied revision 2. Controller writes present revision 3. Explicit resubmission returns historical applied revision 2 plus current `PRESENT` revision 3, with head unchanged and exactly three events. |
 | `routingStaleControlReturnsSignedConflictWithoutAnotherAuditWrite` | Two separately signed challenges from revision 1. First is `APPLIED`, second `CONFLICT`; both responses report `AWAY` revision 2 and journal has exactly two events. |
 | `routingExpiredRootChallengeCannotChangeMode` | Controller expires a real signed challenge before application. Apply fails via `IOException`; revision and event count remain 1. |

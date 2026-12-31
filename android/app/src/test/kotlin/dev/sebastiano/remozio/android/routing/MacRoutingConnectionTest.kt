@@ -14,6 +14,7 @@ import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.MessageDigest
 import java.security.PrivateKey
+import java.security.Signature
 import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
 import kotlin.test.*
@@ -141,17 +142,15 @@ class MacRoutingConnectionTest {
         closed.close()
         assertFailsWith<DecisionIdentityUnavailable> { closed.signRoutingAway(challenge) }
 
-        val beforeSign = fixture.elapsedNanos
-        val samples = ArrayList<Long>()
-        fixture.onElapsedRead = {
-            if (samples.isNotEmpty())
-                fixture.elapsedNanos = beforeSign + CHALLENGE_LIFETIME * 1_000_000
-            samples += fixture.elapsedNanos
+        var producedSignature = false
+        assertFailsWith<IllegalArgumentException> {
+            fixture.signChallenge(challenge) { signature ->
+                fixture.verifyApply(prepared, challenge, signature)
+                producedSignature = true
+                fixture.elapsedNanos += CHALLENGE_LIFETIME * 1_000_000
+            }
         }
-        fixture.identity().use { signer ->
-            assertFailsWith<DecisionIdentityUnavailable> { signer.signRoutingAway(challenge) }
-        }
-        assertEquals(listOf(beforeSign, beforeSign + CHALLENGE_LIFETIME * 1_000_000), samples)
+        assertTrue(producedSignature)
     }
 
     @Test
@@ -391,7 +390,6 @@ class MacRoutingConnectionTest {
         private val record = StoredPhoneEnrollment(enrollment(), EnrollmentPhase.ACTIVE)
 
         var elapsedNanos = 1_000_000L
-        var onElapsedRead: () -> Unit = {}
         var current = true
         var afterSigning: () -> Unit = {}
         var signerLoads = 0
@@ -470,10 +468,21 @@ class MacRoutingConnectionTest {
             enrollment: PhoneEnrollment = record.enrollment,
         ) = AndroidDecisionIdentity(enrollment, key, DecisionKeySecurity.TRUSTED_ENVIRONMENT)
 
-        private fun elapsed(): Long {
-            onElapsedRead()
-            return elapsedNanos
-        }
+        fun signChallenge(
+            challenge: PhoneRoutingChallenge,
+            onSigned: (ByteArray) -> Unit,
+        ): ByteArray =
+            challenge.sign(record.enrollment) { input ->
+                Signature.getInstance("SHA256withECDSAinP1363Format")
+                    .run {
+                        initSign(decisionKey.private)
+                        update(input)
+                        sign()
+                    }
+                    .also(onSigned)
+            }
+
+        private fun elapsed(): Long = elapsedNanos
 
         private fun response(
             outcome: RoutingStatusOutcome,

@@ -39,17 +39,25 @@ import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 import kotlin.test.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.serialization.json.*
 import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
+import org.junit.After
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TestName
 
 class TLSInteropTest {
     @get:Rule val testName = TestName()
+    private val ownedKeyManagers = mutableListOf<ClientTLSKeyManager>()
+
+    @After
+    fun releaseClientKeys() {
+        ownedKeyManagers.forEach { it.close() }
+    }
 
     @Test
     fun mutualTLS13PreservesPayloadThroughFragmentingOpaqueRelay() {
@@ -415,15 +423,18 @@ class TLSInteropTest {
 
     @Test
     fun pendingSnapshotPurposeCrossesNativeTlsDirectlyAndThroughTheRelay() = nativeTest {
-        negotiatedPeer().use { native ->
+        negotiatedPeer("commandMessages" to JsonPrimitive(true)).use { native ->
             val purpose = EnrolledChannelPurpose.PENDING_SNAPSHOT
+            val requests = listOf(ChannelRequestCapability(0u, 1u, 1u, emptySet()))
             val query =
-                PendingRequestSnapshotFrame.Query(id(16, 32), 4u, 1024u, listOf(id(9))).encode()
+                PendingRequestSnapshotFrame.Query(id(16, 32), 8u, 32_768u, listOf(id(9))).encode()
             for (throughRelay in listOf(false, true)) {
                 val relay = if (throughRelay) platformRelay(native) else null
                 relay.use {
-                    openChannel(native, purpose, relay = relay).joined { channel ->
+                    openChannel(native, purpose, relay = relay, requests = requests).joined {
+                        channel ->
                         assertEnrollment(channel, purpose)
+                        assertEquals(requests, channel.localRequests)
                         channel.send(query)
                         assertContentEquals(query, channel.receive())
                     }
@@ -440,8 +451,12 @@ class TLSInteropTest {
 
     @Test
     fun pendingSnapshotPurposeRejectsWrongScopeBeforeApplicationData() = nativeTest {
-        negotiatedPeer().use { native ->
-            rejectWrongEnrollment(native, EnrolledChannelPurpose.PENDING_SNAPSHOT)
+        negotiatedPeer("commandMessages" to JsonPrimitive(true)).use { native ->
+            rejectWrongEnrollment(
+                native,
+                EnrolledChannelPurpose.PENDING_SNAPSHOT,
+                requests = listOf(ChannelRequestCapability(0u, 1u, 1u, emptySet())),
+            )
         }
     }
 
@@ -787,7 +802,7 @@ class TLSInteropTest {
                 )
             val connector =
                 ApprovalChannelConnector(
-                    keys(phone),
+                    enrollmentKeys(phone),
                     mac.certificate.publicKey.encoded,
                     scope,
                     requests,
@@ -894,7 +909,7 @@ class TLSInteropTest {
             val limits = RequestLimits(bodyLimits, bodyLimits, bodyLimits, bodyLimits)
             val connector =
                 ApprovalChannelConnector(
-                    keys(phone),
+                    enrollmentKeys(phone),
                     mac.certificate.publicKey.encoded,
                     scope,
                     listOf(ChannelRequestCapability(0u, 1u, 1u, emptySet())),
@@ -1089,7 +1104,10 @@ class TLSInteropTest {
                                 native.port,
                                 alpn = EnrolledChannelPurpose.APPROVALS.applicationProtocol,
                             )
-                            .use { it.startHandshake() }
+                            .use { excess ->
+                                excess.soTimeout = 1_000
+                                excess.startHandshake()
+                            }
                     }
                 assertFalse(failure is SocketTimeoutException)
             }
@@ -1102,6 +1120,7 @@ class TLSInteropTest {
             socket(native.port, alpn = EnrolledChannelPurpose.APPROVALS.applicationProtocol).use {
                 active ->
                 active.startHandshake()
+                active.soTimeout = 1_000
                 native.closeListener()
                 noEcho { if (active.inputStream.read() == -1) null else byteArrayOf(1) }
                 val failure =
@@ -1110,7 +1129,10 @@ class TLSInteropTest {
                                 native.port,
                                 alpn = EnrolledChannelPurpose.APPROVALS.applicationProtocol,
                             )
-                            .use { it.startHandshake() }
+                            .use { stopped ->
+                                stopped.soTimeout = 1_000
+                                stopped.startHandshake()
+                            }
                     }
                 assertFalse(failure is SocketTimeoutException)
             }
@@ -1132,15 +1154,18 @@ class TLSInteropTest {
     private suspend fun CoroutineScope.rejectWrongEnrollment(
         native: NativePeer,
         purpose: EnrolledChannelPurpose,
+        requests: List<ChannelRequestCapability> = emptyList(),
     ) {
-        assertFailsWith<IOException> { openChannel(native, purpose, scope = enrolledScope(5)) }
+        assertFailsWith<IOException> {
+            openChannel(native, purpose, scope = enrolledScope(5), requests = requests)
+        }
         val cancelled = CancellationException("Synthetic caller cancellation")
         val connector =
             ApprovalChannelConnector(
-                keys(phone),
+                enrollmentKeys(phone),
                 mac.certificate.publicKey.encoded,
                 enrolledScope(),
-                emptyList(),
+                requests,
                 emptySet(),
                 65_536,
                 purpose = purpose,
@@ -1166,23 +1191,31 @@ class TLSInteropTest {
         auditVersions: Set<ULong> = emptySet(),
         maximumPayload: Int = 65_536,
     ): NegotiatedTLSChannel {
-        val engine = engine(identity = identity, alpn = purpose.applicationProtocol)
-        val carrier =
-            if (relay != null) relay.connect(this)
-            else DirectTCPConnector().connect(this, endpoint(native.port), timeoutMillis = IO_WAIT)
-        val session = TLSRecordSession(this, engine, carrier, IO_WAIT)
-        try {
-            return NegotiatedTLSChannel.connect(
-                session,
+        var routeTimedOut = false
+        val connector =
+            ApprovalChannelConnector(
+                enrollmentKeys(identity),
+                mac.certificate.publicKey.encoded,
                 scope,
                 requests,
                 auditVersions,
                 maximumPayload,
-                timeoutMillis = IO_WAIT,
                 purpose = purpose,
+                onRouteFailure = { failure ->
+                    if (failure.error.contains("timeout", ignoreCase = true)) routeTimedOut = true
+                },
             )
-        } catch (failure: Throwable) {
-            withContext(NonCancellable) { withTimeout(IO_WAIT) { session.closeAndJoin() } }
+        val direct = ApprovalCarrierRoute { owner ->
+            DirectTCPConnector().connect(owner, endpoint(native.port), timeoutMillis = IO_WAIT)
+        }
+        return try {
+            connector.connect(
+                this,
+                if (relay == null) flowOf(direct) else emptyFlow(),
+                relay?.let { ApprovalCarrierRoute { owner -> it.connect(owner) } },
+            )
+        } catch (failure: IOException) {
+            assertFalse(routeTimedOut, "Enrollment exchange reached the route deadline")
             throw failure
         }
     }
@@ -1214,18 +1247,20 @@ class TLSInteropTest {
     fun routingStatusUsesNativeTlsRootSignaturesAndAnOpaqueRelay() = nativeTest {
         journalPeer().use { native ->
             val record = enrollment(native)
-            val direct = assertIs<PhoneRoutingResult.Verified>(routing(native, record) { status() })
-            assertRouting(direct, RoutingStatusOutcome.STATUS, RoutingStatusMode.PRESENT, 1u)
-            assertEquals(RoutingStatusReason.MANUAL_PRESENT, direct.response.state.reason)
-            assertTrue(direct.isFresh(1_000))
+            var elapsedNanos = 1_000_000L
+            val clock = { elapsedNanos }
+            fun assertFreshStatus(result: PhoneRoutingResult.Verified) {
+                assertRouting(result, RoutingStatusOutcome.STATUS, RoutingStatusMode.PRESENT, 1u)
+                assertEquals(RoutingStatusReason.MANUAL_PRESENT, result.response.state.reason)
+                elapsedNanos += 999_000_000L
+                assertEquals(999L, result.ageMilliseconds())
+                assertTrue(result.isFresh(1_000))
+                elapsedNanos += 1_000_000L
+                assertFalse(result.isFresh(1_000))
+            }
+            assertFreshStatus(assertIs(routing(native, record, clock = clock) { status() }))
             platformRelay(native).use { relay ->
-                val carried =
-                    assertIs<PhoneRoutingResult.Verified>(
-                        routing(native, record, relay) { status() },
-                    )
-                assertRouting(carried, RoutingStatusOutcome.STATUS, RoutingStatusMode.PRESENT, 1u)
-                assertEquals(RoutingStatusReason.MANUAL_PRESENT, carried.response.state.reason)
-                assertTrue(carried.isFresh(1_000))
+                assertFreshStatus(assertIs(routing(native, record, relay, clock) { status() }))
                 relay.assertAccessHeaders()
                 assertOpaque(relay.capture(), marker = "dev.remozio.phone.routing".toByteArray())
             }
@@ -1548,6 +1583,7 @@ class TLSInteropTest {
         native: NativePeer,
         record: StoredPhoneEnrollment,
         relay: WebSocketTLSRelay? = null,
+        clock: () -> Long = { 1_000_000L },
         block: suspend PhoneRoutingChannel.() -> T,
     ): T =
         openChannel(
@@ -1561,7 +1597,7 @@ class TLSInteropTest {
                     PhoneRoutingChannel.bind(
                         record,
                         channel,
-                        { 1_000_000L },
+                        clock,
                         timeoutMillis = IO_WAIT,
                     )
                 try {
@@ -1585,6 +1621,7 @@ class TLSInteropTest {
                 maximumPayload = PhoneAuditFrame.MAXIMUM_BYTES,
             )
             .joined { channel ->
+                assertEquals(setOf(1uL), channel.localAuditVersions)
                 val wire =
                     PhoneAuditChannel.bind(
                         round.record,
@@ -1720,7 +1757,19 @@ class TLSInteropTest {
         server: HeldCertificate = mac,
         alpn: String = EXPERIMENT_ALPN,
         handshakeBudget: Int = 65_536,
-    ) = PinnedTLSClient(keys(identity), server.certificate.publicKey.encoded, alpn, handshakeBudget)
+    ) =
+        PinnedTLSClient(
+            enrollmentKeys(identity),
+            server.certificate.publicKey.encoded,
+            alpn,
+            handshakeBudget,
+        )
+
+    private fun enrollmentKeys(identity: HeldCertificate): Array<KeyManager> =
+        arrayOf(
+            ClientTLSKeyManager(identity.keyPair.private, arrayOf(identity.certificate))
+                .also(ownedKeyManagers::add),
+        )
 
     private fun socket(
         port: Int,
