@@ -19,7 +19,7 @@ enum UpdateAdmissionFirstRegistrationRecovery {
         verifyHost: (InstallationInventory) throws -> Void) throws -> Outcome {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         let machineDirectory = configuration.machineDirectory
-        let token = try activity.acquireFirstUpdateAdmissionProvisioning()
+        let token = try acquireActivity(activity)
         defer { token.close() }
         let directory = try ReleaseDestinationLease.acquire(path: machineDirectory)
         defer { directory.close() }
@@ -29,6 +29,17 @@ enum UpdateAdmissionFirstRegistrationRecovery {
         let store = try PreparationIntentStore.open(directoryPath: machineDirectory, macID: configuration.macID)
         defer { try? store.close() }
         return try recoverInLease(directory: directory, custody: custody, owner: 0, activity: token, store: store, verifyHost: verifyHost)
+    }
+
+    /// Another service takes the shared lock for a moment before the intent refuses it. Recovery runs only once per
+    /// Setup start, so it waits up to one second for that service. No other process can keep the lock with an intent.
+    static func acquireActivity(_ activity: ReleaseActivityBarrier, attempts: Int = 20,
+        wait: () -> Void = { usleep(50_000) }) throws -> ReleaseActivityToken {
+        for _ in 1..<attempts {
+            do { return try activity.acquireFirstUpdateAdmissionProvisioning() }
+            catch ReleaseActivityError.busy { wait() }
+        }
+        return try activity.acquireFirstUpdateAdmissionProvisioning()
     }
 
     static func recoverInLease(directory: ReleaseDestinationLease, custody: ProtectedSetupDirectory, owner: uid_t,

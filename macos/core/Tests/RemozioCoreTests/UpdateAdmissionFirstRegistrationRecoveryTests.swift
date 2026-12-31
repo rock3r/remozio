@@ -173,6 +173,30 @@ final class UpdateAdmissionFirstRegistrationRecoveryTests: XCTestCase {
         XCTAssertThrowsError(try changed.activity().acquireShared())
     }
 
+    func testRecoveryWaitsForAServiceThatHoldsTheActivityLockForAMoment() throws {
+        let f = try fixture()
+        XCTAssertThrowsError(try provision(f) { if case .intentRetained = $0 { throw Fault.interrupted } })
+        try f.machine.reopen()
+        let service = try f.activity(), setup = try f.activity()
+        let held = try service.acquireSetupStartupInspection()
+        defer { held.close() }
+        var waits = 0
+        XCTAssertThrowsError(try UpdateAdmissionFirstRegistrationRecovery.acquireActivity(setup, attempts: 3, wait: { waits += 1 })) {
+            XCTAssertEqual($0 as? ReleaseActivityError, .busy)
+        }
+        XCTAssertEqual(waits, 2)
+        XCTAssertTrue(try hasIntent(f))
+        waits = 0
+        let token = try UpdateAdmissionFirstRegistrationRecovery.acquireActivity(setup, wait: {
+            waits += 1
+            if waits == 2 { held.close() }
+        })
+        XCTAssertEqual(waits, 2)
+        token.close()
+        XCTAssertEqual(try recover(f), .aborted)
+        XCTAssertFalse(try hasIntent(f))
+    }
+
     func testNoAttemptLeavesStartupWithoutARegistrationOrALock() throws {
         let f = try fixture()
         XCTAssertEqual(try recover(f), .absent)
