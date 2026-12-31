@@ -395,4 +395,26 @@ final class SamplePhones: PairedPhonesChannel, @unchecked Sendable {
     func revocationStatus(_: PairedPhoneSelection) async throws -> PhoneRevocationStatus { .revokedOnMac }
     func abort() {}
 }
+
+/// An invented Mac that keeps its list in memory.
+actor SampleAllowedUsers: AllowedUsersChannel {
+    private var uids: Set<UInt32>
+    private let answer: AllowedTargetUsers.Status
+    init(uids: Set<UInt32>, answer: AllowedTargetUsers.Status) { self.uids = uids; self.answer = answer }
+
+    static let users = [MacTargetUser.root, .init(uid: 501, name: "alex", fullName: "Alex Sample"), .init(uid: 502, name: "build", fullName: "Build Server"),
+                        .init(uid: 216, name: "_postgres", fullName: "PostgreSQL Server", isSystem: true)]
+    @MainActor static func controls(uids: Set<UInt32> = [0, 501], answer: AllowedTargetUsers.Status = .changed) -> AllowedUsersControls {
+        let channel = SampleAllowedUsers(uids: uids, answer: answer)
+        return .init(openChannel: { channel }, readUsers: { users })
+    }
+
+    func open() {}
+    func allowedTargetUsers() -> AllowedTargetUsers { .init(status: .current, uids: uids) }
+    func changeAllowedTargetUsers(from shown: Set<UInt32>, to new: Set<UInt32>) -> AllowedTargetUsers {
+        if answer == .changed { uids = new }
+        return .init(status: answer, uids: uids)
+    }
+    nonisolated func abort() {}
+}
 #endif

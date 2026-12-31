@@ -52,10 +52,73 @@ final class SettingsTests: XCTestCase {
         XCTAssertNotNil(LoginItemDisplay(state: .notRegistered, failed: true).problem)
     }
 
-    func testTheWholeWindowFitsWithoutScrollingInItsTallestState() {
+    func testTheAllowedUsersAreShownByNameAndAMissingUserCanBeRemoved() async {
+        let controls = SampleAllowedUsers.controls(uids: [0, 777])
+        XCTAssertNil(controls.uids)
+        await controls.refresh(); controls.beginEditing()
+        XCTAssertEqual(controls.summary, "root, user ID 777")
+        XCTAssertEqual(controls.choices.last, .init(uid: 777, name: "user ID 777"))
+        XCTAssertFalse(controls.canSave, "Nothing changed")
+        controls.selection = []
+        XCTAssertFalse(controls.canSave, "The list needs a user")
+        controls.selection = [0]
+        XCTAssertTrue(controls.removesUsers)
+        let saved = await controls.save()
+        XCTAssertTrue(saved); XCTAssertEqual(controls.uids, [0]); XCTAssertNil(controls.notice)
+    }
+
+    func testARefusedChangeKeepsTheSheetOpenAndSaysWhy() async {
+        for (answer, notice) in [(AllowedTargetUsers.Status.stale, AllowedUsersControls.Notice.changedMeanwhile), (.unknownUser, .unknownUser), (.busy, .busy)] {
+            let controls = SampleAllowedUsers.controls(answer: answer)
+            await controls.refresh(); controls.beginEditing()
+            controls.selection = [0, 502]
+            let saved = await controls.save()
+            XCTAssertFalse(saved); XCTAssertEqual(controls.notice, notice); XCTAssertEqual(controls.uids, [0, 501])
+            // After a change by someone else, the sheet shows the list of this Mac again.
+            XCTAssertEqual(controls.selection, answer == .stale ? [0, 501] : [0, 502])
+        }
+    }
+
+    func testALostAnswerReadsTheListAndACancelledPasswordSaysNothing() async {
+        actor Channel: AllowedUsersChannel {
+            let error: any Error, changes: Bool
+            var uids: Set<UInt32> = [0]
+            init(_ error: any Error, changes: Bool) { self.error = error; self.changes = changes }
+            func open() {}
+            func allowedTargetUsers() -> AllowedTargetUsers { .init(status: .current, uids: uids) }
+            func changeAllowedTargetUsers(from shown: Set<UInt32>, to new: Set<UInt32>) throws -> AllowedTargetUsers {
+                if changes { uids = new }
+                throw error
+            }
+            nonisolated func abort() {}
+        }
+        let lost = AuthorityPairingChannelError.closed
+        for (channel, expected, notice) in [(Channel(lost, changes: true), true, nil), (Channel(lost, changes: false), false, .failed),
+                (Channel(SetupAdministratorAuthorizationError.cancelled, changes: false), false, nil)] as [(Channel, Bool, AllowedUsersControls.Notice?)] {
+            let controls = AllowedUsersControls(openChannel: { channel }, readUsers: { SampleAllowedUsers.users })
+            await controls.refresh(); controls.beginEditing()
+            controls.selection = [0, 501]
+            let saved = await controls.save()
+            XCTAssertEqual(saved, expected); XCTAssertEqual(controls.notice, notice)
+        }
+    }
+
+    func testAMacWithoutSetupShowsNoRowAndAFailureIsNamed() async {
+        let missing = AllowedUsersControls(openChannel: { nil }, readUsers: { [] })
+        await missing.refresh()
+        XCTAssertEqual(missing.list, .notSetUp)
+        let failing = AllowedUsersControls(openChannel: { throw AuthorityPairingChannelError.closed }, readUsers: { [] })
+        await failing.refresh()
+        XCTAssertEqual(failing.list, .failed); XCTAssertFalse(failing.canSave)
+    }
+
+    func testTheWholeWindowFitsWithoutScrollingInItsTallestState() async {
+        let users = SampleAllowedUsers.controls(uids: Set(500..<540))
+        await users.refresh()
         let window = Form {
             GeneralSettingsSection(showsMenuBarItem: .constant(true), login: .init(state: .requiresApproval), setLogin: { _ in }, openLoginItems: {})
             PresenceSettingsSection(display: .init(mode: .automatic, detail: "Remozio cannot tell if you are at this Mac. You can choose where requests go."), setMode: { _ in })
+            AllowedUsersSettingsRow(controls: users, open: {})
             PushRelaySettingsRow(display: relay(.unreachable), open: {})
             UninstallSettingsSection(terminate: { _ in })
         }.settingsWindow()

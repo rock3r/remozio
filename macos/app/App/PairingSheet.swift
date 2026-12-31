@@ -524,9 +524,11 @@ extension AuthorityPairingChannel: PairedPhonesChannel {
 }
 
 extension AuthorityPairingChannel {
+    /// Setup writes this file when it completes.
+    static var currentAccountPath: String { "/Library/Application Support/Remozio/presence-client-\(getuid()).cbor" }
+
     static func forCurrentAccount() throws -> AuthorityPairingChannel {
-        let path = "/Library/Application Support/Remozio/presence-client-\(getuid()).cbor"
-        return try AuthorityPairingChannel(configuration: .load(path: path))
+        try AuthorityPairingChannel(configuration: .load(path: currentAccountPath))
     }
 }
 

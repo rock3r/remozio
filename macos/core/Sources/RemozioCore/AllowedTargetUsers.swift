@@ -18,6 +18,8 @@ public struct AllowedTargetUsers: Equatable, Sendable {
     /// The list after the call, whatever its status.
     public let uids: Set<UInt32>
 
+    public init(status: Status, uids: Set<UInt32>) { self.status = status; self.uids = uids }
+
     func encode() throws -> Data {
         try DeterministicCBOR.encode(.map([0: .unsigned(1), 1: .unsigned(status.rawValue), 2: Self.list(uids)]), limits: Self.limits)
     }
