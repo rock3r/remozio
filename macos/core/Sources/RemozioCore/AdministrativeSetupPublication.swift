@@ -405,6 +405,14 @@ public enum AdministrativeSetupPublication {
             owner: owner, verify: verify, didStage: { _ in })
     }
 
+    /// Only an administrator's change of the allowed users replaces this file. The scope stays the same.
+    static func replaceElevationPolicy(_ policy: CommandElevationPolicy, expected: CommandElevationPolicy,
+        directory: ProtectedSetupDirectory, owner: uid_t, didStage: (Stage) throws -> Void = { _ in }) throws {
+        guard expected.acceptsCurrent(policy.canonicalBytes) else { throw AdministrativeSetupPublicationError.invalidArtifact }
+        _ = try replaceSettingsRecord(policy.canonicalBytes, expected: expected.canonicalBytes, file: .elevationPolicy,
+            directory: directory, owner: owner, verify: {}, didStage: didStage)
+    }
+
     /// The update scope has already retained the original and target bytes under closed machine admission.
     static func replaceMachineUpdateConfiguration(_ bytes: Data, expected: Data, file: File,
         directory: ProtectedSetupDirectory, owner: uid_t, verify: () throws -> Void,

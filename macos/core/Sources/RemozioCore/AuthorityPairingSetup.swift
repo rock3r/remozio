@@ -131,10 +131,11 @@ final class AuthorityPairingSetupAccess: Sendable {
     private let commitPairing: Commit
     private let readColdDisableIntent: @Sendable () throws -> Data?
     let chooseLANScope: @Sendable () -> PairingLANScope?
+    private let allowedUsers: AllowedTargetUserStore?
 
     convenience init(journal: AuthorityJournal, signer: EnclaveAuthorityRequestSigner, appPolicy: XPCPeerPolicy,
                      configuration: AuthorityPairingSetupConfiguration, minimumEnvelopeVersion: UInt64, auditVersions: Set<UInt64>,
-                     now: @escaping @Sendable () throws -> AuthorityMoment) throws {
+                     allowedUsers: AllowedTargetUserStore? = nil, now: @escaping @Sendable () throws -> AuthorityMoment) throws {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         try self.init(journal: journal, macID: signer.macID, accountID: signer.accountID, authorityPublicKey: signer.publicKey,
             appPolicy: appPolicy, configuration: configuration, minimumEnvelopeVersion: minimumEnvelopeVersion, auditVersions: auditVersions, now: now,
@@ -143,7 +144,7 @@ final class AuthorityPairingSetupAccess: Sendable {
                 guard value.isFinite, value >= 0, value < Double(UInt64.max) else { throw AuthorityPairingSetupError.unavailable }
                 return UInt64(value)
             }, random: Self.secureRandom, validateSelf: AuthoritySelfValidation.validate,
-            readColdDisableIntent: { try PairingColdDisableIntent.read(accountID: signer.accountID) }, commit: { attempt, proof, event, authorize, validate in
+            readColdDisableIntent: { try PairingColdDisableIntent.read(accountID: signer.accountID) }, allowedUsers: allowedUsers, commit: { attempt, proof, event, authorize, validate in
                 try journal.commitPairing(attempt, biometricProof: proof, signer: signer, addEventID: event,
                     receiptTimeMs: nil, recheckAdministrator: authorize, now: now, validateSetupCode: validate).receipt
             })
@@ -157,6 +158,7 @@ final class AuthorityPairingSetupAccess: Sendable {
          validateSelf: @escaping @Sendable (JournalTransaction) throws -> Void,
          readColdDisableIntent: @escaping @Sendable () throws -> Data? = { nil },
          chooseLANScope: @escaping @Sendable () -> PairingLANScope? = PairingLANChoice.current,
+         allowedUsers: AllowedTargetUserStore? = nil,
          commit: @escaping Commit) throws {
         guard macID.count == 16, accountID.count == 16, appPolicy.expectedUserID > 0, appPolicy.expectedUserID < UInt32.max,
               minimumEnvelopeVersion == 1, auditVersions.count <= 16, !auditVersions.contains(0), authorityPublicKey.count == 65,
@@ -185,6 +187,7 @@ final class AuthorityPairingSetupAccess: Sendable {
         appEntry = retained.0; appRevision = retained.1
         self.now = now; self.unixMilliseconds = unixMilliseconds; self.random = random; self.validateSelf = validateSelf; self.commitPairing = commit
         self.readColdDisableIntent = readColdDisableIntent; self.chooseLANScope = chooseLANScope
+        self.allowedUsers = allowedUsers
     }
 
     var requiresInstalledV2: Bool { configuration.v2ActivationEnabled == true }
@@ -521,6 +524,20 @@ final class AuthorityPairingSetupAccess: Sendable {
         try requireSameScope(selection)
         return try journal.revokePairedPhone(selection, eventID: random(16), recheckAdministrator: authorize,
             validateSetupCode: requireCurrent)
+    }
+
+    func allowedTargetUsers() throws -> AllowedTargetUsers {
+        guard let allowedUsers else { throw AuthorityPairingSetupError.unavailable }
+        try verifyCurrent()
+        let policy = try allowedUsers.read()
+        guard policy.macID == macID, policy.accountID == accountID else { throw AuthorityPairingSetupError.wrongScope }
+        return .init(status: .current, uids: policy.allowedTargetUIDs)
+    }
+
+    func changeAllowedTargetUsers(_ change: AllowedTargetUsersChange, authorize: () throws -> Void) throws -> AllowedTargetUsers {
+        guard let allowedUsers else { throw AuthorityPairingSetupError.unavailable }
+        return try journal.changeAllowedTargetUsers(change, store: allowedUsers, now: now, receiptTimeMs: unixMilliseconds(),
+            recheckAdministrator: authorize, validateSetupCode: requireCurrent)
     }
 
     func expiredRePairs() throws -> ExpiredRePairSnapshot {

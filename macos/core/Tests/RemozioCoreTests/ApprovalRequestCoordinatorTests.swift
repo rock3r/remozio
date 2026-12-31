@@ -160,6 +160,82 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
         XCTAssertEqual(try uninstall.poll(), .activityQuiesced)
     }
 
+    private func change(_ requests: ApprovalRequestCoordinator, _ list: AllowedTargetUserFixture, from shown: Set<UInt32>,
+                        to new: Set<UInt32>, authorize: () throws -> Void = {}) throws -> AllowedTargetUsers {
+        try requests.changeAllowedTargetUsers(.init(shown: shown, new: new), store: list.store, now: now(120), receiptTimeMs: 1200,
+            verifyHost: { _ in }, recheckAdministrator: authorize)
+    }
+
+    func testAChangeOfTheAllowedUsersWritesOneHistoryEntryWithoutTheUsers() throws {
+        let fixture = try Fixture(), (db, writer) = try setup(fixture), requests = try owner(db, writer)
+        defer { try? db.close() }
+        let list = try AllowedTargetUserFixture(targets: [0])
+        XCTAssertEqual(try change(requests, list, from: [0], to: [0, 502]), .init(status: .changed, uids: [0, 502]))
+        XCTAssertEqual(list.targets, [0, 502])
+        let event = try XCTUnwrap(events(db, writer).last)
+        XCTAssertEqual(event.kind, .targetUsersChanged); XCTAssertEqual(event.category, .authority)
+        XCTAssertEqual(event.authentication, .localAdministrator); XCTAssertEqual(event.outcome, .accepted)
+        XCTAssertEqual(event.authorityReceiptTimeMs, 1200)
+        XCTAssertNil(event.requestID); XCTAssertNil(event.action); XCTAssertNil(event.decisionPhoneID)
+    }
+
+    func testTheHistoryEntryComesBeforeTheFileChange() throws {
+        let fixture = try Fixture(), (db, writer) = try setup(fixture), requests = try owner(db, writer)
+        defer { try? db.close() }
+        let list = try AllowedTargetUserFixture(targets: [0]), before = try events(db, writer).count
+        list.state.withLock { $0.failure = .beforeReplacement }
+        XCTAssertThrowsError(try change(requests, list, from: [0], to: [502]))
+        XCTAssertEqual(list.targets, [0])
+        XCTAssertEqual(try events(db, writer).count, before + 1)
+        XCTAssertEqual(try events(db, writer).last?.kind, .targetUsersChanged)
+        list.state.withLock { $0.failure = nil }
+        XCTAssertEqual(try change(requests, list, from: [0], to: [502]).status, .changed, "The owner can try again")
+    }
+
+    func testARefusedChangeOfTheAllowedUsersWritesNothing() throws {
+        enum Denied: Error { case test }
+        let fixture = try Fixture(), (db, writer) = try setup(fixture), requests = try owner(db, writer)
+        defer { try? db.close() }
+        let list = try AllowedTargetUserFixture(targets: [0, 501]), before = try events(db, writer).count
+        XCTAssertEqual(try change(requests, list, from: [0], to: [0, 502]), .init(status: .stale, uids: [0, 501]))
+        XCTAssertEqual(try change(requests, list, from: [0, 501], to: [0, 501]), .init(status: .current, uids: [0, 501]))
+        XCTAssertEqual(try change(requests, list, from: [0, 501], to: [0, 777]), .init(status: .unknownUser, uids: [0, 501]))
+        for other in try [AllowedTargetUserFixture(mac: 9, targets: [0]), AllowedTargetUserFixture(account: 9, targets: [0])] {
+            XCTAssertThrowsError(try change(requests, other, from: [0], to: [502]))
+            XCTAssertEqual(other.targets, [0])
+        }
+        XCTAssertThrowsError(try change(requests, list, from: [0, 501], to: [0], authorize: { throw Denied.test }))
+        XCTAssertEqual(list.targets, [0, 501]); XCTAssertEqual(list.state.withLock { $0.replacements }, 0)
+        XCTAssertEqual(try events(db, writer).count, before)
+        // A user that no longer exists can stay or go. Only an added user must exist.
+        list.state.withLock { $0.existing = [0, 502] }
+        XCTAssertEqual(try change(requests, list, from: [0, 501], to: [501, 502]).status, .changed)
+        XCTAssertEqual(try change(requests, list, from: [501, 502], to: [502]).status, .changed)
+    }
+
+    func testAChangeOfTheAllowedUsersWaitsForUpdatesAndUninstall() throws {
+        let fixture = try Fixture(), (db, writer) = try setup(fixture), requests = try owner(db, writer)
+        defer { try? db.close() }
+        let gate = try UpdateAdmissionTestFixture(), updater = try gate.open()
+        try requests.attachReleaseActivityBarrier(gate.activity.open()); try requests.attachUpdateAdmissionBarrier(gate.open())
+        let list = try AllowedTargetUserFixture(targets: [0]), before = try events(db, writer).count
+        let drain = try updater.beginDrain()
+        XCTAssertEqual(try change(requests, list, from: [0], to: [502]), .init(status: .busy, uids: [0]))
+        drain.close()
+        let preview = UninstallPreview(macID: id(1), installationID: id(2), inventoryRevision: id(3),
+            releaseDigest: id(4, 32), bundlePath: "/synthetic/Remozio.app",
+            bundleIdentity: .init(testVolume: 1, fileID: 20), protectedRootPath: "/synthetic",
+            applicationEntryIdentity: nil, accounts: [], dedicatedAccounts: [], recordedJobs: [])
+        let host = try UninstallDrainCoordinator.openOwned(anchor: gate.activity.root.path, relativeDirectory: "Machine",
+            expected: gate.identity, capture: { preview })
+        let peer = UninstallDrainCoordinator.Caller(peer: .init(processID: 456, userID: 501, auditSessionID: 9),
+            incarnation: UUID(), consoleUID: 501, directoryID: UUID())
+        let uninstall = try host.beginOwned(observe: { peer }) {}
+        defer { uninstall.close() }
+        XCTAssertEqual(try change(requests, list, from: [0], to: [502]), .init(status: .busy, uids: [0]))
+        XCTAssertEqual(list.targets, [0]); XCTAssertEqual(try events(db, writer).count, before)
+    }
+
     func testUpdateDrainBlocksPublicAdapterCreationButPreservesNormalPendingExpiry() throws {
         for (kind, choice) in [(RequestKind.onePasswordAccess, ActionChoice.approveAccess),
                                (.onePasswordUnlock, .unlockVault), (.littleSnitch, .allowOnce)] {
@@ -1266,7 +1342,7 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
 
     func testRetiringPendingRequestPreventsEvenValidSignedDecisions() throws {
         for (reason, expected, statusReason) in [(PendingRequestRetirement.cancelled, RequestPhase.cancelled, RequestStatusReason.userCancelled), (.targetTimedOut, .expired, .targetTimedOut), (.targetDisappeared, .unknown, .targetDisappeared), (.authorityRestart, .cancelled, .authorityRestarted),
-            (.requesterExited, .cancelled, .requesterExited), (.noApprover, .cancelled, .noDispatchProved)] {
+            (.requesterExited, .cancelled, .requesterExited), (.noApprover, .cancelled, .noDispatchProved), (.targetUserRemoved, .cancelled, .noDispatchProved)] {
             let fixture = try Fixture(), (db, writer) = try setup(fixture), owner = try owner(db, writer)
             let request = try owner.admitFixture(draft(), now: now(), receiptTimeMs: nil)
             XCTAssertEqual(try owner.retirePending(requestID: request.requestID, reason: reason, now: now(), receiptTimeMs: nil).phase, expected)

@@ -259,6 +259,7 @@
     <string name="audit_event_kind_biometric_cancelled">Biometric prompt cancelled</string>
     <string name="audit_event_kind_aggregated_rejections">Aggregated rejections</string>
     <string name="audit_event_kind_routing_changed">Routing changed</string>
+    <string name="audit_event_kind_target_users_changed">Allowed users changed</string>
     <string name="audit_category_command">Command</string>
     <string name="audit_category_one_password_access">1Password access</string>
     <string name="audit_category_one_password_unlock">1Password unlock</string>

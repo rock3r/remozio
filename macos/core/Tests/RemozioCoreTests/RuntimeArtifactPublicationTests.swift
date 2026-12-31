@@ -108,6 +108,28 @@ final class RuntimeArtifactPublicationTests: XCTestCase {
         }
     }
 
+    func testAChangeOfTheAllowedUsersReplacesOnlyTheExpectedPolicyOfTheSameScope() throws {
+        try fixture(shared: false) { f in
+            struct Interrupted: Error {}
+            let old = try policy(targets: [0]), new = try policy(targets: [502])
+            func replace(_ value: CommandElevationPolicy, expected: CommandElevationPolicy, interrupted: Bool = false) throws {
+                try AdministrativeSetupPublication.replaceElevationPolicy(value, expected: expected, directory: f.directory,
+                    owner: getuid(), didStage: { _ in if interrupted { throw Interrupted() } })
+            }
+            func installed() throws -> Data { try Data(contentsOf: URL(fileURLWithPath: f.path(.elevationPolicy))) }
+            XCTAssertThrowsError(try replace(new, expected: old), "A missing file is never created")
+            _ = try f.publish(old.canonicalBytes, file: .elevationPolicy)
+            XCTAssertThrowsError(try replace(policy(caller: 502, targets: [502]), expected: old))
+            XCTAssertThrowsError(try replace(policy(targets: [0, 502]), expected: new), "Another change came first")
+            XCTAssertThrowsError(try replace(new, expected: old, interrupted: true)) { XCTAssertTrue($0 is Interrupted) }
+            XCTAssertEqual(try installed(), old.canonicalBytes)
+            try replace(new, expected: old)
+            XCTAssertEqual(try installed(), new.canonicalBytes)
+            XCTAssertEqual(try f.metadata(.elevationPolicy).st_mode & 0o777, 0o600)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: f.directory.path), [File.elevationPolicy.name])
+        }
+    }
+
     func testTransportKeySurvivesLostAcknowledgmentAndRetainsItsPin() throws {
         struct LostAcknowledgment: Error {}
         try fixture { f in

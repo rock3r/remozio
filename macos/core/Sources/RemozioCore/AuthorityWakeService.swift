@@ -107,19 +107,19 @@ public actor AuthorityWakeService {
             onCommandAuthorized: onCommandAuthorized)
     }
     static func openInstalledPresence(configuration: AuthorityPresenceStartupConfiguration,
-        updateSchedulingFactory: AuthorityUpdateSchedulingStartupFactory?,
+        commandPolicyPath: String? = nil, updateSchedulingFactory: AuthorityUpdateSchedulingStartupFactory?,
         preparePermanentReplay: (@Sendable (AuthorityJournal) throws -> Void)?,
         reconcileExpired: @escaping @Sendable ([ApprovalRequestState]) throws -> Void,
         commandReceiverFactory: AuthorityCommandReceiveFactory?, commandExecutionFactory: AuthorityCommandExecutionFactory?,
         onCommandAuthorized: @escaping @Sendable (AuthorityCommandAuthorizationNotice) -> Void) throws -> AuthorityWakeService {
         try openPresence(configuration: configuration.wake, accountPresence: configuration.presence, appEndpoint: configuration.endpoint,
-            pairingConfiguration: configuration.pairing, updateSchedulingFactory: updateSchedulingFactory,
+            pairingConfiguration: configuration.pairing, commandPolicyPath: commandPolicyPath, updateSchedulingFactory: updateSchedulingFactory,
             preparePermanentReplay: preparePermanentReplay, reconcileExpired: reconcileExpired, commandReceiverFactory: commandReceiverFactory,
             commandExecutionFactory: commandExecutionFactory, onCommandAuthorized: onCommandAuthorized)
     }
     private static func openPresence(configuration: AuthorityWakeStartupConfiguration, accountPresence: AuthorityAccountPresenceConfiguration,
         appEndpoint: AuthorityPresenceEndpointConfiguration, pairingConfiguration: AuthorityPairingSetupConfiguration?,
-        updateSchedulingFactory: AuthorityUpdateSchedulingStartupFactory?,
+        commandPolicyPath: String? = nil, updateSchedulingFactory: AuthorityUpdateSchedulingStartupFactory?,
         preparePermanentReplay: (@Sendable (AuthorityJournal) throws -> Void)? = nil,
         reconcileExpired: @escaping @Sendable ([ApprovalRequestState]) throws -> Void,
         commandReceiverFactory: AuthorityCommandReceiveFactory?, commandExecutionFactory: AuthorityCommandExecutionFactory?,
@@ -143,13 +143,13 @@ public actor AuthorityWakeService {
         }
         let presence = AuthorityPresenceRuntime(configuration: accountPresence, clockEpoch: clock.epoch)
         return try compose(configuration: configuration, journal: journal, clock: clock, presence: presence, appEndpoint: appEndpoint, pairingConfiguration: pairingConfiguration,
-            updateSchedulingFactory: updateSchedulingFactory,
+            commandPolicyPath: commandPolicyPath, updateSchedulingFactory: updateSchedulingFactory,
             reconcileExpired: reconcileExpired, commandReceiverFactory: commandReceiverFactory, commandExecutionFactory: commandExecutionFactory, onCommandAuthorized: onCommandAuthorized)
     }
     private static func compose(configuration: AuthorityWakeStartupConfiguration, journal: AuthorityJournal, clock: AuthorityClock,
                                 presence: AuthorityPresenceRuntime, appEndpoint: AuthorityPresenceEndpointConfiguration,
                                 pairingConfiguration: AuthorityPairingSetupConfiguration?,
-                                updateSchedulingFactory: AuthorityUpdateSchedulingStartupFactory?,
+                                commandPolicyPath: String? = nil, updateSchedulingFactory: AuthorityUpdateSchedulingStartupFactory?,
                                 reconcileExpired: @escaping @Sendable ([ApprovalRequestState]) throws -> Void,
                                 commandReceiverFactory: AuthorityCommandReceiveFactory?,
                                 commandExecutionFactory: AuthorityCommandExecutionFactory?,
@@ -213,7 +213,7 @@ public actor AuthorityWakeService {
             let presenceListener = try AuthorityPresenceXPCListener(configuration: appEndpoint, journal: journal, presence: presence, clock: clock,
                 pairingConfiguration: pairingConfiguration, signer: pairingConfiguration == nil ? nil : signer,
                 minimumEnvelopeVersion: configuration.request.service.minimumEnvelopeVersion, auditVersions: auditVersions,
-                pushRelay: pushRelay)
+                pushRelay: pushRelay, commandPolicyPath: commandPolicyPath)
             if let pairingAccess = presenceListener.pairingAccess, let pairingOwners = presenceListener.maintenancePairingOwners {
                 try service.preparePairingProofs(access: pairingAccess, owners: pairingOwners)
             }

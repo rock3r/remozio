@@ -44,7 +44,7 @@ Repeated preparation restores those inputs. It cannot replace the grants or crea
 The reserved grants are the ones that the user chose during setup. The protected policy file holds the current grants.
 Setup, activation and update checks accept a policy file with other target users.
 They refuse a file for another Mac, account or caller. Repeated publication keeps the existing file.
-Remozio has no operation yet that changes the file after setup. [Issue 1430](https://github.com/rock3r/remozio/issues/1430) adds it.
+Only [a change of the allowed users](macos-command-elevation-policy.md#changing-the-allowed-users-after-setup) replaces the file after setup.
 
 The controller pins the key before it starts journal initialization.
 Retained initialization checkpoints preserve the journal and continuity boundary across crashes.

@@ -13,6 +13,8 @@ public enum PendingRequestRetirement: Sendable {
     case requesterExited
     /// No phone remains that can answer.
     case noApprover
+    /// An administrator removed the user that the command would run as.
+    case targetUserRemoved
 }
 
 /// Trusted adapter input after capture validation. The coordinator supplies scope, request ID, and fresh challenge.
@@ -79,8 +81,8 @@ public struct ApprovalRequestState: Equatable, Sendable {
 public final class ApprovalRequestCoordinator {
     let database: JournalDatabase
     private let writer: AuditEpochWriter
-    private let mac: Data
-    private let account: Data
+    let mac: Data
+    let account: Data
     private let clockEpoch: UUID
     private let maximumRequests: Int
     private let maximumRetainedBytes: Int
@@ -817,6 +819,33 @@ public final class ApprovalRequestCoordinator {
         withoutApprover.removeAll()
     }
 
+    func isUninstalling() throws -> Bool { try releaseActivity?.isUninstalling(macID: mac) == true }
+
+    func recordAllowedTargetUsersChange(now: AuthorityMoment, receiptTimeMs: UInt64?, verifyHost: (JournalTransaction) throws -> Void,
+                                        recheckAdministrator: () throws -> Void) throws {
+        try checkClock(now)
+        let eventID = try random(16)
+        try write { tx in
+            try verifyHost(tx); try recheckAdministrator()
+            let current = try head(tx)
+            guard current < UInt64.max else { throw AuditJournalError.headMismatch }
+            let event = try AuditEventMetadata(eventID: eventID, macID: mac, accountID: account, journalEpoch: writer.epoch,
+                sequence: current + 1, requestID: nil, eventTimeMs: nil, authorityReceiptTimeMs: receiptTimeMs,
+                kind: .targetUsersChanged, category: .authority, action: nil, decisionPhoneID: nil,
+                authentication: .localAdministrator, outcome: .accepted, reason: .none, droppedEventCount: nil, peerDeviceID: nil)
+            try tx.append(event.encode(limits: auditLimits), writer: writer, expectedHead: current)
+        }
+    }
+
+    /// An elapsed request is left to `expirePending`.
+    func retireWaiting(outside targets: Set<UInt32>, now: AuthorityMoment, receiptTimeMs: UInt64?) throws {
+        for id in waitingRequests() {
+            guard let entry = entries[id], let target = entry.command?.capture.target.uid, !targets.contains(target),
+                  now.milliseconds < entry.state.deadlineMilliseconds else { continue }
+            _ = try retirePending(requestID: id, reason: .targetUserRemoved, now: now, receiptTimeMs: receiptTimeMs)
+        }
+    }
+
     private func waitingRequests() -> [Data] {
         entries.keys.filter { id in
             entries[id]?.retained.map { $0.phase == .queued || $0.phase == .presented } == true
@@ -869,7 +898,7 @@ public final class ApprovalRequestCoordinator {
         case .targetDisappeared: event = .loseTarget; auditReason = .targetDisappeared; statusReason = .targetDisappeared
         case .authorityRestart: event = .restartAuthority; auditReason = .authorityRestarted; statusReason = .authorityRestarted
         case .requesterExited: event = .cancel; auditReason = .requesterExited; statusReason = .requesterExited
-        case .noApprover: event = .cancel; auditReason = .revoked; statusReason = .noDispatchProved
+        case .noApprover, .targetUserRemoved: event = .cancel; auditReason = .revoked; statusReason = .noDispatchProved
         }
         let phase = try RequestLifecycle.transition(from: retained.phase, event: event)
         let kind: AuditEventKind = phase == .expired ? .expired : phase == .unknown ? .unknownOutcome : .cancelled
