@@ -189,3 +189,44 @@ public final class MacUninstallControls {
         return .unavailable
     }
 }
+
+/// Tells the main window that an earlier uninstall stopped halfway, for example because the Mac restarted.
+/// It only reads. `MacUninstallControls` continues the uninstall when its sheet opens.
+@MainActor @Observable
+public final class MacUnfinishedUninstall {
+    public private(set) var found = false
+    @ObservationIgnored private let openChannel: @MainActor () async throws -> MacSetupRecoveryChannel
+    @ObservationIgnored private let pause: @MainActor () async throws -> Void
+
+    public convenience init() {
+        self.init(openChannel: { try await MacAccountSetupConnection.openRecoveryClient(lane: .uninstall) },
+                  pause: { try await Task.sleep(for: .seconds(10)) })
+    }
+
+    init(openChannel: @escaping @MainActor () async throws -> MacSetupRecoveryChannel, pause: @escaping @MainActor () async throws -> Void) {
+        self.openChannel = openChannel
+        self.pause = pause
+    }
+
+    /// Looks until the service says that no uninstall is waiting, or until the task is cancelled.
+    /// After a restart the service first answers nobody, and then it can be busy with the uninstall itself.
+    /// It can also give up an uninstall and let Remozio work again, so an unfinished one is read again.
+    public func watch() async {
+        while !Task.isCancelled {
+            if let status = await read(), status != .retry {
+                guard !Task.isCancelled else { return }
+                // The other states either need no attention or cannot continue from the app.
+                found = status == .admissionClosed || status == .activityQuiesced || status == .removalCommitted
+                if !found { return }
+            }
+            do { try await pause() } catch { return }
+        }
+    }
+
+    private func read() async -> UninstallDrainStatus? {
+        guard let channel = try? await openChannel() else { return nil }
+        let status = try? await channel.uninstallStatus()
+        await channel.close()
+        return status
+    }
+}

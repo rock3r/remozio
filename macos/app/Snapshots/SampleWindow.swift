@@ -172,6 +172,7 @@ struct SampleMainWindow: View {
         case .openSystemSettings: model.openSystemSettings()
         case .tryAgain: model.refreshMain()
         case .finishSetup, .checkSetup: sheets.open(.setup)
+        case .finishUninstall: break
         case .startServices: model.startServices()
         case .pairPhone: sheets.open(.pairing)
         case .showPhones: sheets.open(.pairedPhones)

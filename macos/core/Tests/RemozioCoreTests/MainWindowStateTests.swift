@@ -7,8 +7,9 @@ final class MainWindowStateTests: XCTestCase {
                        notice: MacSetupServiceNotice? = nil, configured: Bool? = true,
                        problem: MacServiceProblem? = nil, destination: RequestDestination? = nil,
                        phones: MainWindowState.Phones? = nil, phonesUnavailable: Bool = false,
-                       unfinishedSetup: Bool = false) -> MainWindowState {
-        .init(service: service, operation: operation, notice: notice, configured: configured, unfinishedSetup: unfinishedSetup, problem: problem, destination: destination,
+                       unfinishedSetup: Bool = false, unfinishedUninstall: Bool = false) -> MainWindowState {
+        .init(service: service, operation: operation, notice: notice, configured: configured, unfinishedSetup: unfinishedSetup,
+            unfinishedUninstall: unfinishedUninstall, problem: problem, destination: destination,
             phones: phones, phonesUnavailable: phonesUnavailable)
     }
 
@@ -42,6 +43,16 @@ final class MainWindowStateTests: XCTestCase {
         }
         XCTAssertEqual(state(.requiresApproval, unfinishedSetup: true), .needsSystemApproval)
         XCTAssertEqual(state(destination: .phones, phones: .init(usable: 1, needNewPairing: 0), unfinishedSetup: true), .ready(phones: 1))
+    }
+
+    func testAnUninstallThatStoppedHalfwayOffersToFinishItBeforeAnythingElse() {
+        // A restart can come before or after the uninstall removed the service files, so the Mac can look set up or not.
+        for (configured, unfinishedSetup): (Bool, Bool) in [(true, false), (false, false), (true, true), (false, true)] {
+            let actual = state(configured: configured, problem: .notLoaded(startFailed: false), unfinishedSetup: unfinishedSetup, unfinishedUninstall: true)
+            XCTAssertEqual(actual, .uninstallUnfinished)
+            XCTAssertEqual(actual.action, .finishUninstall)
+        }
+        XCTAssertEqual(state(.requiresApproval, unfinishedUninstall: true), .needsSystemApproval)
     }
 
     func testARunningServiceDependsOnlyOnItsPhones() {

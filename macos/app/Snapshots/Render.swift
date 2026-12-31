@@ -10,6 +10,7 @@ struct RenderSetupPreview {
     @MainActor static func renderMainWindow(output: URL, app: NSApplication) throws {
         let states: [(String, MainWindowState, Bool)] = [
             ("checking", .checking, false), ("needs-installation", .needsInstallation, false), ("needs-setup", .needsSetup, false), ("setup-unfinished", .setupUnfinished, false),
+            ("uninstall-unfinished", .uninstallUnfinished, false),
             ("system-approval", .needsSystemApproval, false), ("not-running", .notRunning, false), ("no-phone", .noPhone, false),
             ("new-pairing", .needsNewPairing, false), ("ready", .ready(phones: 1, name: "Pixel 11 Pro"), false),
             ("ready-unnamed", .ready(phones: 1), false), ("ready-late", .ready(phones: 2), true),

@@ -177,6 +177,7 @@
 
 "Uninstall" = "Uninstall";
 "Uninstall Remozio" = "Uninstall Remozio";
+"Uninstall did not finish" = "Uninstall did not finish";
 "Remozio was removed" = "Remozio was removed";
 "If Remozio is still listed under Full Disk Access in System Settings, remove it." = "If Remozio is still listed under Full Disk Access in System Settings, remove it.";
 "Stopping Remozio…" = "Stopping Remozio…";
@@ -193,11 +194,13 @@
 "Remozio could not confirm the uninstall status. Try again." = "Remozio could not confirm the uninstall status. Try again.";
 "Continue…" = "Continue…";
 "Set up Remozio to start." = "Set up Remozio to start.";
+"Finish it to remove Remozio from this Mac." = "Finish it to remove Remozio from this Mac.";
 "Finish it to start Remozio." = "Finish it to start Remozio.";
 "Starting the setup…" = "Starting the setup…";
 "Checking your phones…" = "Checking your phones…";
 "Set up…" = "Set up…";
 "Finish setup…" = "Finish setup…";
+"Finish uninstall…" = "Finish uninstall…";
 "Open System Settings…" = "Open System Settings…";
 "Try again" = "Try again";
 "Check the setup…" = "Check the setup…";
