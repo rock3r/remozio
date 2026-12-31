@@ -3,13 +3,13 @@ public enum MainWindowState: Equatable, Sendable {
     case checking
     case needsInstallation, needsReinstallation
     case needsSetup, settingUp, setupFailed, setupUnfinished, needsSystemApproval, setupUnavailable
-    case uninstallUnfinished, needsRepair
+    case uninstallUnfinished, needsRepair(canStart: Bool)
     case notRunning, services(MacServiceProblem)
     case checkingPhones, phonesUnavailable, noPhone, needsNewPairing
     /// `name` is the name of the only phone, when it has one.
     case ready(phones: Int, name: String? = nil), readyOnThisMac
 
-    public enum Action: Equatable, Sendable { case setUp, finishSetup, finishUninstall, openSystemSettings, tryAgain, checkSetup, startServices, pairPhone, showPhones }
+    public enum Action: Equatable, Sendable { case setUp, finishSetup, finishUninstall, repair, openSystemSettings, tryAgain, checkSetup, startServices, pairPhone, showPhones }
 
     /// What the app knows about the paired phones. `usable` leaves out phones that must be paired again.
     public struct Phones: Equatable, Sendable {
@@ -34,7 +34,7 @@ public enum MainWindowState: Equatable, Sendable {
     /// A nil `service` or `configured` means that the app did not read it yet.
     /// `checkingSetup` means that the app does not know yet if a setup or an uninstall waits to be finished.
     public init(service: MacSetupServiceState?, operation: MacSetupServiceOperation?, notice: MacSetupServiceNotice?,
-         configured: Bool?, checkingSetup: Bool = false, unfinishedSetup: Bool = false, unfinishedUninstall: Bool = false, needsRepair: Bool = false, problem: MacServiceProblem? = nil, destination: RequestDestination?, phones: Phones?, phonesUnavailable: Bool) {
+         configured: Bool?, checkingSetup: Bool = false, unfinishedSetup: Bool = false, unfinishedUninstall: Bool = false, needsRepair: Bool = false, canRepair: Bool = false, problem: MacServiceProblem? = nil, destination: RequestDestination?, phones: Phones?, phonesUnavailable: Bool) {
         // A running approval service is the result that counts. The setup service is only the way to get there.
         if let destination {
             // The approval service can answer while the service that reaches the phones is down.
@@ -54,7 +54,7 @@ public enum MainWindowState: Equatable, Sendable {
         case .requiresApproval: .needsSystemApproval
         // An uninstall has already removed parts of Remozio, so nothing else can continue before it.
         case .enabled where unfinishedUninstall: .uninstallUnfinished
-        case .enabled where needsRepair: .needsRepair
+        case .enabled where needsRepair: .needsRepair(canStart: canRepair)
         case .enabled where unfinishedSetup: .setupUnfinished
         case .enabled: !configured ? .needsSetup : problem.map { .services($0) } ?? (checkingSetup ? .checking : .notRunning)
         case .unavailable: .setupUnavailable
@@ -66,6 +66,7 @@ public enum MainWindowState: Equatable, Sendable {
         case .needsSetup, .setupFailed: .setUp
         case .setupUnfinished: .finishSetup
         case .uninstallUnfinished: .finishUninstall
+        case .needsRepair(canStart: true): .repair
         case .needsSystemApproval: .openSystemSettings
         case .setupUnavailable: .tryAgain
         case .services(.notLoaded): .startServices
@@ -73,7 +74,7 @@ public enum MainWindowState: Equatable, Sendable {
         case .notRunning, .services(.keepsStopping), .services(.notAnswering): .checkSetup
         case .noPhone: .pairPhone
         case .needsNewPairing: .showPhones
-        case .checking, .needsInstallation, .needsReinstallation, .settingUp, .checkingPhones, .phonesUnavailable, .needsRepair,
+        case .checking, .needsInstallation, .needsReinstallation, .settingUp, .checkingPhones, .phonesUnavailable, .needsRepair(canStart: false),
              .services(.starting), .services(.conflicting),
              .ready, .readyOnThisMac: nil
         }

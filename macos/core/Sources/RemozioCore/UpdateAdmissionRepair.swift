@@ -3,10 +3,41 @@ import Foundation
 
 /// Sets aside the files that stop the recovery of a first registration. It deletes none of them and never changes the store.
 /// It runs only while the store proves that no registration was committed. An administrator must authorize the start.
-/// Nothing in production starts a repair yet. Setup continues one that has a retained record.
+/// Setup continues a repair that has a retained record at its next start.
 enum UpdateAdmissionRepair {
     enum Failure: Error, Equatable { case notRepairable, nothingToRepair }
     enum Stage: Equatable { case recordRetained, moved(String), recovered, checked }
+
+    static func start(configuration: AdministrativeSetupConfiguration, activity: ReleaseActivityBarrier,
+        verifyHost: (InstallationInventory) throws -> Void) throws -> Int {
+        try UpdateAdmissionFirstRegistrationRecovery.inRootLease(configuration: configuration, activity: activity) { directory, custody, token, store in
+            try startInLease(directory: directory, custody: custody, owner: 0, activity: token, store: store, verifyHost: verifyHost)
+        }
+    }
+
+    /// Only reads. It lets the app offer a repair before anyone types a password. The repair itself checks everything again.
+    static func isAvailable(configuration: AdministrativeSetupConfiguration) throws -> Bool {
+        let directory = try ReleaseDestinationLease.acquire(path: configuration.machineDirectory)
+        defer { directory.close() }
+        return try isAvailable(directory: directory, macID: configuration.macID) {
+            try InstallationStorageLease.acquire(directoryPath: configuration.machineDirectory, fileAccess: .readOnlySnapshot)
+        }
+    }
+
+    static func isAvailable(directory: ReleaseDestinationLease, macID: Data, openLease: () throws -> InstallationStorageLease) throws -> Bool {
+        let blocked = try directory.withDirectory { parent in
+            if try UpdateAdmissionFirstRegistrationIntent.isPresent(parent: parent) { return true }
+            return try UninstallFinalizerJobAbsence.readDirectory(parent).contains(where: UpdateAdmissionRepairRecord.isLockName)
+        }
+        guard blocked else { return false }
+        let lease = try openLease()
+        defer { lease.close() }
+        let store = try PreparationIntentStore(lease: lease, macID: macID, maximumRecords: 64,
+            initialize: false, opening: .retainedPolicyVerification)
+        defer { try? store.close() }
+        let runtime = try store.retainedRuntimeCompatibilityInputs()
+        return (6...14).contains(runtime.schemaVersion) && runtime.inventory != nil
+    }
 
     /// Returns the number of entries that were set aside.
     static func startInLease(directory: ReleaseDestinationLease, custody: ProtectedSetupDirectory, owner: uid_t,

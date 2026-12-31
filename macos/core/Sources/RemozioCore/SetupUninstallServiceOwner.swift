@@ -11,7 +11,13 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
     typealias VerifyHost = @Sendable (SetupUninstallDiagnostics.Operation?) throws -> Void
     typealias ProveHost = @Sendable (SetupUninstallDiagnostics.Operation, SetupUninstallHostProof,
                                      SetupUninstallHostProof.Scope?) throws -> SetupUninstallHostProof.Snapshot?
+    /// Setup owns the activity barrier and the host checks that a repair needs.
+    struct Repair: Sendable {
+        let isAvailable: @Sendable () throws -> Bool
+        let perform: @Sendable () throws -> Int
+    }
     private let verifyHost: VerifyHost
+    private let repair: Repair?
     private let proveHost: ProveHost?
     private let admissionReopened: @Sendable () -> Void
     private let removalPolicy: AuthorityCodePolicy?
@@ -27,32 +33,33 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
     private var closed = false
 
     convenience init(configuration: AdministrativeSetupConfiguration, verifyHost: @escaping VerifyHost,
-                     proveHost: @escaping ProveHost,
+                     proveHost: @escaping ProveHost, repair: Repair,
                      admissionReopened: @escaping @Sendable () -> Void) {
         self.init(openCoordinator: { try UninstallDrainCoordinator.open(configuration: configuration) },
             requireFenceAbsent: {
                 let placement = try ReleaseDestinationLease.acquire(path: configuration.machineDirectory)
                 try placement.withDirectory { try UninstallDrainJournal.requireAbsent(parent: $0) }
-            }, verifyHost: verifyHost, proveHost: proveHost, admissionReopened: admissionReopened,
+            }, verifyHost: verifyHost, proveHost: proveHost, repair: repair, admissionReopened: admissionReopened,
             removalPolicy: configuration.codePolicy)
     }
 
     private init(openCoordinator: @escaping () throws -> UninstallDrainCoordinator,
                  requireFenceAbsent: @escaping () throws -> Void,
-                 verifyHost: @escaping VerifyHost, proveHost: ProveHost? = nil,
+                 verifyHost: @escaping VerifyHost, proveHost: ProveHost? = nil, repair: Repair? = nil,
                  admissionReopened: @escaping @Sendable () -> Void, removalPolicy: AuthorityCodePolicy? = nil) {
         self.openCoordinator = openCoordinator; self.requireFenceAbsent = requireFenceAbsent
-        self.verifyHost = verifyHost; self.proveHost = proveHost
+        self.verifyHost = verifyHost; self.proveHost = proveHost; self.repair = repair
         self.admissionReopened = admissionReopened; self.removalPolicy = removalPolicy
     }
 
     // Ordinary-owner fixtures drive the same service critical section and worker tick.
     static func openOwned(coordinator: UninstallDrainCoordinator,
-                          requireFenceAbsent: @escaping () throws -> Void = { throw UpdateAdmissionBarrierError.busy })
+                          requireFenceAbsent: @escaping () throws -> Void = { throw UpdateAdmissionBarrierError.busy },
+                          repair: Repair? = nil, admissionReopened: @escaping @Sendable () -> Void = {})
         throws -> SetupUninstallServiceOwner {
         try RuntimeMaintenanceOwnedControl.require()
         return .init(openCoordinator: { coordinator }, requireFenceAbsent: requireFenceAbsent,
-            verifyHost: { _ in }, admissionReopened: {})
+            verifyHost: { _ in }, repair: repair, admissionReopened: admissionReopened)
     }
 
     private func checkedCoordinator(uninstallOperation: SetupUninstallDiagnostics.Operation? = nil,
@@ -98,6 +105,50 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
             scheduleDrainLocked()
             return .admissionClosed
         }
+    }
+
+    /// Returns the number of files that were set aside. Setup opens normal work again after it.
+    func repair(authorization: Data, invocation: XPCInvocationGuard,
+                willStage: (SetupUninstallDiagnostics.Stage) -> Void) throws -> Int {
+        try lock.withLock {
+            willStage(.verifyHost)
+            guard !closed else { throw JournalLeaseError.closed }
+            try verifyHost(.repair)
+            return try repairLocked(authorize: {
+                try UninstallDrainCoordinator.requireAdministrator(authorization: authorization, invocation: invocation, willStage: willStage)
+            }, willStage: willStage)
+        }
+    }
+
+    func repairOwned(authorize: () throws -> Void) throws -> Int {
+        try RuntimeMaintenanceOwnedControl.require()
+        return try lock.withLock { try repairLocked(authorize: authorize, willStage: { _ in }) }
+    }
+
+    private func repairLocked(authorize: () throws -> Void, willStage: (SetupUninstallDiagnostics.Stage) -> Void) throws -> Int {
+        guard let repair else { throw AdministrativeSetupError.unavailable }
+        guard session == nil, worker == nil, !needsRecovery else { throw UninstallDrainError.alreadyStarted }
+        try requireFenceAbsent()
+        try authorize()
+        willStage(.repair)
+        let count: Int
+        do { count = try repair.perform() }
+        catch let error as UpdateAdmissionRepair.Failure {
+            Self.recordRepairFailure(error)
+            throw SetupRepairError.notRepairable
+        } catch where (error as? ReleaseActivityError) == .busy || (error as? JournalLeaseError) == .busy
+            || (error as? UpdateAdmissionBarrierError) == .busy || UninstallDrainStatus.readFailure(error) == .retry {
+            Self.recordRepairFailure(error)
+            throw SetupRepairError.busy
+        }
+        // The old coordinator was bound to the state before the repair.
+        coordinator = nil
+        admissionReopened()
+        return count
+    }
+
+    private static func recordRepairFailure(_ error: any Error) {
+        SetupUninstallDiagnostics(.repair, stage: .repair).failed(error, reply: nil)
     }
 
     func advance(invocation: XPCInvocationGuard, proof: SetupUninstallHostProof,
@@ -165,7 +216,7 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
                 diagnostic.begin(.fallbackOperator)
                 try UninstallDrainCoordinator.requireOperator(invocation)
                 diagnostic.begin(.fallbackFence)
-                return Self.status(readFailure: readFailure, requireFenceAbsent: requireFenceAbsent)
+                return Self.status(readFailure: readFailure, requireFenceAbsent: requireFenceAbsent, repairIsAvailable: repairIsAvailable)
             }
         } busy: {
             diagnostic.begin(.operatorIdentity)
@@ -175,13 +226,18 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
     }
 
     /// An uninstall record means that an uninstall must be recovered. Without one, Remozio itself needs a repair.
-    static func status(readFailure: UninstallDrainStatus, requireFenceAbsent: () throws -> Void) -> UninstallDrainStatus {
+    static func status(readFailure: UninstallDrainStatus, requireFenceAbsent: () throws -> Void,
+                       repairIsAvailable: () -> Bool = { false }) -> UninstallDrainStatus {
         do {
             try requireFenceAbsent()
-            return readFailure == .recoveryRequired ? .repairRequired : readFailure
+            guard readFailure == .recoveryRequired else { return readFailure }
+            return repairIsAvailable() ? .repairAvailable : .repairRequired
         } catch UpdateAdmissionBarrierError.busy { return readFailure }
         catch { return .readFailure(error) }
     }
+
+    /// A state that cannot be read cannot be repaired either.
+    private func repairIsAvailable() -> Bool { (try? repair?.isAvailable()) ?? false }
 
     private func statusLocked(_ status: UninstallDrainStatus) -> UninstallDrainStatus {
         guard !needsRecovery else { return .recoveryRequired }
@@ -194,8 +250,8 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
             return .admissionClosed
         case .recoveryRequired:
             // An open coordinator reports its own failed read, also when no uninstall started.
-            return Self.status(readFailure: status, requireFenceAbsent: requireFenceAbsent)
-        case .inactive, .retry, .repairRequired, .cancelOnly, .activityTimedOut:
+            return Self.status(readFailure: status, requireFenceAbsent: requireFenceAbsent, repairIsAvailable: repairIsAvailable)
+        case .inactive, .retry, .repairRequired, .repairAvailable, .cancelOnly, .activityTimedOut:
             return status
         }
     }
@@ -321,6 +377,7 @@ protocol SetupUninstallLane: AnyObject {
     func begin(authorization: Data) throws -> Data
     func status() throws -> Data
     func advance() throws -> UninstallFinalizerHandoff.Armed?
+    func repair(authorization: Data) throws -> Data
     func close()
 }
 
@@ -350,6 +407,28 @@ final class SetupUninstallConnection: SetupUninstallLane {
                 diagnostic.begin(.response)
                 let reply = try SetupUninstallWire.status(status)
                 SetupUninstallDiagnostics.recordStatus(status, operation: .begin)
+                diagnostic.finishedStage()
+                return reply
+            }
+        } catch {
+            diagnostic.failed(error, reply: SetupUninstallReplyError(error))
+            throw error
+        }
+    }
+
+    func repair(authorization: Data) throws -> Data {
+        var diagnostic = SetupUninstallDiagnostics(.repair, stage: .connectionLock)
+        do {
+            return try lock.withLock {
+                guard !closed else { throw JournalLeaseError.closed }
+                hostProof.clear()
+                guard authorization.count == MemoryLayout<AuthorizationExternalForm>.size else {
+                    throw SetupAdministratorAuthorizationError.invalidExternalForm
+                }
+                diagnostic.begin(.ownerLock)
+                let count = try owner.repair(authorization: authorization, invocation: invocation) { diagnostic.begin($0) }
+                diagnostic.begin(.response)
+                let reply = try SetupUninstallWire.repaired(count)
                 diagnostic.finishedStage()
                 return reply
             }

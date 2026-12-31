@@ -11,7 +11,7 @@ struct RenderSetupPreview {
         let states: [(String, MainWindowState, Bool)] = [
             ("checking", .checking, false), ("needs-installation", .needsInstallation, false), ("needs-setup", .needsSetup, false), ("setup-unfinished", .setupUnfinished, false),
             ("uninstall-unfinished", .uninstallUnfinished, false),
-            ("needs-repair", .needsRepair, false),
+            ("needs-repair", .needsRepair(canStart: false), false), ("can-repair", .needsRepair(canStart: true), false),
             ("system-approval", .needsSystemApproval, false), ("not-running", .notRunning, false), ("no-phone", .noPhone, false),
             ("new-pairing", .needsNewPairing, false), ("ready", .ready(phones: 1, name: "Pixel 11 Pro"), false),
             ("ready-unnamed", .ready(phones: 1), false), ("ready-late", .ready(phones: 2), true),
@@ -22,6 +22,13 @@ struct RenderSetupPreview {
             ("services-keep-stopping", .services(.keepsStopping(.code(78))), false),
             ("services-not-answering", .services(.notAnswering), false), ("services-conflicting", .services(.conflicting), false),
         ]
+        let repairs: [(String, MacRepairControls.State)] = [("ready", .ready), ("working", .working), ("done", .repaired(2)), ("cannot", .failed(.notRepairable))]
+        for (label, state) in repairs {
+            for dark in [false, true] {
+                try render("repair-" + label, dark: dark, output: output, app: app, RepairSheet(controls: .init(
+                    openChannel: { throw SetupUninstallReplyError.unavailable }, makeAuthorization: { throw SetupUninstallReplyError.unavailable }, state: state)))
+            }
+        }
         for (label, state, late) in states {
             for dark in [false, true] {
                 let name = "main-" + label + (dark ? "-dark" : "-light")

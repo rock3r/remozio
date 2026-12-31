@@ -126,7 +126,7 @@ public final class MacUninstallControls {
                 }
             case .activityTimedOut:
                 throw SetupUninstallReplyError.activityTimedOut
-            case .inactive, .cancelOnly, .recoveryRequired, .repairRequired:
+            case .inactive, .cancelOnly, .recoveryRequired, .repairRequired, .repairAvailable:
                 throw SetupUninstallReplyError.uninstallRecoveryRequired
             }
         }
@@ -183,7 +183,7 @@ public final class MacUninstallControls {
         return try await channel.waitForCompletion(attempt: attempt, until: deadline)
     }
 
-    private static func problem(_ error: any Error) -> SetupUninstallReplyError {
+    static func problem(_ error: any Error) -> SetupUninstallReplyError {
         if let failure = error as? SetupUninstallReplyError { return failure }
         if error is SetupAdministratorAuthorizationError { return .authorizationDenied }
         return .unavailable
@@ -197,6 +197,8 @@ public final class MacUnfinishedUninstall {
     public private(set) var found = false
     /// No uninstall started, but the service refuses to use the saved state of Remozio.
     public private(set) var needsRepair = false
+    /// Remozio can do that repair itself.
+    public private(set) var canRepair = false
     /// False until the service answers. Several failed reads count as an answer, because a broken service never gives one.
     public private(set) var checked = false
     @ObservationIgnored private let openChannel: @MainActor () async throws -> MacSetupRecoveryChannel
@@ -224,7 +226,8 @@ public final class MacUnfinishedUninstall {
             if let status, status != .retry {
                 guard !Task.isCancelled else { return }
                 // The other states either need no attention or cannot continue from the app.
-                needsRepair = status == .repairRequired
+                canRepair = status == .repairAvailable
+                needsRepair = canRepair || status == .repairRequired
                 found = status == .admissionClosed || status == .activityQuiesced || status == .removalCommitted
                 checked = true
                 if !found { return }
@@ -234,7 +237,7 @@ public final class MacUnfinishedUninstall {
     }
 
     /// The saved state passed the checks again, so an earlier answer about a repair no longer counts.
-    public func setupCouldBeRead() { needsRepair = false }
+    public func setupCouldBeRead() { needsRepair = false; canRepair = false }
 
     private func read() async -> UninstallDrainStatus? {
         guard let channel = try? await openChannel() else { return nil }

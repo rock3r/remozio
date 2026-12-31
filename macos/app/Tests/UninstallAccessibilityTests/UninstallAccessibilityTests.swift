@@ -37,6 +37,7 @@ final class UninstallAccessibilityTests: XCTestCase {
                 XCTAssertEqual(authorization, Self.authorization)
                 calls.withLock { $0.append(.begin) }
                 reply(.progress(unavailable))
+            case .repair: reply(.failed)
             case .advance:
                 calls.withLock { $0.append(.advance) }
                 reply(.failed)

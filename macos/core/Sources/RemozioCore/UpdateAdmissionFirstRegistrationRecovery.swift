@@ -17,6 +17,13 @@ enum UpdateAdmissionFirstRegistrationRecovery {
 
     static func recoverAtStartup(configuration: AdministrativeSetupConfiguration, activity: ReleaseActivityBarrier,
         verifyHost: (InstallationInventory) throws -> Void) throws -> Outcome {
+        try inRootLease(configuration: configuration, activity: activity) { directory, custody, token, store in
+            try continueInLease(directory: directory, custody: custody, owner: 0, activity: token, store: store, verifyHost: verifyHost)
+        }
+    }
+
+    static func inRootLease<Value>(configuration: AdministrativeSetupConfiguration, activity: ReleaseActivityBarrier,
+        _ body: (ReleaseDestinationLease, ProtectedSetupDirectory, ReleaseActivityToken, PreparationIntentStore) throws -> Value) throws -> Value {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         let machineDirectory = configuration.machineDirectory
         let token = try acquireActivity(activity)
@@ -28,7 +35,7 @@ enum UpdateAdmissionFirstRegistrationRecovery {
         defer { custody.close() }
         let store = try PreparationIntentStore.open(directoryPath: machineDirectory, macID: configuration.macID)
         defer { try? store.close() }
-        return try continueInLease(directory: directory, custody: custody, owner: 0, activity: token, store: store, verifyHost: verifyHost)
+        return try body(directory, custody, token, store)
     }
 
     /// A repair that already started comes first. It ends with the normal recovery.

@@ -186,6 +186,32 @@ final class UpdateAdmissionRepairTests: XCTestCase {
         }
     }
 
+    private func isAvailable(_ f: Fixture) throws -> Bool {
+        let directory = try f.directory()
+        defer { directory.close() }
+        return try UpdateAdmissionRepair.isAvailable(directory: directory, macID: f.machine.mac) {
+            try InstallationStorageLease(anchor: f.root.path, relativeDirectory: "machine", owner: getuid(), fileAccess: .readOnlySnapshot)
+        }
+    }
+
+    func testARepairIsOfferedOnlyWhileItCanWork() throws {
+        let f = try fixture()
+        XCTAssertFalse(try isAvailable(f))
+        try stopAfterIntent(f)
+        XCTAssertTrue(try isAvailable(f))
+        XCTAssertEqual(try repair(f), 0)
+        XCTAssertFalse(try isAvailable(f))
+        try place(f, "update-admission-x.lock")
+        XCTAssertTrue(try isAvailable(f))
+        XCTAssertThrowsError(try repair(f) { if case .moved = $0 { throw Fault.interrupted } })
+        try f.machine.reopen()
+        XCTAssertTrue(try isAvailable(f))
+        XCTAssertEqual(try start(f), .repaired)
+        XCTAssertFalse(try isAvailable(f))
+        try provision(f)
+        XCTAssertFalse(try isAvailable(f))
+    }
+
     func testACommittedRegistrationIsNeverRepaired() throws {
         let f = try fixture()
         try provision(f)

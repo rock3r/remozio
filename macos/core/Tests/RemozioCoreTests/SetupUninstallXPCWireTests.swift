@@ -24,6 +24,11 @@ final class SetupUninstallXPCWireTests: XCTestCase {
             if let beginError { throw beginError }
             return Data([2])
         }
+        func repair(authorization: Data) throws -> Data {
+            operations.append("repair")
+            if let beginError { throw beginError }
+            return try SetupUninstallWire.repaired(3)
+        }
         func status() throws -> Data { operations.append("status"); onStatus?(); return Data([3]) }
         func close() { operations.append("close") }
     }
@@ -191,6 +196,25 @@ final class SetupUninstallXPCWireTests: XCTestCase {
         XCTAssertEqual(facade.state, .undecided)
     }
 
+    func testARepairNeedsTheUninstallLaneAndReturnsItsCountOrAnExactFailure() throws {
+        let h = Harness()
+        h.facade.repairSavedState(Data()) { XCTAssertEqual(try? SetupUninstallReplyError.decode($0), .unavailable) }
+        XCTAssertTrue(h.endpoint.operations.isEmpty)
+        h.facade.uninstallStatus { XCTAssertEqual($0, Data([3])) }
+        h.facade.repairSavedState(Data()) { XCTAssertEqual(try? SetupUninstallWire.decodeRepaired($0), 3) }
+        XCTAssertEqual(h.endpoint.operations, ["status", "repair"])
+        XCTAssertEqual(h.normalOpens, 0)
+        for (error, expected): (SetupRepairError, SetupUninstallReplyError) in [(.busy, .repairBusy), (.notRepairable, .notRepairable)] {
+            h.endpoint.beginError = error
+            h.facade.repairSavedState(Data()) {
+                XCTAssertEqual(try? SetupUninstallReplyError.decode($0), expected)
+                XCTAssertNil(try? SetupUninstallWire.decodeRepaired($0))
+            }
+        }
+        XCTAssertThrowsError(try SetupUninstallWire.repaired(-1))
+        XCTAssertThrowsError(try SetupUninstallWire.decodeRepaired(SetupUninstallWire.status(.inactive)))
+    }
+
     func testUnverifiedAndRefusedConnectionsCannotReadStatus() {
         let blocked = Harness()
         blocked.verified = false
@@ -253,6 +277,7 @@ final class SetupUninstallXPCWireTests: XCTestCase {
 
     func testAStateThatNeedsARepairHasItsOwnStatusCode() throws {
         try checkStatusReply(.repairRequired, code: 8)
+        try checkStatusReply(.repairAvailable, code: 9)
     }
 
     /// Only an uninstall record makes a failed read an uninstall that must be recovered.

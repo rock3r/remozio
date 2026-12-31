@@ -269,6 +269,7 @@ public final class AdministrativeSetupService: @unchecked Sendable {
             do {
                 let outcome = try UpdateAdmissionFirstRegistrationRecovery.recoverAtStartup(configuration: configuration,
                     activity: activity, verifyHost: verifyHost)
+                if outcome == .repaired { logger.notice("Update admission startup: repaired") }
                 if outcome == .recoveryRequired { logger.error("Update admission startup: recovery-required") }
             } catch ReleaseActivityError.busy {
                 logger.notice("Update admission startup: deferred-busy")
@@ -277,6 +278,9 @@ public final class AdministrativeSetupService: @unchecked Sendable {
             } catch {
                 logger.error("Update admission startup: recovery-failed")
             }
+        }
+        func repairFirstUpdateAdmission() throws -> Int {
+            try UpdateAdmissionRepair.start(configuration: configuration, activity: activity, verifyHost: verifyHost)
         }
         func checkHost() throws -> AdministrativeSetupLifecycle.HostCheck {
             let inspected = try checkedStartup()
@@ -419,7 +423,8 @@ public final class AdministrativeSetupService: @unchecked Sendable {
                     try host.validateStartup(uninstallOperation: operation)
                 }, proveHost: { operation, proof, scope in
                     try host.proveUninstallHost(operation, proof: proof, scope: scope)
-                }, admissionReopened: { signal.notify() })
+                }, repair: .init(isAvailable: { try UpdateAdmissionRepair.isAvailable(configuration: configuration) },
+                    perform: { try host.repairFirstUpdateAdmission() }), admissionReopened: { signal.notify() })
                 let listener = try AdministrativeSetupXPCListener(serviceName: AdministrativeSetupConfiguration.serviceName,
                     teamID: app.teamID, appIdentifier: app.identifier, appHashes: [app.codeDirectoryHash], routing: routing,
                     validateStartup: { try host.validateStartup() }, maximumConnections: configuration.maximumConnections,
