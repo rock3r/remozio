@@ -2793,7 +2793,7 @@ final class MachCommandCallerReceiverTests: XCTestCase {
 
     func testCommandDeclineAndPendingRetirementCloseOriginalObjects() throws {
         for reason in [PendingRequestRetirement.cancelled, .deadlineElapsed, .targetTimedOut, .targetDisappeared, .authorityRestart,
-                       .requesterExited, .noApprover] {
+                       .requesterExited, .noApprover, .targetUserRemoved] {
             let fixture = try CommandRequestFixture(), (received, command) = try requestCommand()
             let request = try admitCommand(command, fixture: fixture)
             _ = try fixture.requests.retirePending(requestID: request.requestID, reason: reason,
@@ -5293,7 +5293,8 @@ extension MachCommandCallerReceiverTests {
     }
     func testIOOwnerCommittedPendingRetirementSendsExactTerminalOnce() throws {
         let cases: [(PendingRequestRetirement, UInt64, CommandTerminalOutcome)] = [(.cancelled, 120, .cancelledBeforeStart),
-            (.deadlineElapsed, 200, .expired), (.targetTimedOut, 120, .expired), (.targetDisappeared, 120, .unknown), (.authorityRestart, 120, .cancelledBeforeStart)]
+            (.deadlineElapsed, 200, .expired), (.targetTimedOut, 120, .expired), (.targetDisappeared, 120, .unknown), (.authorityRestart, 120, .cancelledBeforeStart),
+            (.targetUserRemoved, 120, .cancelledBeforeStart)]
         for checkpointed in [false, true] {
             for (reason, time, expected) in cases {
                 let fixture = try CommandRequestFixture(checkpointed: checkpointed, owned: true)
@@ -9631,6 +9632,80 @@ extension MachCommandCallerReceiverTests {
                 XCTAssertEqual(box.state.withLock { $0.reads }, failAt); XCTAssertEqual(try sendReferences(reply.port), 1)
             }
         }
+    }
+
+    private func changeUsers(_ requests: ApprovalRequestCoordinator, _ list: AllowedTargetUserFixture, to new: Set<UInt32>,
+                             now: AuthorityMoment) throws -> AllowedTargetUsers {
+        try requests.changeAllowedTargetUsers(.init(shown: list.targets, new: new), store: list.store, now: now, receiptTimeMs: nil,
+            verifyHost: { _ in }, recheckAdministrator: {})
+    }
+
+    func testRemovingAUserEndsOnlyTheWaitingRequestsForThatUser() throws {
+        let me = geteuid(), list = try AllowedTargetUserFixture(targets: [me])
+        let fixture = try CommandRequestFixture(), (received, command) = try requestCommand()
+        XCTAssertEqual(command.capture.target.uid, me)
+        let request = try admitCommand(command, fixture: fixture)
+        XCTAssertEqual(try changeUsers(fixture.requests, list, to: [me, 0], now: fixture.now(112)).status, .changed)
+        XCTAssertEqual(try fixture.requests.state(requestID: request.requestID).phase, .queued)
+        XCTAssertEqual(try changeUsers(fixture.requests, list, to: [0], now: fixture.now(114)).status, .changed)
+        let state = try fixture.requests.state(requestID: request.requestID)
+        XCTAssertEqual(state.phase, .cancelled); XCTAssertEqual(state.reason, .noDispatchProved)
+        XCTAssertThrowsError(try fixture.consume(request), "An approval that arrives now must not count")
+        try expectAssemblyResourcesRetired(received)
+    }
+
+    func testAnApprovedRequestKeepsItsStateWhenItsUserIsRemoved() throws {
+        let me = geteuid(), list = try AllowedTargetUserFixture(targets: [me])
+        let fixture = try CommandRequestFixture(), (_, command) = try requestCommand()
+        let request = try admitCommand(command, fixture: fixture)
+        _ = try fixture.consume(request)
+        XCTAssertEqual(try changeUsers(fixture.requests, list, to: [0], now: fixture.now(125)).status, .changed)
+        XCTAssertEqual(try fixture.requests.state(requestID: request.requestID).phase, .authorized)
+    }
+
+    func testAFailedFileChangeEndsRequestsOnlyIfTheFileChanged() throws {
+        let me = geteuid()
+        for (failure, phase) in [(AllowedTargetUserFixture.Failure.beforeReplacement, RequestPhase.queued), (.afterReplacement, .cancelled)] {
+            let list = try AllowedTargetUserFixture(targets: [me])
+            let fixture = try CommandRequestFixture(), (_, command) = try requestCommand()
+            let request = try admitCommand(command, fixture: fixture)
+            list.state.withLock { $0.failure = failure }
+            XCTAssertThrowsError(try changeUsers(fixture.requests, list, to: [0], now: fixture.now(112))) {
+                XCTAssertEqual($0 as? AllowedTargetUserFixture.Failure, failure)
+            }
+            XCTAssertEqual(try fixture.requests.state(requestID: request.requestID).phase, phase)
+        }
+    }
+
+    func testARequestThatArrivesDuringAChangeNeverStaysWaiting() throws {
+        let me = geteuid(), list = try AllowedTargetUserFixture(targets: [me])
+        let fixture = try CommandRequestFixture(checkpointed: true, owned: true), reply = try Endpoint()
+        let journal = try XCTUnwrap(fixture.authority), moment = fixture.now(112)
+        let policy = try CurrentCommandElevationPolicy(macID: Data(repeating: 1, count: 16), accountID: Data(repeating: 2, count: 16),
+            callerUID: me, load: { try CommandElevationPolicy(macID: Data(repeating: 1, count: 16), accountID: Data(repeating: 2, count: 16),
+                callerUID: me, allowedTargetUIDs: list.targets, independentPolicyDisclosureAccepted: true) })
+        let started = DispatchSemaphore(value: 0), finished = DispatchSemaphore(value: 0), result = Mutex<AllowedTargetUsers?>(nil)
+        let (attempt, _, _) = try admissionAttempt(reply: reply)
+        // The request has passed two list checks when the change starts on another thread.
+        let request = try? admitWithElevation(attempt, fixture: fixture, policy: policy, build: {
+            let draft = self.admissionDraft($0, fixture: fixture)
+            Thread.detachNewThread {
+                started.signal()
+                let value = try? journal.changeAllowedTargetUsers(.init(shown: [me], new: [0]), store: list.store, now: { moment },
+                    receiptTimeMs: nil, recheckAdministrator: {}, validateSetupCode: { _ in })
+                result.withLock { $0 = value }; finished.signal()
+            }
+            started.wait(); Thread.sleep(forTimeInterval: 0.05)
+            return draft
+        })
+        XCTAssertEqual(finished.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(result.withLock { $0 }, .init(status: .changed, uids: [0]))
+        if let id = request?.requestID {
+            XCTAssertEqual(try journal.withRequests { try $0.state(requestID: id).phase }, .cancelled)
+        }
+        // A new request sees the new list.
+        let (next, _, _) = try admissionAttempt(reply: Endpoint())
+        XCTAssertThrowsError(try admitWithElevation(next, fixture: fixture, policy: policy))
     }
 
     func testCurrentElevationExecutionRejectsAnotherJournalScopeBeforeControllerCreation() throws {

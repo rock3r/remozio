@@ -28,6 +28,7 @@ import dev.remozio.protocol.*
     AuditEventKind.BIOMETRIC_CANCELLED -> R.string.audit_event_kind_biometric_cancelled
     AuditEventKind.AGGREGATED_REJECTIONS -> R.string.audit_event_kind_aggregated_rejections
     AuditEventKind.ROUTING_CHANGED -> R.string.audit_event_kind_routing_changed
+    AuditEventKind.TARGET_USERS_CHANGED -> R.string.audit_event_kind_target_users_changed
 }
 
 @StringRes internal fun auditLabel(value: AuditCategory): Int = when (value) {

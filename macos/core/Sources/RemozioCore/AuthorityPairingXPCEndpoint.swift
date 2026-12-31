@@ -30,6 +30,11 @@ import Synchronization
     func stageInstalledPairingV2(_ proposal: Data, connectionID: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void)
 }
 
+/// The list of users that approved commands may run as. An empty change reads it and needs no authorization.
+@objc public protocol AuthorityAllowedUsersXPCProtocol {
+    func allowedTargetUsers(_ change: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void)
+}
+
 /// Optional management on the same authenticated app channel.
 @objc public protocol AuthorityPairedPhoneXPCProtocol {
     func pairedPhoneHello(reply: @escaping @Sendable (UInt64) -> Void)
@@ -232,6 +237,22 @@ final class AuthorityPairingXPCEndpoint: NSObject, AuthorityPairingXPCProtocol, 
                                                    authorize: { [authorize] in try authorize(authorization) })
                     return Data([1])
                 }
+            }
+        }
+    }
+    func allowedTargetUsers(_ change: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
+        respond(reply) {
+            if change.isEmpty {
+                guard authorization.isEmpty else { throw AuthorityPairingSetupError.unavailable }
+                return try access.allowedTargetUsers().encode()
+            }
+            guard attempt == nil, authorization.count == MemoryLayout<AuthorizationExternalForm>.size else {
+                throw AuthorityPairingSetupError.unavailable
+            }
+            let change = try AllowedTargetUsersChange.decode(change)
+            try authorize(authorization)
+            return try withPhoneMutationAdmission {
+                try access.changeAllowedTargetUsers(change, authorize: { [authorize] in try authorize(authorization) }).encode()
             }
         }
     }
@@ -566,7 +587,7 @@ final class AuthorityPairingXPCEndpoint: NSObject, AuthorityPairingXPCProtocol, 
 }
 
 /// Existing presence selectors keep version 1. Pairing has an independent version handshake on the signed app channel.
-@objc public protocol AuthorityAppXPCProtocol: AuthorityPresenceXPCProtocol, AuthorityPairingXPCProtocol, AuthorityVersionedPairedPhoneXPCProtocol, AuthorityInstalledPairingXPCProtocol, AuthorityPushRelayXPCProtocol {}
+@objc public protocol AuthorityAppXPCProtocol: AuthorityPresenceXPCProtocol, AuthorityPairingXPCProtocol, AuthorityVersionedPairedPhoneXPCProtocol, AuthorityInstalledPairingXPCProtocol, AuthorityPushRelayXPCProtocol, AuthorityAllowedUsersXPCProtocol {}
 
 final class AuthorityAppXPCEndpoint: NSObject, AuthorityAppXPCProtocol, @unchecked Sendable {
     let presence: AuthorityPresenceXPCEndpoint
@@ -597,6 +618,9 @@ final class AuthorityAppXPCEndpoint: NSObject, AuthorityAppXPCProtocol, @uncheck
     func managePairedPhone(_ operation: UInt64, selection: Data, authorization: Data,
                            reply: @escaping @Sendable (Data?) -> Void) {
         pairing.managePairedPhone(operation, selection: selection, authorization: authorization, reply: reply)
+    }
+    func allowedTargetUsers(_ change: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
+        pairing.allowedTargetUsers(change, authorization: authorization, reply: reply)
     }
     func stagePairing(_ proposal: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
         pairing.stagePairing(proposal, authorization: authorization, reply: reply)

@@ -39,6 +39,40 @@ The diagram shows the component composition. The application does not yet instal
 The production loader requires existing Root-owned private metadata and protected ancestors.
 Decoding arbitrary bytes does not establish installation provenance or grant execution authority.
 
+## Changing the allowed users after setup
+
+The app can read and change the list of target users on its authenticated connection to Root. Mac Settings does not use this yet.
+[Issue 1430](https://github.com/rock3r/remozio/issues/1430) adds the Settings row.
+
+Reading needs no password. A change needs an administrator authorization. Root checks it before the change and again inside the history transaction.
+The app sends the list that it showed and the new list. Root answers with a status and the list that is in force:
+
+| Status | Meaning |
+| --- | --- |
+| Changed | The new list is in force |
+| Current | The new list equals the old one. Nothing was written |
+| Stale | The list is no longer the one that the app showed. Nothing was written |
+| Unknown user | An added user does not exist on this Mac. Nothing was written |
+| Busy | An update or an uninstall has started. Nothing was written |
+
+A new list has 1 to 64 users. A listed user that no longer exists can stay or be removed.
+
+Root makes a change in this order, under the lock that also covers new requests:
+
+1. It adds the event `targetUsersChanged` to the history. The event does not name the users.
+2. It replaces the policy file in one step, and only if the file still holds the old policy.
+3. It reads the file again and ends each waiting request for a user that is no longer in the list.
+
+A crash after step 1 leaves a history entry without a change. No change can exist without its entry.
+A crash after step 2 leaves no waiting request to end, because Root keeps waiting requests only in memory.
+A request reads the list again under the same lock, directly before Root stores it. So a request that arrives during a change is either ended by the change or refused.
+A command that is approved but not started is stopped by the existing checks before release. A command that already runs keeps running.
+
+After a lost answer, the app must read the list again. It never repeats the change by itself.
+
+Tests cover each status, a denied or missing authorization, a failure before and after the file change, waiting requests for a removed and for a kept user, and a request that arrives during a change.
+They use fixture stores and an ordinary account. No test has changed the list of an installed Remozio yet.
+
 ## Setup disclosure and remaining integration
 
 Setup must explain that Remozio can allow a command that sudoers would refuse.

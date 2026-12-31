@@ -7,6 +7,7 @@ public enum AuditEventKind: UInt64, CaseIterable, Sendable {
     case enrollmentRevoked = 12, recovery = 13, updateScheduled = 14, updateActivated = 15
     case updateInterrupted = 16, bridgeStarted = 17, bridgeStopped = 18, dismissed = 19
     case biometricCancelled = 20, aggregatedRejections = 21, routingChanged = 22
+    case targetUsersChanged = 23
 }
 
 public enum AuditCategory: UInt64, CaseIterable, Sendable {

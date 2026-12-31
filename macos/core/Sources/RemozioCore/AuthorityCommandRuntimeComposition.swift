@@ -33,7 +33,8 @@ extension AuthorityWakeService {
         let factory = try configuration.receiverFactory(takingRegisteredReceiveRight: takingRegisteredReceiveRight,
             onAdmission: onAdmission, report: reportReceiver)
         let executionFactory = try configuration.executionFactory(report: reportExecution)
-        return try openInstalledPresence(configuration: configuration.presence, updateSchedulingFactory: updateSchedulingFactory,
+        return try openInstalledPresence(configuration: configuration.presence, commandPolicyPath: configuration.policyPath,
+            updateSchedulingFactory: updateSchedulingFactory,
             preparePermanentReplay: preparePermanentReplay, reconcileExpired: reconcileExpired,
             commandReceiverFactory: { journal, clock in
                 if let releaseActivity { try journal.attachReleaseActivityBarrier(releaseActivity) }

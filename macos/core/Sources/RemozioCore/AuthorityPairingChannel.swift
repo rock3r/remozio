@@ -88,6 +88,7 @@ enum PairingClientCall: Sendable {
     case setupHello, openV2(String, PairedPhoneSelection?, rendezvousID: Data?), stageV2(Data, UUID, Data)
     case phoneManagementHello, versionedPhoneManagementHello(UInt64)
     case managePhone(PairedPhoneOperation, Data, Data)
+    case allowedUsers(Data, Data)
 }
 
 enum PairingClientReply: Sendable {
@@ -155,6 +156,8 @@ private final class NativePairingClientDriver: PairingClientDriver, @unchecked S
             proxy.managePairedPhone(operation.rawValue, selection: selection, authorization: authorization) {
                 [self] in checked(.bytes($0), reply: reply)
             }
+        case .allowedUsers(let change, let authorization):
+            proxy.allowedTargetUsers(change, authorization: authorization) { [self] in checked(.bytes($0), reply: reply) }
         }
     }
     private func checked(_ value: PairingClientReply, reply: @Sendable (PairingClientReply) -> Void) {
@@ -335,6 +338,24 @@ public actor AuthorityPairingChannel {
         } catch {
             throw submitted ? ExpiredRePairDiscardError.replyUnconfirmed : .notSubmitted
         }
+    }
+
+    /// The users that approved commands may run as now.
+    public func allowedTargetUsers() async throws -> AllowedTargetUsers {
+        try AllowedTargetUsers.decode(bytes(await perform(.allowedUsers(Data(), Data()))))
+    }
+
+    /// Asks for the administrator password, then changes the list once. After a lost answer, read the list again.
+    public func changeAllowedTargetUsers(from shown: Set<UInt32>, to new: Set<UInt32>) async throws -> AllowedTargetUsers {
+        let change = try AllowedTargetUsersChange(shown: shown, new: new)
+        return try await withPhoneAdministrator { channel, authorization in
+            try await channel.changeAllowedTargetUsers(change, authorization: authorization)
+        }
+    }
+
+    func changeAllowedTargetUsers(_ change: AllowedTargetUsersChange, authorization: Data) async throws -> AllowedTargetUsers {
+        guard authorization.count == MemoryLayout<AuthorizationExternalForm>.size else { throw AuthorityPairingChannelError.invalidMessage }
+        return try AllowedTargetUsers.decode(bytes(await perform(.allowedUsers(change.encode(), authorization))))
     }
 
     private func withPhoneAdministrator<Value>(
@@ -528,7 +549,7 @@ public actor AuthorityPairingChannel {
         switch call {
         case .hello: guard state == .opening else { throw AuthorityPairingChannelError.closed }
         case .context: guard state == .opening else { throw AuthorityPairingChannelError.closed }
-        case .setupHello, .openV2, .stageV2, .stage, .commit, .commitDual, .commitWithResult, .cancel, .phoneManagementHello, .versionedPhoneManagementHello, .managePhone:
+        case .setupHello, .openV2, .stageV2, .stage, .commit, .commitDual, .commitWithResult, .cancel, .phoneManagementHello, .versionedPhoneManagementHello, .managePhone, .allowedUsers:
             guard state == .open else { throw AuthorityPairingChannelError.closed }
         }
         guard pending == nil else { throw AuthorityPairingChannelError.busy }

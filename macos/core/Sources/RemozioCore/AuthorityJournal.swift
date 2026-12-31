@@ -349,6 +349,17 @@ public final class AuthorityJournal: @unchecked Sendable {
         }
     }
 
+    /// The lock of this owner also covers the last list check of a new request, so none can slip past a change.
+    func changeAllowedTargetUsers(_ change: AllowedTargetUsersChange, store: AllowedTargetUserStore,
+                                  now: () throws -> AuthorityMoment, receiptTimeMs: UInt64?,
+                                  recheckAdministrator: () throws -> Void,
+                                  validateSetupCode: (JournalTransaction) throws -> Void) throws -> AllowedTargetUsers {
+        try withPairingRequestOwner { requests in
+            try requests.changeAllowedTargetUsers(change, store: store, now: now(), receiptTimeMs: receiptTimeMs,
+                verifyHost: validateSetupCode, recheckAdministrator: recheckAdministrator)
+        }
+    }
+
     func stageRePair(phoneID: Data, proposalDigest: Data, now: () throws -> AuthorityMoment,
                      authorize: () throws -> Void,
                      prepare: (JournalTransaction, AuthorityMoment, PairingRecoveryStage?) throws -> PairingEnrollmentAttempt)

@@ -54,7 +54,8 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
              v2ActivationEnabled: Bool? = nil, usesLAN: Bool = false,
              chooseLANScope: @escaping @Sendable () -> PairingLANScope? = { nil }, transportIdentity: P256.Signing.PrivateKey? = nil,
              decisionProofRequired: Bool = false, observePairingContention: @escaping @Sendable () -> Void = {},
-             readColdDisableIntent: @escaping @Sendable () throws -> Data? = { nil }) throws {
+             readColdDisableIntent: @escaping @Sendable () throws -> Data? = { nil },
+             allowedUsers: AllowedTargetUserStore? = nil) throws {
             transport = transportIdentity ?? P256.Signing.PrivateKey()
             self.account = Data(repeating: accountByte, count: 16)
             root = URL(fileURLWithPath: "/private/tmp/remozio-local-pairing-" + UUID().uuidString)
@@ -113,7 +114,7 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
                 appPolicy: policy, configuration: pairingConfiguration,
                 minimumEnvelopeVersion: 1, auditVersions: auditVersions, now: { environment.now() }, unixMilliseconds: { 1000 }, validateSelf: { _ in
                     if environment.selfDenied.value { throw Failure.denied }
-                }, readColdDisableIntent: readColdDisableIntent, chooseLANScope: chooseLANScope,
+                }, readColdDisableIntent: readColdDisableIntent, chooseLANScope: chooseLANScope, allowedUsers: allowedUsers,
                 commit: { attempt, proof, event, authorize, validate in
                     environment.commitEntries.value += 1
                     return try journal.commitPairingFixture(attempt, biometricProof: proof, authorityPublicKey: authority.publicKey.x963Representation,
@@ -277,6 +278,8 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
                 if operation == .revoke { revocationSends.value += 1 }
                 if operation == .discardExpiredRePair { discardSends.value += 1 }
                 endpoint.managePairedPhone(operation.rawValue, selection: selection, authorization: authorization) { complete(.bytes($0)) }
+            case .allowedUsers(let change, let authorization):
+                endpoint.allowedTargetUsers(change, authorization: authorization) { complete(.bytes($0)) }
             }
         }
         func close() { endpoint.close() }
@@ -434,6 +437,8 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
             case .managePhone(let operation, let selection, let authorization):
                 if operation == .listExpiredRePairs, let trace { trace.expiredLists.value += 1 }
                 proxy.managePairedPhone(operation.rawValue, selection: selection, authorization: authorization) { complete(.bytes($0)) }
+            case .allowedUsers(let change, let authorization):
+                proxy.allowedTargetUsers(change, authorization: authorization) { complete(.bytes($0)) }
             }
         }
         func close() { connection.invalidate() }
@@ -539,6 +544,42 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
                 publicKey: (decision ?? P256.Signing.PrivateKey()).publicKey.x963Representation),
             biometricKey: .init(keyID: Data(repeating: keyBase + 2, count: 16), publicKey: biometric.publicKey.x963Representation),
             replacement: predecessor, phoneName: name)
+    }
+
+    func testTheAppReadsAndChangesTheAllowedUsersWithAnAuthorization() async throws {
+        let list = try AllowedTargetUserFixture(targets: [0]), f = try Fixture(allowedUsers: list.store)
+        let channel = client(f, driver: try ClientDriver(f))
+        _ = try await channel.start()
+        let shown = try await channel.allowedTargetUsers()
+        XCTAssertEqual(shown, .init(status: .current, uids: [0]))
+        XCTAssertEqual(f.environment.authorized.value, 0, "Reading needs no password"); XCTAssertEqual(try f.records(), 0)
+        let changed = try await channel.changeAllowedTargetUsers(.init(shown: [0], new: [502]), authorization: authorization)
+        XCTAssertEqual(changed, .init(status: .changed, uids: [502]))
+        XCTAssertEqual(f.environment.authorized.value, 2, "Root checks again inside the change")
+        XCTAssertEqual(list.targets, [502]); XCTAssertEqual(try f.records(), 1); try f.assertCheckpoint()
+        let stale = try await channel.changeAllowedTargetUsers(.init(shown: [0], new: [0, 501]), authorization: authorization)
+        XCTAssertEqual(stale, .init(status: .stale, uids: [502]))
+        XCTAssertEqual(try f.records(), 1)
+    }
+
+    func testAnUnauthorizedOrMalformedChangeOfTheAllowedUsersIsRefused() throws {
+        let change = try AllowedTargetUsersChange(shown: [0], new: [502]).encode()
+        func refused(_ message: String, change: Data, authorization: Data, prepare: (Environment) -> Void = { _ in }) throws {
+            let list = try AllowedTargetUserFixture(targets: [0]), f = try Fixture(allowedUsers: list.store), endpoint = try f.endpoint()
+            try hello(endpoint); prepare(f.environment)
+            let reply = Box<Data?>(Data([1])); endpoint.allowedTargetUsers(change, authorization: authorization) { reply.value = $0 }
+            XCTAssertNil(reply.value, message); XCTAssertEqual(list.targets, [0], message); XCTAssertEqual(try f.records(), 0, message)
+        }
+        try refused("no authorization", change: change, authorization: Data())
+        try refused("short authorization", change: change, authorization: Data([0]))
+        try refused("denied authorization", change: change, authorization: authorization) { $0.denied.value = true }
+        try refused("another app", change: change, authorization: authorization) { $0.peerDenied.value = true }
+        try refused("changed Root code", change: change, authorization: authorization) { $0.selfDenied.value = true }
+        try refused("damaged change", change: change + Data([0]), authorization: authorization)
+        try refused("authorization on a read", change: Data(), authorization: authorization)
+        let f = try Fixture(), endpoint = try f.endpoint(); try hello(endpoint)
+        let reply = Box<Data?>(Data([1])); endpoint.allowedTargetUsers(Data(), authorization: Data()) { reply.value = $0 }
+        XCTAssertNil(reply.value, "Root without a command policy has no list")
     }
 
     func testRePairStagesAndCommitsOnlyAfterRevocation() async throws {
