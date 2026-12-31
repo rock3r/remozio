@@ -2539,9 +2539,15 @@ final class MachineUpdateReplacementTests: XCTestCase {
                 try MachineUpdateCompletionFileCoordinator.publish(current, plan: plan, expected: recorded,
                     restart: snapshot, candidate: candidate, machine: fixture.machine, directory: directory,
                     admission: restart, validate: { scope in
+                        // This fixture reads files synchronously under the same store scope.
+                        // Check the SQLite frame at each end and the machine boundary throughout.
                         let publication = try XCTUnwrap(scope.read().publication)
                         try MachineUpdateCompletionPublicationFiles.requireInLeases(plan, publication: publication,
-                            owner: getuid(), directory: { _ in files }, verifyCurrent: { _ = try scope.read() })
+                            owner: getuid(), directory: { _ in files }, verifyCurrent: {
+                                try restart.validateMachineBoundary(directory: directory,
+                                    expected: snapshot.source.replacement.admission.machine)
+                            })
+                        _ = try scope.read()
                     }, publishFile: { publication, entry, scope, didStage in
                         try MachineUpdateCompletionPublicationFiles.publishInLease(plan, publication: publication,
                             accountID: entry.accountID, file: entry.file, directory: files, owner: getuid(),
