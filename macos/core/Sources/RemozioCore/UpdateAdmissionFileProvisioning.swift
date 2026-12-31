@@ -198,6 +198,43 @@ enum UpdateAdmissionFileProvisioning {
         try verify()
     }
 
+    static func abortFirstFiles(_ value: UpdateAdmissionRegistrationRecord, parent: Int32, owner: uid_t,
+        verify: () throws -> Void, didRemove: (UpdateAdmissionScope) throws -> Void) throws {
+        let entries = [(UpdateAdmissionScope.machine, value.machine)] + value.accounts.map { (.account($0.accountID), $0.identity) }
+        let targets = try entries.map { try $0.0.fileName }
+        try validateFirstNames(parent: parent, allowed: Set(targets))
+        func checkEntries(remove: Bool) throws {
+            for (index, entry) in entries.enumerated() {
+                try verify()
+                let names = [targets[index], stagingName(value.revision, index)]
+                let present = try names.filter { try UninstallRecoveryFiles.named(parent, $0) != nil }
+                guard present.count <= 1 else { throw JournalLeaseError.identityChanged }
+                // A previous abort may have already removed this entry.
+                guard let name = present.first else { continue }
+                let fd = openat(parent, name, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+                guard fd >= 0 else { throw JournalLeaseError.system(errno) }
+                defer { _ = Darwin.close(fd) }
+                guard try inspect(fd, parent: parent, name: name, owner: owner) == entry.1 else { throw JournalLeaseError.identityChanged }
+                guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+                    throw errno == EWOULDBLOCK ? JournalLeaseError.busy : JournalLeaseError.system(errno)
+                }
+                if remove {
+                    try verify()
+                    guard try inspect(fd, parent: parent, name: name, owner: owner) == entry.1 else { throw JournalLeaseError.identityChanged }
+                    guard unlinkat(parent, name, 0) == 0 else { throw JournalLeaseError.system(errno) }
+                    try synchronize(parent)
+                    try didRemove(entry.0)
+                }
+            }
+        }
+        try checkEntries(remove: false)
+        try checkEntries(remove: true)
+        try validateFirstNames(parent: parent, allowed: [])
+        // Flush even if a prior attempt removed every file without confirming the directory flush.
+        try synchronize(parent)
+        try verify()
+    }
+
     private static func stagingName(_ revision: UUID, _ index: Int) -> String {
         ".remozio-first-admission-\(revision.uuidString)-\(index)"
     }
