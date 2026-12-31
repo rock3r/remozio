@@ -6,6 +6,8 @@ import android.system.OsConstants
 import android.util.AtomicFile
 import androidx.annotation.WorkerThread
 import dev.sebastiano.remozio.android.storage.ExclusiveFileOwner
+import dev.sebastiano.remozio.android.storage.hasSavedVersion
+import dev.sebastiano.remozio.android.storage.openSaved
 import dev.remozio.phone.push.PendingPushChallenges
 import dev.remozio.phone.push.PendingPushChallengeTicket
 import dev.remozio.phone.push.PushChallengeCipher
@@ -25,7 +27,6 @@ import javax.crypto.SecretKey
 import javax.crypto.SecretKeyFactory
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileNotFoundException
 
 /** Private encrypted buffers retain provider deliveries, never approval authority or proof-consumption history. */
 internal class AndroidPushChallenges private constructor(private val storage: PushChallengeFile,
@@ -94,14 +95,11 @@ private class PushChallengeFile(private val file: File) : PushChallengeStorage, 
     private val atomic = AtomicFile(file)
     private var closed = false
 
-    fun hasArchive() = listOf(file, File(file.path + ".bak"), File(file.path + ".new")).any { it.exists() }
+    fun hasArchive() = atomic.hasSavedVersion()
 
     @Synchronized override fun read(maximumBytes: Int): ByteArray? {
         check(!closed); require(maximumBytes in 1..PushChallengeCipher.MAXIMUM_CIPHERTEXT_BYTES)
-        val input = try { atomic.openRead() } catch (failure: FileNotFoundException) {
-            if (listOf(file, File(file.path + ".bak"), File(file.path + ".new")).none { it.exists() }) return null
-            throw failure
-        }
+        val input = atomic.openSaved() ?: return null
         return input.use {
             val output = ByteArrayOutputStream()
             val buffer = ByteArray(8192)

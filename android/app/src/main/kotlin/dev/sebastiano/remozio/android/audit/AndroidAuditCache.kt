@@ -7,6 +7,7 @@ import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
 import android.util.AtomicFile
 import dev.sebastiano.remozio.android.storage.ExclusiveFileOwner
+import dev.sebastiano.remozio.android.storage.hasSavedVersion
 import dev.remozio.phone.audit.*
 import dev.remozio.protocol.CborLimits
 import java.io.ByteArrayOutputStream
@@ -131,7 +132,7 @@ private class AndroidAuditStorage(private val base: File, private val requireArc
     private var closed = false
 
     @Synchronized
-    fun hasArchive(): Boolean = listOf(base, File(base.path + ".bak"), File(base.path + ".new")).any { it.exists() }
+    fun hasArchive(): Boolean = atomic.hasSavedVersion()
 
     @Synchronized
     override fun read(maximumBytes: Int): ByteArray? {

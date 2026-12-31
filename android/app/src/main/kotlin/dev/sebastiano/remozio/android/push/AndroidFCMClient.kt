@@ -2,11 +2,11 @@ package dev.sebastiano.remozio.android.push
 
 import android.content.Context
 import android.util.AtomicFile
+import dev.sebastiano.remozio.android.storage.openSaved
 import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
 import com.google.firebase.messaging.FirebaseMessaging
 import java.io.File
-import java.io.FileNotFoundException
 import android.system.Os
 import android.system.OsConstants
 
@@ -38,16 +38,13 @@ private class AndroidFCMDriver(private val context: Context) : PushClientDriver 
 }
 
 /** Public options live in app-private, non-backup storage. Atomic publication does not change any pairing record. */
-private class AndroidPushConfigurationStorage(context: Context) : PushConfigurationStorage {
+internal class AndroidPushConfigurationStorage(context: Context) : PushConfigurationStorage {
     private val packageName = context.packageName
     private val parent = context.noBackupFilesDir
     private val file = File(parent, "fcm-client-v1.json")
     private val atomic = AtomicFile(file)
     override fun read(): StoredPushConfiguration? {
-        val input = try { atomic.openRead() } catch (failure: FileNotFoundException) {
-            check(!file.exists() && !File(file.path + ".bak").exists() && !File(file.path + ".new").exists())
-            return null
-        }
+        val input = atomic.openSaved() ?: return null
         return input.use {
             val bytes = it.readNBytes(FCMClientConfiguration.MAXIMUM_BYTES + 1)
             StoredPushConfiguration.decode(bytes, packageName)

@@ -164,8 +164,8 @@ Wi-Fi-off fallback and bridge lifetime remain untested.
 ## Saved Mac inventory
 
 The launcher opens the existing encrypted enrollment archive off the main thread. It generates no storage key and initializes no archive.
-If both key and archive are absent, the launcher shows an empty view.
-A partial, unreadable, or incompatible store produces a retryable error. The launcher does not reset data.
+If both key and archive are absent, the launcher shows an empty view. It does the same after a first save that stopped halfway, because no Mac was stored yet.
+A damaged, unreadable, or incompatible store produces a retryable error. The launcher does not reset data.
 
 The application keeps one serialized reader across activity replacements.
 Each read closes its store before returning immutable display metadata: record ID, label, and whether setup is incomplete.
