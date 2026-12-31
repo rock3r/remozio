@@ -176,7 +176,7 @@ private struct MainWindow: View {
             }
             .task(id: checksUninstall) {
                 guard checksUninstall else { return }
-                await uninstall.unfinished.check()
+                await uninstall.unfinished.watch()
             }
             .modifier(UninstallPresentation(flow: uninstall, host: .mainWindow, terminate: terminateAfterUninstall))
             .sheet(item: $sheets.current) { sheet in
@@ -241,7 +241,11 @@ private struct MainWindow: View {
 
     /// During an uninstall the setup service refuses to report the setup. Only then can there be an unfinished one,
     /// so a Mac without one never pays for this check.
-    private var checksUninstall: Bool { readsSavedSetup && savedSetup.notice == .unavailable }
+    /// An unfinished one is read again, because the setup service can give it up and let Remozio work again.
+    private var checksUninstall: Bool {
+        if uninstall.unfinished.found { return scenePhase == .active && sheets.current == nil && !uninstall.showing && setup.state == .enabled }
+        return readsSavedSetup && savedSetup.notice == .unavailable
+    }
 
     private struct ServicesReading: Equatable { let authorityAnswers: Bool }
 

@@ -53,34 +53,50 @@ final class MacUninstallControlsTests: XCTestCase {
         return (controls, events)
     }
 
+    /// Answers each read in turn, and ends the watch after the last one. A nil answer means that the service cannot be reached.
+    @MainActor private func watch(_ answers: [Data?]) async -> (MacUnfinishedUninstall, seen: [Bool], reads: Int, Events) {
+        let events = Events()
+        var answers = answers, seen: [Bool] = [], reads = 0
+        var observe: @MainActor () -> Void = {}
+        let unfinished = MacUnfinishedUninstall(openChannel: {
+            reads += 1
+            guard let answer = answers.removeFirst() else { throw AdministrativeSetupChannelError.closed }
+            return MacSetupRecoveryChannel(lane: .uninstall, driver: Driver(events: events, status: [answer]))
+        }, pause: {
+            observe()
+            if answers.isEmpty { throw CancellationError() }
+        })
+        observe = { seen.append(unfinished.found) }
+        await unfinished.watch()
+        return (unfinished, seen, reads, events)
+    }
+
     @MainActor func testTheMainWindowOnlyReadsAnUnfinishedUninstall() async throws {
         for (status, expected): (UninstallDrainStatus, Bool) in [(.admissionClosed, true), (.activityQuiesced, true), (.removalCommitted, true),
             (.inactive, false), (.activityTimedOut, false), (.recoveryRequired, false), (.cancelOnly, false)] {
-            let events = Events()
-            let driver = Driver(events: events, status: [try SetupUninstallWire.status(status)])
-            let unfinished = MacUnfinishedUninstall(openChannel: { MacSetupRecoveryChannel(lane: .uninstall, driver: driver) }, pause: {})
-            await unfinished.check()
+            let (unfinished, _, _, events) = await watch([try SetupUninstallWire.status(status)])
             XCTAssertEqual(unfinished.found, expected, "\(status)")
             XCTAssertEqual(events.all, ["status"])
         }
     }
 
-    @MainActor func testTheCheckForAnUnfinishedUninstallTriesAgainAFewTimes() async throws {
-        let events = Events()
-        var answers = [SetupUninstallWire.failure(.unavailable), try SetupUninstallWire.status(.retry), try SetupUninstallWire.status(.removalCommitted)]
-        var pauses = 0
-        let unfinished = MacUnfinishedUninstall(openChannel: {
-            MacSetupRecoveryChannel(lane: .uninstall, driver: Driver(events: events, status: [answers.removeFirst()]))
-        }, pause: { pauses += 1 })
-        await unfinished.check()
+    @MainActor func testTheWatchWaitsForAServiceThatIsNotReadyAfterARestart() async throws {
+        let (unfinished, seen, reads, _) = await watch([nil, nil, nil, nil, SetupUninstallWire.failure(.unavailable),
+            try SetupUninstallWire.status(.retry), try SetupUninstallWire.status(.removalCommitted)])
         XCTAssertTrue(unfinished.found)
-        XCTAssertEqual(pauses, 2)
+        XCTAssertEqual(reads, 7)
+        XCTAssertEqual(seen, [false, false, false, false, false, false, true])
+    }
 
-        var opened = 0
-        let unreachable = MacUnfinishedUninstall(openChannel: { opened += 1; throw AdministrativeSetupChannelError.closed }, pause: {})
-        await unreachable.check()
-        XCTAssertFalse(unreachable.found)
-        XCTAssertEqual(opened, 3)
+    @MainActor func testAnUninstallThatTheServiceGivesUpIsNoLongerUnfinished() async throws {
+        for end: UninstallDrainStatus in [.activityTimedOut, .inactive, .recoveryRequired] {
+            // A read that fails in between says nothing new.
+            let (unfinished, seen, reads, _) = await watch([try SetupUninstallWire.status(.admissionClosed), nil,
+                try SetupUninstallWire.status(end), try SetupUninstallWire.status(.admissionClosed)])
+            XCTAssertFalse(unfinished.found, "\(end)")
+            XCTAssertEqual(seen, [true, true])
+            XCTAssertEqual(reads, 3)
+        }
     }
 
     @MainActor func testFullDiskAccessPreflightDoesNotAskForAdministratorApproval() async throws {

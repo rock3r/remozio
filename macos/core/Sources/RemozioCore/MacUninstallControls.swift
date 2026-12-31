@@ -200,7 +200,7 @@ public final class MacUnfinishedUninstall {
 
     public convenience init() {
         self.init(openChannel: { try await MacAccountSetupConnection.openRecoveryClient(lane: .uninstall) },
-                  pause: { try await Task.sleep(for: .seconds(2)) })
+                  pause: { try await Task.sleep(for: .seconds(10)) })
     }
 
     init(openChannel: @escaping @MainActor () async throws -> MacSetupRecoveryChannel, pause: @escaping @MainActor () async throws -> Void) {
@@ -208,16 +208,18 @@ public final class MacUnfinishedUninstall {
         self.pause = pause
     }
 
-    /// The service can be busy with another read, so this looks at most three times.
-    public func check() async {
-        for attempt in 0..<3 {
-            if attempt > 0 { do { try await pause() } catch { return } }
-            guard !Task.isCancelled else { return }
-            guard let status = await read(), status != .retry else { continue }
-            guard !Task.isCancelled else { return }
-            // The other states either need no attention or cannot continue from the app.
-            found = status == .admissionClosed || status == .activityQuiesced || status == .removalCommitted
-            return
+    /// Looks until the service says that no uninstall is waiting, or until the task is cancelled.
+    /// After a restart the service first answers nobody, and then it can be busy with the uninstall itself.
+    /// It can also give up an uninstall and let Remozio work again, so an unfinished one is read again.
+    public func watch() async {
+        while !Task.isCancelled {
+            if let status = await read(), status != .retry {
+                guard !Task.isCancelled else { return }
+                // The other states either need no attention or cannot continue from the app.
+                found = status == .admissionClosed || status == .activityQuiesced || status == .removalCommitted
+                if !found { return }
+            }
+            do { try await pause() } catch { return }
         }
     }
 
