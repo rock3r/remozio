@@ -96,6 +96,8 @@ actor NativeMacOrdinarySetupDriver: MacOrdinarySetupDriver {
 @MainActor @Observable
 public final class MacOrdinarySetupControls {
     public enum Mode: Equatable, Sendable { case checking, compound, legacy, unavailable }
+    /// What the sheet shows. The steps of a run say nothing before one starts, and the choices nothing after it.
+    public enum Step: Equatable, Sendable { case reading, choices, progress }
     public enum Phase: UInt64, CaseIterable, Equatable, Sendable {
         case account = 1, serviceAccounts, runtimeFiles, startServices
     }
@@ -127,6 +129,8 @@ public final class MacOrdinarySetupControls {
     public private(set) var canCancel = false
     /// `load()` is waiting to read progress again, or is reading it again.
     public private(set) var retrying = false
+    /// `load()` finished once, with or without an answer.
+    public private(set) var settled = false
     private var refreshing = false
     public let progress: MacAccountSetupControls
     @ObservationIgnored private let driver: any MacOrdinarySetupDriver
@@ -134,6 +138,8 @@ public final class MacOrdinarySetupControls {
     private var observation: SetupPhaseStatus.Observation?
     private var cancellationRequested = false
     private var runCompleted = false
+    /// This sheet started a run, so its choices are made.
+    private var runStarted = false
     /// The last refresh failed because the setup service closed the connection.
     @ObservationIgnored private var closedByService = false
     @ObservationIgnored private let retryWait: @Sendable (Duration) async throws -> Void
@@ -152,6 +158,10 @@ public final class MacOrdinarySetupControls {
 
     /// A read is on its way. It changes nothing, so the sheet can close. Following a run of another copy of the app is not a read.
     public var reading: Bool { refreshing && observation?.state != .running }
+    public var step: Step {
+        if completed || runStarted || notice == .retained || (working && !reading) { return .progress }
+        return reading && !retrying && !progress.loaded ? .reading : .choices
+    }
     public var canClose: Bool { !working || retrying || reading }
     public var completed: Bool { runCompleted || (progress.loaded && progress.activation?.jobsRegistered == true) }
     public var canStart: Bool {
@@ -213,7 +223,7 @@ public final class MacOrdinarySetupControls {
     /// so only that failure is read again. Cancelling the task stops the retries.
     public func load() async {
         await refresh()
-        defer { retrying = false }
+        defer { retrying = false; if !Task.isCancelled { settled = true } }
         for delay in Self.retryDelays {
             guard closedByService, !Task.isCancelled else { return }
             retrying = true
@@ -284,6 +294,7 @@ public final class MacOrdinarySetupControls {
         defer { working = false; canCancel = false }
         do {
             try await driver.admit(request, custodyAccepted: custodyAccepted)
+            runStarted = true
             notice = .running
             canCancel = true
             let outcome = try await watchRun()

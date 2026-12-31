@@ -161,10 +161,9 @@ struct AllowedUsersSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Allowed users").sheetTitle()
-            ScrollView {
+            FocusRingScrollView {
                 TargetUserPicker(users: controls.choices, selection: $controls.selection)
                     .disabled(controls.working)
-                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(maxHeight: SheetPlacement.scrollHeight(420))
             if let message {

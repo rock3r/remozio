@@ -96,7 +96,7 @@ Use the [initial package](../macos-initial-package.md) and [account setup](../ma
 
 1. Run the local package with the user present. Validate protected placement and the Applications shortcut.
 2. Open Remozio. Choose **Set up…** and complete the required macOS consent.
-3. The setup sheet opens. You can also open it with **Set up command approvals…** in the Setup menu. Select the intended target UIDs and accept the separate Remozio policy. `0` means root.
+3. The setup sheet opens. You can also open it with **Set up command approvals…** in the “…” menu of the main window. Select the intended target UIDs and accept the separate Remozio policy. `0` means root.
 4. Choose **Prepare account…**. Verify hardware key creation and restoration without a software fallback.
 5. Choose **Prepare service accounts…**. Verify the dedicated users, groups and protected file access.
 6. Accept the private-file TLS disclosure, then choose **Prepare runtime files…**.

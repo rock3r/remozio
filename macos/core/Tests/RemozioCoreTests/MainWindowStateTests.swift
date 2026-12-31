@@ -7,8 +7,8 @@ final class MainWindowStateTests: XCTestCase {
                        notice: MacSetupServiceNotice? = nil, configured: Bool? = true,
                        problem: MacServiceProblem? = nil, destination: RequestDestination? = nil,
                        phones: MainWindowState.Phones? = nil, phonesUnavailable: Bool = false,
-                       unfinishedSetup: Bool = false, unfinishedUninstall: Bool = false) -> MainWindowState {
-        .init(service: service, operation: operation, notice: notice, configured: configured, unfinishedSetup: unfinishedSetup,
+                       checkingSetup: Bool = false, unfinishedSetup: Bool = false, unfinishedUninstall: Bool = false) -> MainWindowState {
+        .init(service: service, operation: operation, notice: notice, configured: configured, checkingSetup: checkingSetup, unfinishedSetup: unfinishedSetup,
             unfinishedUninstall: unfinishedUninstall, problem: problem, destination: destination,
             phones: phones, phonesUnavailable: phonesUnavailable)
     }
@@ -53,6 +53,16 @@ final class MainWindowStateTests: XCTestCase {
             XCTAssertEqual(actual.action, .finishUninstall)
         }
         XCTAssertEqual(state(.requiresApproval, unfinishedUninstall: true), .needsSystemApproval)
+    }
+
+    /// After a restart during an uninstall, "Remozio is not running" sent the user to the setup.
+    func testAStoppedRemozioIsReportedOnlyAfterTheSetupServiceAnswered() {
+        XCTAssertEqual(state(checkingSetup: true), .checking)
+        XCTAssertEqual(state(checkingSetup: true, unfinishedUninstall: true), .uninstallUnfinished)
+        XCTAssertEqual(state(checkingSetup: true, unfinishedSetup: true), .setupUnfinished)
+        XCTAssertEqual(state(problem: .notLoaded(startFailed: false), checkingSetup: true), .services(.notLoaded(startFailed: false)))
+        XCTAssertEqual(state(configured: false, checkingSetup: true), .needsSetup)
+        XCTAssertEqual(state(checkingSetup: false), .notRunning)
     }
 
     func testARunningServiceDependsOnlyOnItsPhones() {

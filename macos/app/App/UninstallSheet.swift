@@ -102,7 +102,8 @@ struct UninstallPresentation: ViewModifier {
                 let alert = NSAlert()
                 alert.messageText = completionMessage
                 if !fullDiskAccessReset { alert.informativeText = fullDiskAccessWarning }
-                NSApp.activate()
+                // The user can be in another app by now. macOS then refuses a plain `activate()`, and Remozio has no Dock icon.
+                NSApp.activate(ignoringOtherApps: true)
                 alert.runModal()
                 terminate(preferencesDomain)
             }

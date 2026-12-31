@@ -133,7 +133,7 @@ struct SampleMainWindow: View {
         switch sheet {
         case .setup:
             OrdinarySetupContent(ownerName: "Taylor Rossi", users: SampleModel.users,
-                savedTargets: model.setupStarted ? model.targets : nil, rows: model.rows,
+                savedTargets: model.setupStarted ? model.targets : nil, step: model.setupStep, rows: model.rows,
                 notice: model.setupNotice, working: model.setupWorking, retrying: false, reading: false, completed: model.setupCompleted,
                 continuing: model.setupStarted, canStart: model.startBlockedReason == nil,
                 startBlockedReason: model.startBlockedReason, canCancel: model.setupWorking && model.setupNotice == .running,

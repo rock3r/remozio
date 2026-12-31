@@ -214,7 +214,8 @@ def inspect_built_app(configuration):
     require(isinstance(declaration, bytes) and 0 < len(declaration) <= 65536, 'Missing bounded release declaration')
     run('codesign', '--verify', '--strict', '-R', '=info[RemozioSecurityGeneration] = "1"', str(app))
     require(info['LSMinimumSystemVersion'] == '26.0', 'Unexpected deployment target')
-    require(not info.get('LSUIElement', False), 'The app must remain reachable after hiding its menu item')
+    # RemozioApplicationDelegate shows the Dock icon when the menu bar item is hidden, so the app stays reachable.
+    require(info.get('LSUIElement') is True, 'The app must not flash a Dock icon when it starts')
     strings = app / 'Contents/Resources/en.lproj/Localizable.strings'
     resources = plistlib.loads(run('plutil', '-convert', 'xml1', '-o', '-', str(strings)).stdout.encode())
     require(resources.get('Set up Remozio to start.') == 'Set up Remozio to start.', 'Missing application strings')
