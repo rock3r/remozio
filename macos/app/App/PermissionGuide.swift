@@ -79,36 +79,44 @@ final class PermissionGuide {
     /// The panel shows only while System Settings is in front, so it covers no other app.
     private func place(_ size: CGSize, beside settings: NSRunningApplication?) {
         guard let panel else { return }
-        guard let settings, settings.isActive, let window = Self.windowFrame(of: settings),
+        guard let settings, settings.isActive, let (window, inFront) = Self.windows(of: settings),
               let area = NSScreen.screens.max(by: { $0.frame.overlap(window) < $1.frame.overlap(window) })?.visibleFrame else {
             return panel.orderOut(nil)
         }
-        let frame = Self.frame(size, beside: window, in: area)
+        guard let frame = Self.frame(size, beside: window, in: area, avoiding: inFront) else { return panel.orderOut(nil) }
         if panel.frame != frame { panel.setFrame(frame, display: true) }
         if !panel.isVisible { panel.orderFrontRegardless() }
     }
 
     /// Right of the window, or left of it. With no space on either side it covers the sidebar, not the list.
-    nonisolated static func frame(_ size: CGSize, beside window: CGRect, in area: CGRect) -> CGRect {
+    /// It moves to an edge of the screen when it would cover another window, such as the one that asks for a password.
+    /// The result is nil when no place is free.
+    nonisolated static func frame(_ size: CGSize, beside window: CGRect, in area: CGRect, avoiding inFront: [CGRect] = []) -> CGRect? {
         var x = window.maxX
         if x + size.width > area.maxX { x = window.minX - size.width }
         if x < area.minX { x = max(area.minX, window.minX) }
         let y = max(min(window.midY - size.height / 2, area.maxY - size.height), area.minY)
-        return CGRect(origin: CGPoint(x: x, y: y), size: size)
+        return [x, area.minX, area.maxX - size.width].map { CGRect(origin: CGPoint(x: $0, y: y), size: size) }
+            .first { place in !inFront.contains { $0.intersects(place) } }
     }
 
-    private static func windowFrame(of app: NSRunningApplication) -> CGRect? {
+    /// The main window, and the windows in front of it that the panel could cover.
+    private static func windows(of app: NSRunningApplication) -> (main: CGRect, inFront: [CGRect])? {
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[CFString: Any]] ?? []
-        let frames = windows.compactMap { info -> CGRect? in
-            guard info[kCGWindowOwnerPID] as? pid_t == app.processIdentifier, info[kCGWindowLayer] as? Int == 0,
-                  let bounds = info[kCGWindowBounds] as? NSDictionary else { return nil }
-            return CGRect(dictionaryRepresentation: bounds)
+        guard let primary = NSScreen.screens.first else { return nil }
+        // The list goes from front to back. Windows above the panel's own level cover the panel, not the other way round.
+        let frames = windows.compactMap { info -> (owner: pid_t, layer: Int, frame: CGRect)? in
+            guard let owner = info[kCGWindowOwnerPID] as? pid_t, owner != getpid(),
+                  let layer = info[kCGWindowLayer] as? Int, (0...NSWindow.Level.floating.rawValue).contains(layer),
+                  let bounds = info[kCGWindowBounds] as? NSDictionary, var frame = CGRect(dictionaryRepresentation: bounds) else { return nil }
+            // The window list counts from the top of the primary screen. AppKit counts from its bottom.
+            frame.origin.y = primary.frame.maxY - frame.maxY
+            return (owner, layer, frame)
         }
         // A sheet can be a window of its own. The main window is the largest one.
-        guard var frame = frames.max(by: { $0.width * $0.height < $1.width * $1.height }), let primary = NSScreen.screens.first else { return nil }
-        // The window list counts from the top of the primary screen. AppKit counts from its bottom.
-        frame.origin.y = primary.frame.maxY - frame.maxY
-        return frame
+        guard let main = frames.indices.filter({ frames[$0].owner == app.processIdentifier && frames[$0].layer == 0 })
+            .max(by: { frames[$0].frame.width * frames[$0].frame.height < frames[$1].frame.width * frames[$1].frame.height }) else { return nil }
+        return (frames[main].frame, frames[..<main].map(\.frame))
     }
 }
 
@@ -159,7 +167,7 @@ struct PermissionGuideCard: View {
     @ViewBuilder private var steps: some View {
         switch permission {
         case .background:
-            GuideStep(number: 1, title: "Scroll down to the background apps", hint: "They are below the apps that open at login.")
+            GuideStep(number: 1, title: "Find the background apps", hint: "They are below the apps that open at login. Scroll down if you don’t see them.")
             GuideStep(number: 2, title: "Turn on this switch", hint: "macOS can ask for your password.") { SwitchRow() }
         case .fullDiskAccess:
             if #available(macOS 27.3, *) {

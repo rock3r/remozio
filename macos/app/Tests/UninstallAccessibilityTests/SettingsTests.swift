@@ -65,4 +65,35 @@ final class SettingsTests: XCTestCase {
         // The smallest MacBook screen setting leaves about 600 points for a window.
         XCTAssertLessThan(size.height, 600)
     }
+
+    func testASheetThatGrowsMovesItsWindowUpAndStaysOnTheScreen() throws {
+        let area = CGRect(x: 0, y: 60, width: 1024, height: 800)
+        let window = CGRect(x: 300, y: 400, width: 420, height: 180)
+        XCTAssertNil(SheetPlacement.windowBottom(window, titleHeight: 52, sheetHeight: 350, in: area))
+        let bottom = try XCTUnwrap(SheetPlacement.windowBottom(window, titleHeight: 52, sheetHeight: 600, in: area))
+        XCTAssertEqual(bottom + window.height - 52 - 600, area.minY)
+        // The title bar never leaves the screen, also when the sheet is too high.
+        XCTAssertEqual(SheetPlacement.windowBottom(window, titleHeight: 52, sheetHeight: 900, in: area), area.maxY - window.height)
+        XCTAssertEqual(SheetPlacement.scrollHeight(620, screenHeight: 800), 600)
+        XCTAssertEqual(SheetPlacement.scrollHeight(620, screenHeight: 1400), 620)
+        XCTAssertEqual(SheetPlacement.scrollHeight(620, screenHeight: 550), 350)
+    }
+
+    func testARealWindowMovesWhenItsSheetGrows() throws {
+        let area = try XCTUnwrap(NSScreen.main?.visibleFrame)
+        let window = NSWindow(contentRect: CGRect(x: area.midX, y: area.minY + 250, width: 420, height: 180), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let sheet = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 300, height: 100), styleMask: [.titled], backing: .buffered, defer: false)
+        sheet.isReleasedWhenClosed = false
+        sheet.contentView = NSHostingView(rootView: Color.clear.frame(minWidth: 300, minHeight: 100).keepsSheetOnScreen())
+        window.orderFront(nil)
+        window.beginSheet(sheet)
+        defer { window.endSheet(sheet); window.close() }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        let before = window.frame.minY
+        sheet.setContentSize(CGSize(width: 300, height: 550))
+        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        XCTAssertGreaterThan(window.frame.minY, before)
+        XCTAssertGreaterThanOrEqual(sheet.frame.minY, area.minY - 1)
+    }
 }

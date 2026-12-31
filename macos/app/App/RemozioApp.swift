@@ -169,13 +169,16 @@ private struct MainWindow: View {
                 await savedSetup.watchUnfinishedSetup()
             }
             .sheet(item: $sheets.current) { sheet in
-                switch sheet {
-                case .pairing: PairingSheet()
-                case .pairedPhones: PairedPhonesSheet(rePairControls: rePairControls)
-                case .setup: OrdinarySetupSheet { AccountSetupSheet() }
-                case .importSetup:
-                    SetupFilePreview(setup: setup, accountPreparation: { AnyView(AccountSetupSheet(importingSetupFile: true)) })
+                Group {
+                    switch sheet {
+                    case .pairing: PairingSheet()
+                    case .pairedPhones: PairedPhonesSheet(rePairControls: rePairControls)
+                    case .setup: OrdinarySetupSheet { AccountSetupSheet() }
+                    case .importSetup:
+                        SetupFilePreview(setup: setup, accountPreparation: { AnyView(AccountSetupSheet(importingSetupFile: true)) })
+                    }
                 }
+                .keepsSheetOnScreen()
             }
     }
 
@@ -323,7 +326,7 @@ private struct AccountSetupSheet: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxHeight: 620)
+            .frame(maxHeight: SheetPlacement.scrollHeight(620))
             HStack {
                 Button("Refresh") { run { await controls.refresh() } }.disabled(controls.working)
                 Spacer()
