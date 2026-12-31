@@ -10,11 +10,11 @@ import android.system.OsConstants
 import android.util.AtomicFile
 import dev.sebastiano.remozio.android.push.hex
 import dev.sebastiano.remozio.android.push.registrationIdentifier
+import dev.sebastiano.remozio.android.storage.openSaved
 import dev.remozio.phone.relay.PhoneRelayGrant
 import dev.remozio.phone.relay.PhoneRelayGrantCipher
 import dev.remozio.protocol.CborValue
 import java.io.File
-import java.io.FileNotFoundException
 import java.security.KeyStore
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -37,11 +37,8 @@ internal class AndroidRelayGrantFiles(
         directory.list().orEmpty().mapNotNull { registrationIdentifier(it.substringBefore('.'), 16) }.toSet()
 
     override fun read(recordID: CborValue.Bytes): PhoneRelayGrant? {
-        val input = try { file(recordID).openRead() } catch (failure: FileNotFoundException) {
-            // A first save that stopped halfway leaves only a ".new" file. Its hash never went out, so it costs nothing.
-            if (listOf("", ".bak").none { File(directory, recordID.hex() + it).exists() }) return null
-            throw failure
-        }
+        // After a first save that stopped halfway, the hash never went out, so it costs nothing.
+        val input = file(recordID).openSaved() ?: return null
         val bytes = input.use { it.readNBytes(PhoneRelayGrantCipher.MAXIMUM_BYTES + 1) }
         return cipher().open(recordID, bytes)
     }

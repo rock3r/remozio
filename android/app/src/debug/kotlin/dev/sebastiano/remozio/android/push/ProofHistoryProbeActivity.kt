@@ -55,12 +55,12 @@ class ProofHistoryProbeActivity : Activity() {
                     check(runCatching { AndroidPushProofs.open(context).close() }.isFailure)
                     check(file.readBytes().contentEquals(corrupt))
                 }
-                case("partial-new-without-base") { context, file ->
+                case("first-save-stopped-halfway") { context, file ->
                     AndroidPushProofs.open(context).use { check(it.claim(record, metadata, offer)) }
                     val partial = file.readBytes().take(10).toByteArray(); check(file.delete())
                     val pending = File(file.path + ".new"); pending.writeBytes(partial)
-                    check(runCatching { AndroidPushProofs.open(context).close() }.isFailure)
-                    check(pending.readBytes().contentEquals(partial)); check(!file.exists())
+                    AndroidPushProofs.open(context).use { check(it.claim(record, metadata, offer)) }
+                    check(!pending.exists()); check(file.exists())
                 }
                 case("legacy-backup-recovery") { context, file ->
                     AndroidPushProofs.open(context).use { check(it.claim(record, metadata, offer)) }

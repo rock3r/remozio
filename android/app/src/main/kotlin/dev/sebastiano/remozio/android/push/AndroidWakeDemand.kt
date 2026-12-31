@@ -6,12 +6,12 @@ import android.system.OsConstants
 import android.util.AtomicFile
 import androidx.annotation.WorkerThread
 import dev.sebastiano.remozio.android.storage.ExclusiveFileOwner
+import dev.sebastiano.remozio.android.storage.openSaved
 import dev.remozio.phone.push.PendingWakeDemand
 import dev.remozio.phone.push.WakeDemandStorage
 import dev.remozio.phone.push.WakeDemandTicket
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileNotFoundException
 import java.util.UUID
 
 /** Owns private scheduling state. It grants no request or decision authority. */
@@ -62,10 +62,7 @@ private class WakeDemandFile(private val file: File) : WakeDemandStorage, AutoCl
 
     @Synchronized override fun read(maximumBytes: Int): ByteArray? {
         check(!closed); require(maximumBytes in 1..262_144)
-        val input = try { atomic.openRead() } catch (failure: FileNotFoundException) {
-            if (listOf(file, File(file.path + ".bak"), File(file.path + ".new")).none { it.exists() }) return null
-            throw failure
-        }
+        val input = atomic.openSaved() ?: return null
         return input.use {
             val output = ByteArrayOutputStream()
             val buffer = ByteArray(8192)

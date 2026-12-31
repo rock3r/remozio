@@ -10,10 +10,11 @@ import android.system.OsConstants
 import android.util.AtomicFile
 import androidx.annotation.WorkerThread
 import dev.sebastiano.remozio.android.storage.ExclusiveFileOwner
+import dev.sebastiano.remozio.android.storage.hasSavedVersion
+import dev.sebastiano.remozio.android.storage.openSaved
 import dev.remozio.phone.enrollment.*
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileNotFoundException
 import java.security.KeyStore
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -96,22 +97,22 @@ private class EnrollmentFile(private val file: File) : EnrollmentStorage {
     private var closed = false
 
     /** True only while the first archive was never stored. A stored archive that disappears later does not count. */
-    fun firstSaveUnfinished() = firstSave.exists() && !file.exists() && !File(file.path + ".bak").exists()
+    fun firstSaveUnfinished() = firstSave.exists() && !atomic.hasSavedVersion()
     fun beginFirstSave() {
-        if (firstSave.createNewFile()) syncDirectory(requireNotNull(file.parentFile))
+        // Sync an existing marker too: the last attempt may have stopped before its own sync.
+        firstSave.createNewFile()
+        syncDirectory(requireNotNull(file.parentFile))
     }
     fun endFirstSave() {
         if (!firstSave.exists()) return
         check(firstSave.delete())
         syncDirectory(requireNotNull(file.parentFile))
     }
+    /** Counts a lone ".new" file too: without the marker, it may follow an archive that disappeared. */
     fun hasArchive() = listOf(file, File(file.path + ".bak"), File(file.path + ".new")).any { it.exists() }
     @Synchronized override fun read(maximumBytes: Int): ByteArray? {
         check(!closed && maximumBytes > 0)
-        val input = try { atomic.openRead() } catch (failure: FileNotFoundException) {
-            if (!file.exists() && !File(file.path + ".bak").exists()) return null
-            throw failure
-        }
+        val input = atomic.openSaved() ?: return null
         return input.use {
             val output = ByteArrayOutputStream()
             val buffer = ByteArray(8192)
