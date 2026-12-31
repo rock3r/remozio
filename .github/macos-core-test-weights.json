@@ -1,5 +1,5 @@
 {
- "source": "Class weights and method entries from the green full main run 45520267476 on 4cf5156a, 2026-11-25, after #955 and #959: each class weight is the sum of its passing per-test durations in the Mac core tests jobs (CI mode, -O, three concurrent shard processes per runner), and each method entry is that test's duration in the same run. A test reported twice, for example re-run in isolation by scripts/core-test-time-guard.py, keeps its maximum duration. The classes that run did not execute keep their earlier values: LiveOwnedJobInspectionTests, RelayConnectorProcessTests, SignedReleaseInspectionTests. GatewayRuntimeActivationOperationTests comes from PR run 45546462155 (#971, which splits its interrupted-stage test per stage), the sum of its 15 tests' maximum durations. MachineUpdateReplacementTests and its method entries are from the green full main run 52810286400 on 23d85062, 2026-12-30.",
+ "source": "Class weights and method entries from the green full main run 45520267476 on 4cf5156a, 2026-11-25, after #955 and #959: each class weight is the sum of its passing per-test durations in the Mac core tests jobs (CI mode, -O, three concurrent shard processes per runner), and each method entry is that test's duration in the same run. A test reported twice, for example re-run in isolation by scripts/core-test-time-guard.py, keeps its maximum duration. The classes that run did not execute keep their earlier values: LiveOwnedJobInspectionTests, RelayConnectorProcessTests, SignedReleaseInspectionTests. GatewayRuntimeActivationOperationTests comes from PR run 45546462155 (#971, which splits its interrupted-stage test per stage), the sum of its 15 tests' maximum durations. MachineUpdateReplacementTests and its method entries are from the green full main run 52810286400 on 23d85062, 2026-12-30. MachineUpdateRetainedSetupPromotionSourceValidationTests and its method entries are from the green pull request run 52859309783 on c843b682, 2026-12-30.",
  "weights": {
   "AcceptedInputMemoTests": 0.006,
   "AccountPreparationTests": 2.341,
@@ -292,7 +292,7 @@
   "MachineUpdateRetainedSetupPromotionFileTests": 57.497,
   "MachineUpdateRetainedSetupPromotionNativeContextTests": 47.08,
   "MachineUpdateRetainedSetupPromotionNativeSupportTests": 0.352,
-  "MachineUpdateRetainedSetupPromotionSourceValidationTests": 72.977,
+  "MachineUpdateRetainedSetupPromotionSourceValidationTests": 19.439,
   "MachineUpdateRetainedSetupPromotionWritePreparationTests": 7.872,
   "MachineUpdateRetainedSetupPromotionWriterTests": 26.782,
   "MachineUpdateRoleChallengeTests": 0.027,
@@ -1227,19 +1227,19 @@
    "testWarmReplacementReadsStillRejectChangedRowsAndCurrentCandidateColumns": 0.785
   },
   "MachineUpdateRetainedSetupPromotionSourceValidationTests": {
-   "testAValidChangedCompletionRowIsRejectedAfterEverySourceRead": 23.929,
-   "testActivationArtifactsKeepTheExactOriginalHostAndTwoCheckedJobs": 3.169,
-   "testCompletionRuntimePinsAnotherValidRecoveredGlobalRevisionAtEveryRead": 4.336,
-   "testMaterialMustMatchBeforeAnyClientRead": 2.95,
-   "testOriginalHostAndBothJobManifestsRejectChangesAfterAValidRead": 7.243,
-   "testOwnedCapturePinsTheActualPairAndAllSourceBytes": 5.494,
-   "testPairFailureAfterAReadCannotReturnPublication": 2.778,
-   "testPairFenceRejectsRoleRevisionAndCheckpointChanges": 2.691,
-   "testPairReadFailureCannotReachTheFiles": 3.067,
-   "testRegeneratedProposalRevisionsDoNotChangeThePinnedPairKind": 3.96,
-   "testRuntimeClientsAndMaterialRejectChangesAfterAValidRead": 7.481,
-   "testUnrecordedCompletionIsRejectedBeforeReadingThePair": 2.396,
-   "testWritingPairCannotChangeItsValidClassificationDuringTheScope": 3.483
+   "testAValidChangedCompletionRowIsRejectedAfterEverySourceRead": 3.842,
+   "testActivationArtifactsKeepTheExactOriginalHostAndTwoCheckedJobs": 4.375,
+   "testCompletionRuntimePinsAnotherValidRecoveredGlobalRevisionAtEveryRead": 0.108,
+   "testMaterialMustMatchBeforeAnyClientRead": 0.002,
+   "testOriginalHostAndBothJobManifestsRejectChangesAfterAValidRead": 5.923,
+   "testOwnedCapturePinsTheActualPairAndAllSourceBytes": 4.963,
+   "testPairFailureAfterAReadCannotReturnPublication": 0.005,
+   "testPairFenceRejectsRoleRevisionAndCheckpointChanges": 0.01,
+   "testPairReadFailureCannotReachTheFiles": 0.005,
+   "testRegeneratedProposalRevisionsDoNotChangeThePinnedPairKind": 0.006,
+   "testRuntimeClientsAndMaterialRejectChangesAfterAValidRead": 0.187,
+   "testUnrecordedCompletionIsRejectedBeforeReadingThePair": 0.007,
+   "testWritingPairCannotChangeItsValidClassificationDuringTheScope": 0.006
   },
   "RetainedSetupImportAcknowledgementNativeTests": {
    "testForeignAndRecursiveLoansRefuseWithoutAdvancingTheRetainedIntent": 7.127,
