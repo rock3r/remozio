@@ -73,13 +73,23 @@ final class UninstallNativeJobEffects {
                     })
                 stops[expected.label] = stop
             }
-            try Self.waitForStop(request: { try stop.poll() == .registrationRemoved },
+            try Self.waitForStop(request: { try Self.retryingEndedProcess { try stop.poll() } == .registrationRemoved },
                 observe: { try stop.observeRemoval() == .registrationRemoved })
         case .removePlist(let expected):
             try removePlist(expected)
         default:
             throw UninstallDrainError.invalidRecord
         }
+    }
+
+    /// After a restart, a service can end at once and start again. The stop session then loses the process before it has
+    /// asked for the removal, and no request was made. Look again a limited number of times.
+    static func retryingEndedProcess<Value>(attempts: Int = 20, pause: () -> Void = { _ = usleep(100_000) },
+                                            _ body: () throws -> Value) throws -> Value {
+        for _ in 1..<attempts {
+            do { return try body() } catch let failure as CommandAncestryObservation.Unavailable where failure.reason == .exited { pause() }
+        }
+        return try body()
     }
 
     /// Issue one removal request, then observe settlement within the same uninstall effect.
@@ -197,7 +207,7 @@ final class UninstallNativeJobEffects {
         guard let path = try journalManifest(expected)?.path ?? manifests(expected).first?.path else { throw UninstallDrainError.invalidRecord }
         guard let retained = try ProtectedServiceConfiguration.readOptionalInstalledJob(path: path) else { return nil }
         guard let identity = expected.plistIdentity, let digest = expected.plistDigest,
-              retained.identity == PreparationFileIdentity(device: identity.device, inode: identity.inode),
+              retained.storedIdentity == identity,
               Data(SHA256.hash(data: retained.bytes)) == digest else { throw JournalLeaseError.identityChanged }
         return retained
     }

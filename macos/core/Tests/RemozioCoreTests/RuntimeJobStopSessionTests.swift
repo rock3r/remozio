@@ -115,6 +115,28 @@ final class RuntimeJobStopSessionTests: XCTestCase {
         XCTAssertEqual(stops, 1)
     }
 
+    func testUninstallCapturesTheNextProcessWhenAServiceEndsByItselfBeforeTheRequest() throws {
+        let next = Witness(101)
+        var pid: pid_t = 100, removed = false, stops = 0, pauses = 0
+        let session = RuntimeJobStopSession(verifyCurrent: {}, inspect: { removed ? .absent : .matching(pid) }, capture: {
+            if $0 == 100 { throw CommandAncestryObservation.Unavailable(reason: .exited) }
+            return next
+        }, bootout: { stops += 1; removed = true; next.exited = true })
+        XCTAssertEqual(try UninstallNativeJobEffects.retryingEndedProcess(pause: { pauses += 1; pid = 101 }) { try session.poll() },
+            .registrationRemoved)
+        XCTAssertEqual(stops, 1); XCTAssertEqual(pauses, 1)
+
+        var tries = 0
+        XCTAssertThrowsError(try UninstallNativeJobEffects.retryingEndedProcess(attempts: 3, pause: {}) {
+            tries += 1; throw CommandAncestryObservation.Unavailable(reason: .exited)
+        })
+        XCTAssertEqual(tries, 3)
+        tries = 0
+        XCTAssertThrowsError(try UninstallNativeJobEffects.retryingEndedProcess(pause: {}) {
+            tries += 1; throw CommandAncestryObservation.Unavailable(reason: .permission)
+        })
+        XCTAssertEqual(tries, 1)
+    }
     func testUninstallStopStaysBusyWhenRegistrationDoesNotSettleBeforeDeadline() {
         var time = ContinuousClock.now
         var requests = 0, observations = 0
