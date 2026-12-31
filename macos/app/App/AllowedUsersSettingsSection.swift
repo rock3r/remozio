@@ -27,6 +27,8 @@ final class AllowedUsersControls {
     private(set) var notice: Notice?
     private(set) var working = false
     var selection: Set<UInt32> = []
+    /// The list that the open sheet started from. A later read must not replace it: Root compares it with the current list.
+    private var shown: Set<UInt32>?
     @ObservationIgnored private let openChannel: @MainActor () throws -> (any AllowedUsersChannel)?
     @ObservationIgnored private let readUsers: @Sendable () async -> [MacTargetUser]
 
@@ -42,12 +44,12 @@ final class AllowedUsersControls {
     }
 
     var uids: Set<UInt32>? { if case .current(let uids) = list { uids } else { nil } }
-    var canSave: Bool { !working && uids != nil && selection != uids && (1...64).contains(selection.count) }
-    var removesUsers: Bool { !(uids ?? []).isSubset(of: selection) }
+    var canSave: Bool { !working && shown != nil && selection != shown && (1...64).contains(selection.count) }
+    var removesUsers: Bool { !(shown ?? []).isSubset(of: selection) }
 
     /// A listed user that was deleted from the Mac stays visible, so the owner can remove it.
     var choices: [MacTargetUser] {
-        let missing = (uids ?? []).union(selection).subtracting(users.map(\.uid)).sorted()
+        let missing = (shown ?? []).union(selection).subtracting(users.map(\.uid)).sorted()
         return users + missing.map { .init(uid: $0, name: TargetUserPicker.names([$0], among: [])) }
     }
 
@@ -67,18 +69,18 @@ final class AllowedUsersControls {
         await read()
     }
 
-    func beginEditing() { selection = uids ?? []; notice = nil }
+    func beginEditing() { shown = uids; selection = uids ?? []; notice = nil }
 
     /// Returns true when the list on the Mac is the selected one.
     func save() async -> Bool {
-        guard canSave, let shown = uids else { return false }
+        guard canSave, let shown else { return false }
         let wanted = selection
         working = true; notice = nil
         defer { working = false }
         do {
             let reply = try await ask { try await $0.changeAllowedTargetUsers(from: shown, to: wanted) }
-            guard let reply else { list = .notSetUp; return false }
-            list = .current(reply.uids)
+            guard let reply else { list = .notSetUp; notice = .failed; return false }
+            list = .current(reply.uids); self.shown = reply.uids
             switch reply.status {
             case .changed, .current: return true
             case .stale: selection = reply.uids; notice = .changedMeanwhile
@@ -116,7 +118,7 @@ struct AllowedUsersSettingsSection: View {
         AllowedUsersSettingsRow(controls: controls) { controls.beginEditing(); editing = true }
             .task { await controls.refresh() }
             .onAppActivation { if !editing { Task { await controls.refresh() } } }
-            .sheet(isPresented: $editing) { AllowedUsersSheet(controls: controls) { editing = false } }
+            .sheet(isPresented: $editing, onDismiss: { if controls.uids == nil { Task { await controls.refresh() } } }) { AllowedUsersSheet(controls: controls) { editing = false } }
     }
 }
 

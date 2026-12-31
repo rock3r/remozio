@@ -103,6 +103,40 @@ final class SettingsTests: XCTestCase {
         }
     }
 
+    func testTheOwnerCanSaveAgainAfterTheServiceWasAway() async {
+        actor Channel: AllowedUsersChannel {
+            var uids: Set<UInt32> = [0], away = false
+            func set(away: Bool) { self.away = away }
+            func set(uids: Set<UInt32>) { self.uids = uids }
+            func open() throws { if away { throw AuthorityPairingChannelError.closed } }
+            func allowedTargetUsers() -> AllowedTargetUsers { .init(status: .current, uids: uids) }
+            func changeAllowedTargetUsers(from shown: Set<UInt32>, to new: Set<UInt32>) -> AllowedTargetUsers {
+                guard shown == uids else { return .init(status: .stale, uids: uids) }
+                uids = new
+                return .init(status: .changed, uids: uids)
+            }
+            nonisolated func abort() {}
+        }
+        let channel = Channel()
+        let controls = AllowedUsersControls(openChannel: { channel }, readUsers: { SampleAllowedUsers.users })
+        await controls.refresh(); controls.beginEditing()
+        controls.selection = [0, 501]
+        await channel.set(away: true)
+        var saved = await controls.save()
+        XCTAssertFalse(saved); XCTAssertEqual(controls.list, .failed); XCTAssertEqual(controls.notice, .failed)
+        XCTAssertTrue(controls.canSave, "The sheet asks to try again")
+        await channel.set(away: false)
+        saved = await controls.save()
+        XCTAssertTrue(saved); XCTAssertEqual(controls.uids, [0, 501])
+
+        // A read that ends while the sheet is open must not hide a change from someone else.
+        controls.beginEditing(); controls.selection = [501]
+        await channel.set(uids: [0, 502])
+        await controls.refresh()
+        saved = await controls.save()
+        XCTAssertFalse(saved); XCTAssertEqual(controls.notice, .changedMeanwhile); XCTAssertEqual(controls.selection, [0, 502])
+    }
+
     func testAMacWithoutSetupShowsNoRowAndAFailureIsNamed() async {
         let missing = AllowedUsersControls(openChannel: { nil }, readUsers: { [] })
         await missing.refresh()
