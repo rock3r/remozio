@@ -12,7 +12,7 @@ final class MachineUpdateReplacementRecordTests: XCTestCase {
         let admission: UpdateAdmissionRegistrationRecord
         let pending: MachineUpdateActivationRecord
         let started: MachineUpdateActivationRecord
-        let previous: PreparationFileIdentity
+        let previous: UpdateAdmissionLockIdentity
         init() throws {
             data = try .init()
             let parent = data.f.f.root.appendingPathComponent("InstalledReplacementRecord")
@@ -26,7 +26,7 @@ final class MachineUpdateReplacementRecordTests: XCTestCase {
             inventory = try .init(macID: old.macID, installationID: old.installationID, revision: old.revision,
                 bundlePath: app.path, releaseDigest: old.releaseDigest, accounts: old.accounts, services: old.services)
             candidate = try data.select(data.copy())
-            previous = try installed.preparationCopyIdentity(name: "Remozio.app")
+            previous = try installed.storedCopyIdentity(name: "Remozio.app")
             admission = try .init(macID: inventory.macID, installationID: inventory.installationID,
                 machine: .init(testVolume: 1, fileID: 1),
                 accounts: [.init(accountID: data.account, identity: .init(testVolume: 1, fileID: 2))], designatedOwner: nil)
@@ -35,7 +35,7 @@ final class MachineUpdateReplacementRecordTests: XCTestCase {
         }
         deinit { installed.close() }
         func record(activation: MachineUpdateActivationRecord? = nil, inventory: InstallationInventory? = nil,
-            candidate: UpdateSchedulingCandidateRecord? = nil, previous: PreparationFileIdentity? = nil) throws -> MachineUpdateReplacementRecord {
+            candidate: UpdateSchedulingCandidateRecord? = nil, previous: UpdateAdmissionLockIdentity? = nil) throws -> MachineUpdateReplacementRecord {
             try .init(activation: activation ?? started, inventory: inventory ?? self.inventory,
                 candidate: candidate ?? self.candidate, policy: data.policy, installed: installed,
                 prepared: data.destination, previousIdentity: previous ?? self.previous)
@@ -142,14 +142,32 @@ final class MachineUpdateReplacementRecordTests: XCTestCase {
         XCTAssertThrowsError(try record.requireParents(installed: f.installed, prepared: other.data.destination))
         try record.requireParents(installed: f.installed, prepared: f.data.destination)
     }
-    func testEqualOrCrossDeviceOperandsCannotCreateARecord() throws {
+    func testEqualOrCrossVolumeOperandsCannotCreateARecord() throws {
         let f = try Fixture(), prepared = try XCTUnwrap(f.candidate.preparation.copyIdentity)
         XCTAssertThrowsError(try f.record(previous: prepared))
-        XCTAssertThrowsError(try f.record(previous: .init(device: prepared.device ^ 1, inode: f.previous.inode)))
+        XCTAssertThrowsError(try f.record(previous: .init(volumeUUID: UUID(), fileID: f.previous.fileID)))
+    }
+    func testStoredIdentitiesNameTheVolumeAndFileWithoutADeviceNumber() throws {
+        let f = try Fixture(), record = try f.record(), stored = try object(record)
+        for key in ["installedAncestry", "preparedAncestry"] {
+            for folder in try XCTUnwrap(stored[key] as? [[String: Any]]) {
+                XCTAssertEqual(Set(folder.keys), ["volumeUUID", "fileID"])
+            }
+        }
+        for key in ["previousIdentity", "preparedIdentity"] {
+            XCTAssertEqual(Set(try XCTUnwrap(stored[key] as? [String: Any]).keys), ["volumeUUID", "fileID"])
+        }
+    }
+    func testCodecRejectsADeviceNumberInsteadOfAVolume() throws {
+        let f = try Fixture(), record = try f.record(), old: [String: Any] = ["device": 1, "inode": 9]
+        for (key, value) in [("previousIdentity", old as Any), ("preparedIdentity", old), ("installedAncestry", [old]), ("preparedAncestry", [old])] {
+            var changed = try object(record); changed[key] = value
+            XCTAssertThrowsError(try MachineUpdateReplacementRecord.decode(bytes(changed)), key)
+        }
     }
     func testCodecRejectsUnsupportedVersionsUnknownPhasesAndMalformedDigests() throws {
         let f = try Fixture(), record = try f.record()
-        for change: (String, Any) in [("formatVersion", 2), ("phase", 99), ("candidateDigest", Data(repeating: 1, count: 31).base64EncodedString()),
+        for change: (String, Any) in [("formatVersion", 1), ("formatVersion", 3), ("phase", 99), ("candidateDigest", Data(repeating: 1, count: 31).base64EncodedString()),
             ("inventoryDigest", Data().base64EncodedString()), ("policyDigest", Data(repeating: 2, count: 33).base64EncodedString())] {
             var changed = try object(record); changed[change.0] = change.1
             XCTAssertThrowsError(try MachineUpdateReplacementRecord.decode(bytes(changed)))
@@ -188,7 +206,7 @@ final class MachineUpdateReplacementRecordTests: XCTestCase {
         XCTAssertEqual(requirements.count, 4)
         for role in [AuthorityCodeRole.authority, .setupController] {
             XCTAssertEqual(requirements.first { $0.role == role && $0.name == "authority.installation-preparation" }?.readVersions, [18])
-            XCTAssertEqual(requirements.first { $0.role == role && $0.name == MachineUpdateReplacementRecord.formatName }?.readVersions, [1])
+            XCTAssertEqual(requirements.first { $0.role == role && $0.name == MachineUpdateReplacementRecord.formatName }?.readVersions, [2])
         }
     }
 }

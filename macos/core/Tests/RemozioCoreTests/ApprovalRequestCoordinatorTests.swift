@@ -144,7 +144,7 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
         defer { otherWork.close() }
         let preview = UninstallPreview(macID: id(1), installationID: id(2), inventoryRevision: id(3),
             releaseDigest: id(4, 32), bundlePath: "/synthetic/Remozio.app",
-            bundleIdentity: .init(.init(device: 1, inode: 20)), protectedRootPath: "/synthetic",
+            bundleIdentity: .init(testVolume: 1, fileID: 20), protectedRootPath: "/synthetic",
             applicationEntryIdentity: nil, accounts: [], dedicatedAccounts: [], recordedJobs: [])
         let host = try UninstallDrainCoordinator.openOwned(anchor: gate.activity.root.path, relativeDirectory: "Machine",
             expected: gate.identity, capture: { preview })

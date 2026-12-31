@@ -84,8 +84,7 @@ final class UninstallFinalizerCustody {
     }
 
     private static func requireExternal(_ directory: ProtectedSetupDirectory, binding: UninstallFinalizerBinding) throws {
-        let root = binding.protectedRoot
-        guard try !directory.containsRetainedIdentity(.init(device: root.device, inode: root.inode)) else {
+        guard try !directory.containsRetainedIdentity(binding.protectedRoot) else {
             throw UninstallDrainError.wrongInstallation
         }
     }

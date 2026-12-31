@@ -8,8 +8,8 @@ final class UpdateSelectionRegistrationRecordTests: XCTestCase {
     private let installation = Data(repeating: 2, count: 16)
     private let account = Data(repeating: 3, count: 16)
     private func preparation(_ phase: PreparationRecordPhase = .copyRecorded) throws -> PreparationIntentRecord {
-        try .init(id: UUID(), revision: UUID(), parent: "/synthetic", ancestry: [.init(device: 1, inode: 1)],
-            phase: phase, copyIdentity: phase == .intent ? nil : .init(device: 1, inode: 2),
+        try .init(id: UUID(), revision: UUID(), parent: "/synthetic", ancestry: [.init(testVolume: 1, fileID: 1)],
+            phase: phase, copyIdentity: phase == .intent ? nil : .init(testVolume: 1, fileID: 2),
             copyDigest: phase == .intent ? nil : Data(repeating: 4, count: 32))
     }
     private func candidate(generation: UInt64 = 1, selected: Bool = true) throws -> UpdateSchedulingCandidateRecord {

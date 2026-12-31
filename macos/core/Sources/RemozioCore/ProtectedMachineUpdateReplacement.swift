@@ -81,7 +81,7 @@ enum ProtectedMachineUpdateReplacement {
                 let installedName = URL(fileURLWithPath: context.inventory.bundlePath).lastPathComponent
                 let proposed = try MachineUpdateReplacementRecord(activation: activation, inventory: context.inventory,
                     candidate: context.candidate, policy: policy, installed: installed, prepared: prepared,
-                    previousIdentity: installed.preparationCopyIdentity(name: installedName))
+                    previousIdentity: installed.storedCopyIdentity(name: installedName))
                 _ = try verify(proposed, layout: .before, context: context, snapshot: snapshot,
                     installed: installed, prepared: prepared, readPolicy: readPolicy, inspect: inspect,
                     validate: { try snapshot.requireCurrent(machine: store) })
@@ -138,8 +138,8 @@ enum ProtectedMachineUpdateReplacement {
     private static func layout(_ binding: MachineUpdateReplacementRecord, installed: ReleaseDestinationLease,
                                prepared: ReleaseDestinationLease) throws -> Layout {
         try binding.requireParents(installed: installed, prepared: prepared)
-        let publicIdentity = try installed.preparationCopyIdentity(name: binding.installedName)
-        let inactiveIdentity = try prepared.preparationCopyIdentity(name: binding.preparedName)
+        let publicIdentity = try installed.storedCopyIdentity(name: binding.installedName)
+        let inactiveIdentity = try prepared.storedCopyIdentity(name: binding.preparedName)
         if publicIdentity == binding.previousIdentity && inactiveIdentity == binding.preparedIdentity { return .before }
         if publicIdentity == binding.preparedIdentity && inactiveIdentity == binding.previousIdentity { return .after }
         throw MachineUpdateReplacementError.unknownOutcome
@@ -185,8 +185,8 @@ extension ReleaseDestinationLease {
         try binding.requireParents(installed: self, prepared: prepared); try validate()
         try withDirectory { installedFD in
             try prepared.withDirectory { preparedFD in
-                guard try preparationCopyIdentity(name: binding.installedName) == binding.previousIdentity,
-                      try prepared.preparationCopyIdentity(name: binding.preparedName) == binding.preparedIdentity else {
+                guard try storedCopyIdentity(name: binding.installedName) == binding.previousIdentity,
+                      try prepared.storedCopyIdentity(name: binding.preparedName) == binding.preparedIdentity else {
                     throw MachineUpdateReplacementError.changedBinding
                 }
                 try validate()
@@ -203,8 +203,8 @@ extension ReleaseDestinationLease {
         try binding.requireParents(installed: self, prepared: prepared); try validate()
         try withDirectory { installedFD in
             try prepared.withDirectory { preparedFD in
-                guard try preparationCopyIdentity(name: binding.installedName) == binding.preparedIdentity,
-                      try prepared.preparationCopyIdentity(name: binding.preparedName) == binding.previousIdentity else {
+                guard try storedCopyIdentity(name: binding.installedName) == binding.preparedIdentity,
+                      try prepared.storedCopyIdentity(name: binding.preparedName) == binding.previousIdentity else {
                     throw MachineUpdateReplacementError.unknownOutcome
                 }
                 guard fsync(installedFD) == 0, fsync(preparedFD) == 0 else { throw MachineUpdateReplacementError.system(errno) }

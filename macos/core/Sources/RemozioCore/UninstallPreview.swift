@@ -9,15 +9,8 @@ public enum UninstallPreviewError: Error, Equatable {
 
 /// A snapshot of exact identities for review by Root. Each effect needs fresh authorization and verification.
 public struct UninstallPreview: Encodable, Equatable, Sendable {
-    struct FileIdentity: Codable, Equatable, Sendable {
-        let device: UInt32
-        let inode: UInt64
-
-        init(_ value: PreparationFileIdentity) {
-            device = value.device
-            inode = value.inode
-        }
-    }
+    /// An uninstall can continue after a restart, and macOS can then give the volume another device number.
+    typealias FileIdentity = UpdateAdmissionLockIdentity
 
     struct Account: Codable, Equatable, Sendable {
         let accountID: Data
@@ -59,7 +52,7 @@ public struct UninstallPreview: Encodable, Equatable, Sendable {
             self.label = label
             self.executionUID = executionUID
             plistPath = path
-            plistIdentity = plist.map { FileIdentity($0.identity) }
+            plistIdentity = plist?.storedIdentity
             plistDigest = plist.map { Data(SHA256.hash(data: $0.bytes)) }
         }
     }
@@ -113,8 +106,8 @@ public struct UninstallPreview: Encodable, Equatable, Sendable {
         }
     }
 
-    static func capture(scope: MachineScope, release: SignedReleaseEvidence, bundle: PreparationFileIdentity,
-                        shortcut: PreparationFileIdentity?,
+    static func capture(scope: MachineScope, release: SignedReleaseEvidence, bundle: FileIdentity,
+                        shortcut: FileIdentity?,
                         directoryState: (ServiceAccountClaim, ServiceDirectoryKind) throws -> ServiceDirectoryState,
                         listJobs: () throws -> [String],
                         readPlist: (String) throws -> ProtectedServiceConfiguration.IdentityRead?) throws -> Self {
@@ -219,9 +212,9 @@ public struct UninstallPreview: Encodable, Equatable, Sendable {
             }
         }
         return Self(macID: inventory.macID, installationID: inventory.installationID, inventoryRevision: inventory.revision,
-            releaseDigest: inventory.releaseDigest, bundlePath: inventory.bundlePath, bundleIdentity: .init(bundle),
+            releaseDigest: inventory.releaseDigest, bundlePath: inventory.bundlePath, bundleIdentity: bundle,
             protectedRootPath: URL(fileURLWithPath: MachineBootstrap.machineDirectory).deletingLastPathComponent().path,
-            applicationEntryIdentity: shortcut.map(FileIdentity.init), accounts: accounts, dedicatedAccounts: dedicated, recordedJobs: jobs)
+            applicationEntryIdentity: shortcut, accounts: accounts, dedicatedAccounts: dedicated, recordedJobs: jobs)
     }
 
     private static func validateAccountPlist(_ bytes: Data, job: InstalledAccountJobManifest) throws {
@@ -257,7 +250,8 @@ extension UninstallPreview: Decodable {
             dedicatedAccounts: fields.decode([DedicatedAccount].self, forKey: .dedicatedAccounts),
             recordedJobs: fields.decode([Job].self, forKey: .recordedJobs))
         guard try fields.decode(String.self, forKey: .applicationEntryPath) == applicationEntryPath,
-              try fields.decode([String].self, forKey: .receiptIdentifiers) == receiptIdentifiers else {
+              try fields.decode([String].self, forKey: .receiptIdentifiers) == receiptIdentifiers,
+              ([bundleIdentity, applicationEntryIdentity] + recordedJobs.map(\.plistIdentity)).allSatisfy({ $0?.isValid != false }) else {
             throw UninstallPreviewError.unsupportedScope
         }
     }

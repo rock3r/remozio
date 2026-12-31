@@ -119,6 +119,32 @@ final class UpdateAdmissionLockIdentityTests: XCTestCase {
         XCTAssertEqual(try UpdateAdmissionLockIdentity.read(from: file).volumeBytes, Data(uuidOnly[header...]))
     }
 
+    func testAFileReadThroughItsParentHasTheSameIdentityAndALinkNamesItself() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("file"), link = directory.appendingPathComponent("link")
+        try Data([1]).write(to: file)
+        XCTAssertEqual(symlink(file.path, link.path), 0)
+        let parent = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC), held = Darwin.open(file.path, O_RDONLY | O_CLOEXEC)
+        XCTAssertGreaterThanOrEqual(parent, 0)
+        XCTAssertGreaterThanOrEqual(held, 0)
+        defer { close(parent); close(held) }
+        var fileInfo = stat(), linkInfo = stat(), other = stat()
+        XCTAssertEqual(lstat(file.path, &fileInfo), 0)
+        XCTAssertEqual(lstat(link.path, &linkInfo), 0)
+        let identity = try UpdateAdmissionLockIdentity.read(fileInfo, parent: parent)
+        XCTAssertEqual(identity, try UpdateAdmissionLockIdentity.read(from: held))
+        let named = try UpdateAdmissionLockIdentity.read(linkInfo, parent: parent)
+        XCTAssertEqual(named.volumeUUID, identity.volumeUUID)
+        XCTAssertEqual(named.fileID, linkInfo.st_ino)
+        XCTAssertNotEqual(named, identity)
+        XCTAssertEqual(lstat("/dev/null", &other), 0)
+        XCTAssertThrowsError(try UpdateAdmissionLockIdentity.read(other, parent: parent)) {
+            XCTAssertEqual($0 as? JournalLeaseError, .identityChanged)
+        }
+    }
+
     private static func open(_ path: String, _ flags: Int32) throws -> Int32 {
         let fd = Darwin.open(path, flags | O_CLOEXEC)
         guard fd >= 0 else { throw JournalLeaseError.system(errno) }

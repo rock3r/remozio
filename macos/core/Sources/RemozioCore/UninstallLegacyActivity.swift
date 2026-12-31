@@ -2,7 +2,7 @@ import Foundation
 
 /// This boundary is available only while the installed store proves that update admission is absent.
 final class UninstallLegacyActivity {
-    let identity: PreparationFileIdentity
+    let identity: UpdateAdmissionLockIdentity
     let activity: ReleaseActivityBarrier
     private let directory: ReleaseDestinationLease
     private let verifyStore: () throws -> Void

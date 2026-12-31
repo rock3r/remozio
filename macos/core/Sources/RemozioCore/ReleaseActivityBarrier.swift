@@ -59,7 +59,7 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
         try lock.withLock { try validateLocked() }
     }
 
-    func uninstallActivityIdentity(in target: ReleaseDestinationLease) throws -> PreparationFileIdentity {
+    func uninstallActivityIdentity(in target: ReleaseDestinationLease) throws -> UpdateAdmissionLockIdentity {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
         return try lock.withLock {
             try validateLocked()
@@ -207,7 +207,7 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
         }
     }
 
-    private func checkedIdentityLocked(in target: ReleaseDestinationLease) throws -> PreparationFileIdentity {
+    private func checkedIdentityLocked(in target: ReleaseDestinationLease) throws -> UpdateAdmissionLockIdentity {
         try directory.withDirectory { heldDirectory in
             try target.withDirectory { targetDirectory in
                 var held = stat(), named = stat()
@@ -218,9 +218,7 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
                     throw JournalLeaseError.identityChanged
                 }
                 try Self.inspect(baseline, parent: targetDirectory, owner: owner, matching: active >= 0 ? active : nil)
-                var activity = stat()
-                guard fstat(baseline, &activity) == 0 else { throw JournalLeaseError.system(errno) }
-                return .init(device: UInt32(bitPattern: activity.st_dev), inode: activity.st_ino)
+                return try .read(from: baseline)
             }
         }
     }

@@ -26,11 +26,11 @@ public enum DurableReleasePreparation {
                                limits: ReleaseCopyLimits = try! .init(), readPolicy: () throws -> AuthorityCodePolicy,
                                checkCancellation: @escaping () throws -> Void = {}) throws -> DurableInactiveCopyEvidence {
         try reconcileAbandonedInLease(destination: destination, store: store)
-        let attempt = try store.begin(parent: destination.path, ancestry: destination.preparationAncestry())
+        let attempt = try store.begin(parent: destination.path, ancestry: destination.storedAncestry())
         do {
             let copy = try ProtectedReleasePreparation.prepareInLease(source: source, destination: destination,
                 bundleName: attempt.bundleName, limits: limits, readPolicy: readPolicy, checkCancellation: checkCancellation)
-            let identity = try destination.preparationCopyIdentity(name: attempt.bundleName)
+            let identity = try destination.storedCopyIdentity(name: attempt.bundleName)
             _ = try store.recordCopy(id: attempt.id, expectedRevision: attempt.revision, identity: identity,
                                      digest: digest(copy.signature))
             return .init(attemptID: attempt.id, copy: copy)
@@ -47,7 +47,7 @@ public enum DurableReleasePreparation {
         try reconcileAbandonedInLease(destination: destination, store: store)
     }
     static func reconcileAbandonedInLease(destination: ReleaseDestinationLease, store: PreparationIntentStore) throws {
-        let ancestry = try destination.preparationAncestry()
+        let ancestry = try destination.storedAncestry()
         for record in try store.records() where record.phase == .abandoned {
             guard record.parent == destination.path, record.ancestry == ancestry,
                   try !destination.preparationCopyExists(name: record.bundleName) else { continue }
@@ -68,8 +68,8 @@ public enum DurableReleasePreparation {
         guard let record = try store.records().first(where: { $0.id == attemptID }) else { throw DurablePreparationError.recordMissing }
         guard record.phase == .copyRecorded, let expectedIdentity = record.copyIdentity,
               let expectedDigest = record.copyDigest else { throw DurablePreparationError.incompleteRecord }
-        guard destination.path == record.parent, try destination.preparationAncestry() == record.ancestry,
-              try destination.preparationCopyIdentity(name: record.bundleName) == expectedIdentity else {
+        guard destination.path == record.parent, try destination.storedAncestry() == record.ancestry,
+              try destination.storedCopyIdentity(name: record.bundleName) == expectedIdentity else {
             throw DurablePreparationError.destinationChanged
         }
         let counts = try destination.inspectCopiedTree(name: record.bundleName, limits: limits)
@@ -82,8 +82,8 @@ public enum DurableReleasePreparation {
         let finalPolicy = try readPolicy()
         guard finalPolicy.entries.contains(where: { $0.role == .app }) else { throw AuthorityCodePolicyError.invalidPolicy }
         try ReleaseGenerationPreflight.validate(signature, against: finalPolicy)
-        guard try destination.preparationAncestry() == record.ancestry,
-              try destination.preparationCopyIdentity(name: record.bundleName) == expectedIdentity,
+        guard try destination.storedAncestry() == record.ancestry,
+              try destination.storedCopyIdentity(name: record.bundleName) == expectedIdentity,
               try destination.inspectCopiedTree(name: record.bundleName, limits: limits) == counts else {
             throw DurablePreparationError.destinationChanged
         }
