@@ -140,6 +140,8 @@ private struct MainWindow: View {
     @State private var setupChecked = false
     @State private var services = MacServiceControls()
     @State private var savedSetup = MacOrdinarySetupControls()
+    /// A sheet that closes starts a new read. The window does not go back to "checking" for it.
+    @State private var checkedSetupOnce = false
     @State private var phones: PairedPhoneSnapshot?
     @State private var phonesUnavailable = false
 
@@ -193,7 +195,7 @@ private struct MainWindow: View {
             }
             .onChange(of: sheets.current) { closed, _ in
                 // Setup or import may have finished the setup, so what the window read before does not count any more.
-                if closed != nil { savedSetup = .init() }
+                if closed != nil { checkedSetupOnce = checkedSetupOnce || savedSetup.settled; savedSetup = .init() }
             }
             .task(id: readsSavedSetup) {
                 guard readsSavedSetup else { return }
@@ -278,7 +280,7 @@ private struct MainWindow: View {
 
     /// After a restart, the setup service needs time before it can say what waits to be finished.
     private var checksSetup: Bool {
-        readsSavedSetup && (!savedSetup.settled || (savedSetup.notice == .unavailable && !uninstall.unfinished.checked))
+        readsSavedSetup && ((!savedSetup.settled && !checkedSetupOnce) || (savedSetup.notice == .unavailable && !uninstall.unfinished.checked))
     }
 
     private struct ServicesReading: Equatable { let authorityAnswers: Bool }

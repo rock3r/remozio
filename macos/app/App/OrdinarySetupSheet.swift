@@ -153,7 +153,7 @@ struct OrdinarySetupSheet<Legacy: View>: View {
 
 struct OrdinarySetupContent: View {
     /// The setup service refuses to continue only an account that has a saved import.
-    static let importedSetup: LocalizedStringKey = "This setup started with a setup file. To continue, open the same file with Import setup file… in the Setup menu."
+    static let importedSetup: LocalizedStringKey = "This setup started with a setup file. To continue, open the same file with Import setup file… in the “…” menu of the main window."
 
     static let readingProgress: LocalizedStringKey = "Reading the setup progress. This can take a minute when the Mac is busy."
 

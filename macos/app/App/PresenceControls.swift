@@ -174,7 +174,8 @@ struct WaitingRequestItems: View {
     private static func show(_ message: String) {
         let alert = NSAlert()
         alert.messageText = message
-        NSApplication.shared.activate()
+        // The answer can arrive when the user is in another app.
+        NSApplication.shared.activate(ignoringOtherApps: true)
         alert.runModal()
     }
 }

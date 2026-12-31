@@ -59,7 +59,7 @@ An absent or unavailable registration retains its failure notice.
 
 Returning from System Settings refreshes status.
 Refreshing never grants access or repeats registration.
-Setup file import stays available in the Setup menu. Pairing is available when the approval service answers.
+Setup file import stays available in the “…” menu of the main window. Pairing is available when the approval service answers.
 
 ## Evidence and remaining work
 
