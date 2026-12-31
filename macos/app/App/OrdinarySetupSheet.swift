@@ -196,7 +196,7 @@ struct OrdinarySetupContent: View {
                 .padding(24)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxHeight: 620)
+            .frame(maxHeight: SheetPlacement.scrollHeight(620))
             Divider()
             VStack(alignment: .trailing, spacing: 8) {
                 if let startBlockedReason {

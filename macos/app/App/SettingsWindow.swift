@@ -9,6 +9,60 @@ extension View {
     }
 }
 
+/// Keeps the buttons of a sheet on the screen. A sheet hangs from its window, so a sheet that grows can pass the screen edge.
+enum SheetPlacement {
+    /// The part of a sheet that scrolls leaves space for the title bar above the sheet and for the buttons below.
+    @MainActor static func scrollHeight(_ ideal: CGFloat) -> CGFloat {
+        scrollHeight(ideal, screenHeight: (NSApp.keyWindow?.screen ?? NSScreen.main)?.visibleFrame.height ?? .infinity)
+    }
+
+    static func scrollHeight(_ ideal: CGFloat, screenHeight: CGFloat) -> CGFloat { max(200, min(ideal, screenHeight - 200)) }
+
+    /// The new bottom edge of the window, or nil when the sheet already fits. `titleHeight` is the part above the sheet.
+    static func windowBottom(_ window: CGRect, titleHeight: CGFloat, sheetHeight: CGFloat, in area: CGRect) -> CGFloat? {
+        let missing = area.minY - (window.maxY - titleHeight - sheetHeight)
+        let bottom = min(window.minY + missing, area.maxY - window.height)
+        return missing > 0 && bottom > window.minY ? bottom : nil
+    }
+}
+
+extension View {
+    /// Moves the window up when this sheet opens or grows below the screen edge.
+    func keepsSheetOnScreen() -> some View { background(SheetPlacementView()) }
+}
+
+private struct SheetPlacementView: NSViewRepresentable {
+    func makeNSView(context: Context) -> PlacingView { PlacingView() }
+    func updateNSView(_ view: PlacingView, context: Context) {}
+
+    final class PlacingView: NSView {
+        private var opened = false
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            NotificationCenter.default.removeObserver(self)
+            opened = false
+            guard let window else { return }
+            NotificationCenter.default.addObserver(self, selector: #selector(place), name: NSWindow.didResizeNotification, object: window)
+            NotificationCenter.default.addObserver(self, selector: #selector(open), name: NSWindow.didBecomeKeyNotification, object: window)
+        }
+
+        /// Later the user can drag the window anywhere, and coming back to the app must not move it.
+        @objc private func open() {
+            guard !opened else { return }
+            opened = true
+            place()
+        }
+
+        @objc private func place() {
+            guard let window, let parent = window.sheetParent, let area = parent.screen?.visibleFrame,
+                  let bottom = SheetPlacement.windowBottom(parent.frame, titleHeight: parent.frame.height - parent.contentLayoutRect.height,
+                      sheetHeight: window.frame.height, in: area) else { return }
+            parent.setFrameOrigin(CGPoint(x: parent.frame.minX, y: bottom))
+        }
+    }
+}
+
 struct LoginItemDisplay {
     var state: MacLoginItemState
     var changing = false
