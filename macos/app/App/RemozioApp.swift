@@ -61,6 +61,7 @@ struct RemozioApp: App {
                     .onAppActivation { login.refresh() }
                 PresenceSettingsSection(display: presence.display, setMode: presence.setMode)
                     .task { presence.start() }
+                AllowedUsersSettingsSection()
                 PushRelaySettingsSection()
                 UninstallSettingsSection(flow: uninstall, terminate: applicationDelegate.terminateAfterUninstall)
             }
@@ -296,9 +297,12 @@ private struct AccountSetupSheet: View {
                         .foregroundStyle(.secondary)
                     if let progress = controls.progress {
                         VStack(alignment: .leading, spacing: 12) {
-                            Text("Commands may run as").font(.headline)
-                            Text(verbatim: TargetUserPicker.names(progress.allowedTargetUIDs, among: users))
-                                .textSelection(.enabled)
+                            // This is the choice from setup. Later, only Settings shows and changes the list.
+                            if controls.activation?.jobsRegistered != true {
+                                Text("Commands may run as").font(.headline)
+                                Text(verbatim: TargetUserPicker.names(progress.allowedTargetUIDs, among: users))
+                                    .textSelection(.enabled)
+                            }
                             Label("Command permissions saved", systemImage: "checkmark.circle")
                             Label(progress.keyPrepared ? "Authority key prepared" : "Authority key pending",
                                   systemImage: progress.keyPrepared ? "checkmark.circle" : "circle")

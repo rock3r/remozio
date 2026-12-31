@@ -326,3 +326,11 @@
 "A paired phone can approve commands from this Mac account. They run as the users below." = "A paired phone can approve commands from this Mac account. They run as the users below.";
 "Remozio will stop, end pending requests, and remove the app, its data, and its service accounts from this Mac. To use Remozio again, you must pair your phones again." = "Remozio will stop, end pending requests, and remove the app, its data, and its service accounts from this Mac. To use Remozio again, you must pair your phones again.";
 "user ID %@" = "user ID %@";
+"Allowed users" = "Allowed users";
+"The list changed in the meantime. Check it before you save again." = "The list changed in the meantime. Check it before you save again.";
+"A user that you added no longer exists on this Mac." = "A user that you added no longer exists on this Mac.";
+"Remozio is being updated or removed. Try again later." = "Remozio is being updated or removed. Try again later.";
+"Remozio could not save the list. Try again." = "Remozio could not save the list. Try again.";
+"Choose between 1 and 64 users." = "Choose between 1 and 64 users.";
+"Requests that wait to run as a user you remove are cancelled." = "Requests that wait to run as a user you remove are cancelled.";
+"Saving" = "Saving";

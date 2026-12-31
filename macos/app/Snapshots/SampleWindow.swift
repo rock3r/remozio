@@ -50,15 +50,20 @@ final class SampleDelegate: NSObject, NSApplicationDelegate {
 private struct SampleSettings: View {
     @Bindable var model: SampleModel
     @State private var showingRelay = false
+    @State private var users = SampleAllowedUsers.controls()
+    @State private var showingUsers = false
     var body: some View {
         Form {
             GeneralSettingsSection(showsMenuBarItem: $model.menuBar, login: model.login, setLogin: model.setLogin,
                 openLoginItems: model.allowLogin)
             PresenceSettingsSection(display: model.presence, setMode: model.setMode)
+            AllowedUsersSettingsRow(controls: users) { users.beginEditing(); showingUsers = true }
             PushRelaySettingsRow(display: model.relay) { showingRelay = true }
             Section { LabeledContent("Remove Remozio from this Mac") { Button("Uninstall…") {}.disabled(true) } }
         }
         .settingsWindow()
+        .task { await users.refresh() }
+        .sheet(isPresented: $showingUsers) { AllowedUsersSheet(controls: users) { showingUsers = false } }
         .sheet(isPresented: $showingRelay) {
             PushRelaySheet(display: model.relay, url: $model.relayAddress, send: model.sendRelay) { showingRelay = false }
         }

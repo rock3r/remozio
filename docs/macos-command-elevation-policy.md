@@ -41,8 +41,7 @@ Decoding arbitrary bytes does not establish installation provenance or grant exe
 
 ## Changing the allowed users after setup
 
-The app can read and change the list of target users on its authenticated connection to Root. Mac Settings does not use this yet.
-[Issue 1430](https://github.com/rock3r/remozio/issues/1430) adds the Settings row.
+The owner changes the list in Settings, under "Commands may run as". The app reads and changes it on its authenticated connection to Root.
 
 Reading needs no password. A change needs an administrator authorization. Root checks it before the change and again inside the history transaction.
 The app sends the list that it showed and the new list. Root answers with a status and the list that is in force:

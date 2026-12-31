@@ -57,11 +57,23 @@ struct RenderSetupPreview {
             ("access-waiting", .init(reply: SampleModel.relayReply(.ready, endpoint: address, token: true)), address),
             ("access-ready", .init(reply: SampleModel.relayReply(.ready, endpoint: address, token: true, allowsPhones: true)), address),
         ]
+        let list = SampleAllowedUsers.controls(), removing = SampleAllowedUsers.controls(), busy = SampleAllowedUsers.controls(answer: .busy)
+        let notSetUp = AllowedUsersControls(openChannel: { nil }, readUsers: { [] })
+        var prepared = false
+        Task {
+            for controls in [list, removing, busy, notSetUp] { await controls.refresh(); controls.beginEditing() }
+            removing.selection = [0]
+            busy.selection = [0, 501, 502]
+            _ = await busy.save()
+            prepared = true
+        }
+        while !prepared { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
         for dark in [false, true] {
             for (label, login, presence, relay) in windows {
                 try render("settings-" + label, dark: dark, output: output, app: app, Form {
                     GeneralSettingsSection(showsMenuBarItem: .constant(true), login: .init(state: login), setLogin: { _ in }, openLoginItems: {})
                     PresenceSettingsSection(display: presence, setMode: { _ in })
+                    AllowedUsersSettingsRow(controls: label == "not-set-up" ? notSetUp : list, open: {})
                     PushRelaySettingsRow(display: relay, open: {})
                     UninstallSettingsSection(terminate: { _ in })
                 }.settingsWindow())
@@ -75,6 +87,9 @@ struct RenderSetupPreview {
                 let expired = MacExpiredRePairControls(load: { [] }, discard: { _ in })
                 let sheet = PairedPhonesSheet(openChannel: { phones }, expiredRePairs: expired, rePairSheet: { _, _, _ in AnyView(EmptyView()) })
                 try render("phones-" + label, dark: dark, output: output, app: app, sheet)
+            }
+            for (label, controls) in [("ready", list), ("removing", removing), ("busy", busy)] {
+                try render("settings-users-" + label, dark: dark, output: output, app: app, AllowedUsersSheet(controls: controls, close: {}))
             }
             for (label, display, url) in sheets {
                 try render("settings-relay-" + label, dark: dark, output: output, app: app,
