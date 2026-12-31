@@ -65,7 +65,7 @@ def declarations(role):
         values.append(format_declaration('authority.update-scheduling-candidate', [1]))
         values.append({0: 'authority.update-admission-registration', 1: [1, 2], 2: [2], 3: {}})
         values.append({0: 'authority.machine-update-activation', 1: list(range(1, 9)), 2: list(range(5, 9)), 3: {}})
-        values.append(format_declaration('authority.machine-update-replacement', [1]))
+        values.append(format_declaration('authority.machine-update-replacement', [2]))
         values.append(format_declaration('authority.machine-update-completion-intent', [1]))
         values.append(format_declaration('authority.machine-update-policy-intent', [1]))
         values.append(format_declaration('authority.machine-update-completion-publication', [1, 2]))

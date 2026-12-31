@@ -12,7 +12,7 @@ enum UninstallDrainError: Error, Equatable {
 struct UninstallDrainRecord: Equatable, Sendable {
     static let formatName = "setup.registered-uninstall-drain"
     static let persistentVersion: UInt64 = 4
-    private static let legacyActivityVersion: UInt64 = 5
+    private static let legacyActivityVersion: UInt64 = 6
 
     enum Phase: UInt64, Sendable {
         case admissionClosed = 0, activityQuiesced = 1
@@ -32,7 +32,7 @@ struct UninstallDrainRecord: Equatable, Sendable {
 
     enum Boundary: Equatable, Sendable {
         case registered(UpdateAdmissionLockIdentity)
-        case legacyActivity(PreparationFileIdentity)
+        case legacyActivity(UpdateAdmissionLockIdentity)
 
         fileprivate var formatVersion: UInt64 {
             switch self {
@@ -41,18 +41,9 @@ struct UninstallDrainRecord: Equatable, Sendable {
             }
         }
 
-        fileprivate var canonicalIdentity: (volumeOrDevice: CBORValue, fileID: UInt64) {
+        fileprivate var identity: UpdateAdmissionLockIdentity {
             switch self {
-            case .registered(let identity):
-                (.bytes(identity.volumeBytes), identity.fileID)
-            case .legacyActivity(let identity): (.unsigned(UInt64(identity.device)), identity.inode)
-            }
-        }
-
-        fileprivate var isValid: Bool {
-            switch self {
-            case .registered(let identity): identity.isValid
-            case .legacyActivity(let identity): identity.inode > 0
+            case .registered(let identity), .legacyActivity(let identity): identity
             }
         }
     }
@@ -98,7 +89,7 @@ struct UninstallDrainRecord: Equatable, Sendable {
 
     private func validate() throws {
         guard macID.count == 16, installationID.count == 16, releaseDigest.count == 32,
-              previewDigest.count == 32, boundary.isValid,
+              previewDigest.count == 32, boundary.identity.isValid,
               initiatingOwner.uid > 0, initiatingOwner.uid < UInt32.max else { throw UninstallDrainError.invalidRecord }
     }
 
@@ -108,7 +99,7 @@ struct UninstallDrainRecord: Equatable, Sendable {
         try validate()
         return try DeterministicCBOR.encode(.map([0: .unsigned(boundary.formatVersion), 1: .unsigned(phase.rawValue),
             2: .bytes(macID), 3: .bytes(installationID), 4: .bytes(releaseDigest), 5: .bytes(previewDigest),
-            6: boundary.canonicalIdentity.volumeOrDevice, 7: .unsigned(boundary.canonicalIdentity.fileID),
+            6: .bytes(boundary.identity.volumeBytes), 7: .unsigned(boundary.identity.fileID),
             8: .unsigned(UInt64(initiatingOwner.uid)),
             9: .bytes(ServiceAccountPlan.bytes(initiatingOwner.directoryID))]), limits: Self.limits)
     } }
@@ -119,19 +110,16 @@ struct UninstallDrainRecord: Equatable, Sendable {
               version == persistentVersion || version == legacyActivityVersion,
               case .unsigned(let raw) = fields[1], let phase = Phase(rawValue: raw),
               case .bytes(let mac) = fields[2], case .bytes(let installation) = fields[3],
-              case .bytes(let release) = fields[4], case .bytes(let preview) = fields[5],
+              case .bytes(let release) = fields[4], case .bytes(let preview) = fields[5], case .bytes(let volume) = fields[6],
               case .unsigned(let fileID) = fields[7], case .unsigned(let rawUID) = fields[8],
               let uid = UInt32(exactly: rawUID), case .bytes(let ownerID) = fields[9], ownerID.count == 16 else {
             throw UninstallDrainError.invalidRecord
         }
         let directoryID = ownerID.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
-        let boundary: Boundary
-        if version == persistentVersion, case .bytes(let volume) = fields[6],
-           let identity = try? UpdateAdmissionLockIdentity(volumeBytes: volume, fileID: fileID) {
-            boundary = .registered(identity)
-        } else if version == legacyActivityVersion, case .unsigned(let rawDevice) = fields[6], let device = UInt32(exactly: rawDevice) {
-            boundary = .legacyActivity(.init(device: device, inode: fileID))
-        } else { throw UninstallDrainError.invalidRecord }
+        guard let identity = try? UpdateAdmissionLockIdentity(volumeBytes: volume, fileID: fileID) else {
+            throw UninstallDrainError.invalidRecord
+        }
+        let boundary: Boundary = version == persistentVersion ? .registered(identity) : .legacyActivity(identity)
         let record = Self(phase: phase, initiatingOwner: .init(uid: uid, directoryID: directoryID), macID: mac, installationID: installation, releaseDigest: release,
             previewDigest: preview, boundary: boundary)
         guard try record.bytes == bytes else { throw UninstallDrainError.invalidRecord }

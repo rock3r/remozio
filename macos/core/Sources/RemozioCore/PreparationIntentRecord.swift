@@ -4,6 +4,7 @@ import Foundation
 enum PreparationRecordError: Error, Equatable { case invalidRecord, corruptRecord }
 enum PreparationRecordPhase: UInt64, Codable, Sendable { case intent = 1, copyRecorded = 2, abandoned = 3 }
 
+/// A file as one running process sees it. The device number can change at a restart, so do not store this value.
 struct PreparationFileIdentity: Codable, Equatable, Sendable {
     let device: UInt32
     let inode: UInt64
@@ -14,15 +15,15 @@ struct PreparationIntentRecord: Codable, Equatable, Sendable {
     let id: UUID
     let revision: UUID
     let parent: String
-    let ancestry: [PreparationFileIdentity]
+    let ancestry: [UpdateAdmissionLockIdentity]
     let phase: PreparationRecordPhase
-    let copyIdentity: PreparationFileIdentity?
+    let copyIdentity: UpdateAdmissionLockIdentity?
     let copyDigest: Data?
     var bundleName: String { id.uuidString + ".app" }
     static let maximumBytes = 16_384
 
-    init(id: UUID, revision: UUID, parent: String, ancestry: [PreparationFileIdentity],
-         phase: PreparationRecordPhase, copyIdentity: PreparationFileIdentity? = nil, copyDigest: Data? = nil) throws {
+    init(id: UUID, revision: UUID, parent: String, ancestry: [UpdateAdmissionLockIdentity],
+         phase: PreparationRecordPhase, copyIdentity: UpdateAdmissionLockIdentity? = nil, copyDigest: Data? = nil) throws {
         self.id = id; self.revision = revision; self.parent = parent; self.ancestry = ancestry
         self.phase = phase; self.copyIdentity = copyIdentity; self.copyDigest = copyDigest
         try validate()
@@ -31,8 +32,8 @@ struct PreparationIntentRecord: Codable, Equatable, Sendable {
         let parts = parent.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
         guard parent.hasPrefix("/"), parent.utf8.count < Int(PATH_MAX), !parent.utf8.contains(0),
               !parts.isEmpty, parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && $0.utf8.count <= 255 }),
-              (1...64).contains(ancestry.count), ancestry.allSatisfy({ $0.inode > 0 }),
-              (copyIdentity == nil) == (copyDigest == nil), copyIdentity == nil || copyIdentity!.inode > 0,
+              (1...64).contains(ancestry.count), ancestry.allSatisfy(\.isValid),
+              (copyIdentity == nil) == (copyDigest == nil), copyIdentity?.isValid != false,
               copyDigest == nil || copyDigest!.count == 32 else { throw PreparationRecordError.invalidRecord }
         switch phase {
         case .intent: guard copyIdentity == nil else { throw PreparationRecordError.invalidRecord }

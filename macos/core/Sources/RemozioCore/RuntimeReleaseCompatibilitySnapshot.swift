@@ -258,17 +258,25 @@ struct RuntimeReleaseCompatibilitySnapshot: Sendable {
         return try .init(inputs: inputs, requirements: .init(formats: formats, requests: []))
     }
     /// Pins external public snapshots in addition to the machine SQLite rows. Digests contain no credential bytes.
+    /// Update records keep this digest across a restart, so it names the volume and never its device number.
     static func externalSourceDigest(sharedImport: SharedSetupImportCompatibilitySnapshot?) throws -> Data {
-        func identity(_ value: ProtectedStorageLease.DirectoryIdentity) -> CBORValue {
-            .array([.unsigned(UInt64(bitPattern: Int64(value.device))), .unsigned(UInt64(value.inode))])
-        }
-        func file(_ value: (ProtectedStorageLease.DirectoryIdentity, Data)?) -> CBORValue {
-            value.map { .array([identity($0.0), .bytes($0.1)]) } ?? .null
-        }
         let imported: CBORValue
         if let snapshot = sharedImport {
-            let records = snapshot.records.map { record in
-                CBORValue.map([0: .bytes(record.accountID), 1: .bytes(record.operationID), 2: .bytes(record.revision),
+            guard let folder = snapshot.directories.last, let volume = snapshot.storedDirectories.last,
+                  volume.fileID == UInt64(folder.inode) else { throw JournalLeaseError.identityChanged }
+            func stored(_ value: UpdateAdmissionLockIdentity) -> CBORValue {
+                .array([.bytes(value.volumeBytes), .unsigned(value.fileID)])
+            }
+            // Every file is directly in the import folder, so the volume of that folder names it.
+            func identity(_ value: ProtectedStorageLease.DirectoryIdentity) throws -> CBORValue {
+                guard value.device == folder.device else { throw JournalLeaseError.identityChanged }
+                return .array([.bytes(volume.volumeBytes), .unsigned(UInt64(value.inode))])
+            }
+            func file(_ value: (ProtectedStorageLease.DirectoryIdentity, Data)?) throws -> CBORValue {
+                try value.map { try .array([identity($0.0), .bytes($0.1)]) } ?? .null
+            }
+            let records = try snapshot.records.map { record in
+                try CBORValue.map([0: .bytes(record.accountID), 1: .bytes(record.operationID), 2: .bytes(record.revision),
                     3: .unsigned(record.phase), 4: .bytes(record.digest), 5: .unsigned(record.portableVersion),
                     6: .unsigned(record.settingsVersion), 7: file(record.relay.map { ($0.identity, $0.digest) }),
                     8: file(record.relayProvisioning.map { ($0.identity, $0.digest) }),
@@ -276,13 +284,13 @@ struct RuntimeReleaseCompatibilitySnapshot: Sendable {
                     10: file(record.dnsRecord.map { ($0.identity, $0.digest) }),
                     11: file(record.runCredential.map { ($0.identity, $0.digest) })])
             }
-            imported = .map([0: .array(snapshot.directories.map(identity)), 1: identity(snapshot.database),
+            imported = try .map([0: .array(snapshot.storedDirectories.map(stored)), 1: identity(snapshot.database),
                 2: identity(snapshot.writer), 3: .array(records)])
         } else { imported = .null }
         // Schema 19 has no separate retained-setup provisioning store.
         let bytes = try DeterministicCBOR.encode(.map([0: imported, 1: .array([])]),
             limits: .init(maxBytes: 262144, maxDepth: 6, maxItems: 16384))
-        return MachineUpdateActivationRecord.digest(Data("Remozio/MachineEpochExternalSource/v1\0".utf8) + bytes)
+        return MachineUpdateActivationRecord.digest(Data("Remozio/MachineEpochExternalSource/v2\0".utf8) + bytes)
     }
     func requireCurrent(machine: PreparationIntentStore) throws {
         guard try machine.retainedRuntimeCompatibilityInputs() == inputs else { throw RuntimeActivationError.changedScope }

@@ -138,7 +138,8 @@ final class SharedSetupImportJournal {
                     runCredential: SharedSetupRelayRunReferenceStorage.snapshot(expected: intent, plan: plan, created: tunnel,
                         directory: relayDirectory, owner: owner))
             }
-            let result = try SharedSetupImportCompatibilitySnapshot(directories: lease.directoryIdentities(), database: lease.fileIdentity(name: "setup-import.sqlite"),
+            let result = try SharedSetupImportCompatibilitySnapshot(directories: lease.directoryIdentities(),
+                storedDirectories: lease.storedDirectoryIdentities(), database: lease.fileIdentity(name: "setup-import.sqlite"),
                 writer: lease.fileIdentity(name: "writer.lock"), records: records)
         try validateLease(); try relayDirectory.validate()
         guard try self.records() == intents else { throw SharedSetupImportError.staleRevision }

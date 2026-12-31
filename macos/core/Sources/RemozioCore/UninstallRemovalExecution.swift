@@ -27,6 +27,7 @@ struct UninstallRemovalExecution {
         willStage(.effectIntent)
         try journal.retainIntent(for: plan, at: index, verify: verify)
         try verify()
+        try repeatEffectsUndoneByRestart(plan, before: position)
         willStage(.effectInspect)
         if try inspect(effect, position.hasIntent) == .exact {
             willStage(.effectPerform)
@@ -44,5 +45,29 @@ struct UninstallRemovalExecution {
         willStage(.effectCompletion)
         try journal.retainCompletion(for: plan, at: index, verify: verify)
         return .advanced(index)
+    }
+
+    /// At startup macOS loads every job whose plist still exists, which can also create the user domain of its account.
+    /// A Mac that restarts during the uninstall therefore undoes these completed effects. Repeat them before any later
+    /// effect. A retry can find the job already stopped, so each target is looked at on its own.
+    private func repeatEffectsUndoneByRestart(_ plan: UninstallRemovalPlan, before position: UninstallRemovalJournal.Position) throws {
+        for effect in plan.effects[..<position.next] {
+            switch effect {
+            case .stopJob:
+                guard try inspect(effect, true) == .exact else { continue }
+            case .retireDomain(let account):
+                // Without the user, macOS cannot start anything in this domain, and the domain cannot be retired.
+                // Only a deletion that was already started can have left an incomplete user record.
+                guard let deletion = plan.effects.firstIndex(of: .deleteUser(account)), deletion >= position.next,
+                      try inspect(effect, true) == .exact,
+                      try inspect(.deleteUser(account), deletion == position.next && position.hasIntent) == .exact else { continue }
+            default: continue
+            }
+            try verify()
+            try requirePermission()
+            try perform(effect, true)
+            try verify()
+            guard try inspect(effect, true) == .absent else { throw Failure.effectNotVerified }
+        }
     }
 }

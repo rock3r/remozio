@@ -124,10 +124,10 @@ final class ProtectedReleaseTreeInspectionTests: XCTestCase {
         let preview = UninstallPreview(macID: Data(repeating: 1, count: 16),
             installationID: Data(repeating: 2, count: 16), inventoryRevision: Data(repeating: revision, count: 16),
             releaseDigest: Data(repeating: 4, count: 32), bundlePath: MachineBootstrap.bundlePath,
-            bundleIdentity: .init(.init(device: 1, inode: 20)), protectedRootPath: "/synthetic/remozio",
+            bundleIdentity: .init(testVolume: 1, fileID: 20), protectedRootPath: "/synthetic/remozio",
             applicationEntryIdentity: nil, accounts: [], dedicatedAccounts: [], recordedJobs: [])
         let drain = try UninstallDrainRecord(phase: .activityQuiesced, preview: preview,
-            boundary: .legacyActivity(.init(device: 1, inode: 2)), initiatingOwner: caller.owner)
+            boundary: .legacyActivity(.init(testVolume: 1, fileID: 2)), initiatingOwner: caller.owner)
         return .init(session: session, caller: caller, plan: try UninstallRemovalPlan(drain: drain, preview: preview))
     }
 

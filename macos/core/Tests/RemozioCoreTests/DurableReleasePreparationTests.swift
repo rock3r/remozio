@@ -48,20 +48,20 @@ final class DurableReleasePreparationTests: XCTestCase {
     }
     private func recordedCopy(_ store: PreparationIntentStore, _ destination: ReleaseDestinationLease,
                               signature: SignedReleaseEvidence) throws -> PreparationIntentRecord {
-        let intent = try store.begin(parent: destination.path, ancestry: destination.preparationAncestry())
+        let intent = try store.begin(parent: destination.path, ancestry: destination.storedAncestry())
         let copy = URL(fileURLWithPath: destination.path).appendingPathComponent(intent.bundleName)
         try FileManager.default.createDirectory(at: copy, withIntermediateDirectories: false)
         XCTAssertEqual(chmod(copy.path, 0o755), 0)
         let file = copy.appendingPathComponent("file")
         try Data("data".utf8).write(to: file); XCTAssertEqual(chmod(file.path, 0o644), 0)
         return try store.recordCopy(id: intent.id, expectedRevision: intent.revision,
-            identity: destination.preparationCopyIdentity(name: intent.bundleName), digest: DurableReleasePreparation.digest(signature))
+            identity: destination.storedCopyIdentity(name: intent.bundleName), digest: DurableReleasePreparation.digest(signature))
     }
     func testIntentSurvivesReopenWithoutBecomingCopyEvidence() throws {
         try fixture { f in
             let first = try f.store(initialize: true), destination = try f.destination()
             defer { destination.close() }
-            let intent = try first.begin(parent: destination.path, ancestry: destination.preparationAncestry())
+            let intent = try first.begin(parent: destination.path, ancestry: destination.storedAncestry())
             try first.close()
             let second = try f.store(); defer { try? second.close() }
             XCTAssertEqual(try second.records(), [intent])
@@ -142,13 +142,13 @@ final class DurableReleasePreparationTests: XCTestCase {
         try fixture { f in
             let store = try f.store(initialize: true), destination = try f.destination()
             defer { try? store.close(); destination.close() }
-            let intent = try store.begin(parent: destination.path, ancestry: destination.preparationAncestry())
+            let intent = try store.begin(parent: destination.path, ancestry: destination.storedAncestry())
             let abandoned = try store.abandon(id: intent.id, expectedRevision: intent.revision)
             XCTAssertThrowsError(try store.abandon(id: intent.id, expectedRevision: intent.revision)) {
                 XCTAssertEqual($0 as? PreparationStoreError, .staleRevision)
             }
             XCTAssertThrowsError(try store.recordCopy(id: abandoned.id, expectedRevision: abandoned.revision,
-                identity: .init(device: 1, inode: 2), digest: Data(repeating: 1, count: 32))) {
+                identity: .init(testVolume: 1, fileID: 2), digest: Data(repeating: 1, count: 32))) {
                 XCTAssertEqual($0 as? PreparationStoreError, .invalidTransition)
             }
             XCTAssertEqual(try store.records(), [abandoned])
@@ -157,7 +157,7 @@ final class DurableReleasePreparationTests: XCTestCase {
     func testWrongMacAndReinitializationRejectWithoutErasingState() throws {
         try fixture { f in
             let first = try f.store(initialize: true), destination = try f.destination(); defer { destination.close() }
-            let intent = try first.begin(parent: destination.path, ancestry: destination.preparationAncestry())
+            let intent = try first.begin(parent: destination.path, ancestry: destination.storedAncestry())
             try first.close()
             XCTAssertThrowsError(try f.store(macID: Data(repeating: 2, count: 16))) { XCTAssertEqual($0 as? PreparationStoreError, .wrongMac) }
             XCTAssertThrowsError(try f.store(initialize: true)) { XCTAssertEqual($0 as? PreparationStoreError, .incompatibleStore) }
@@ -168,11 +168,11 @@ final class DurableReleasePreparationTests: XCTestCase {
     func testReducedCapacityPreservesExistingRecords() throws {
         try fixture { f in
             let first = try f.store(initialize: true), destination = try f.destination(); defer { destination.close() }
-            for _ in 0..<2 { _ = try first.begin(parent: destination.path, ancestry: destination.preparationAncestry()) }
+            for _ in 0..<2 { _ = try first.begin(parent: destination.path, ancestry: destination.storedAncestry()) }
             try first.close()
             let second = try f.store(maximum: 1); defer { try? second.close() }
             XCTAssertEqual(try second.records().count, 2)
-            XCTAssertThrowsError(try second.begin(parent: destination.path, ancestry: destination.preparationAncestry())) {
+            XCTAssertThrowsError(try second.begin(parent: destination.path, ancestry: destination.storedAncestry())) {
                 XCTAssertEqual($0 as? PreparationStoreError, .capacity)
             }
         }
@@ -202,7 +202,7 @@ final class DurableReleasePreparationTests: XCTestCase {
 
     func testCodecRejectsUnknownFieldsAndOversizedRecords() throws {
         let record = try PreparationIntentRecord(id: UUID(), revision: UUID(), parent: "/Fixture/Release",
-            ancestry: [.init(device: 1, inode: 2)], phase: .intent)
+            ancestry: [.init(testVolume: 1, fileID: 2)], phase: .intent)
         XCTAssertEqual(try PreparationIntentRecord.decode(record.encoded), record)
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: record.encoded) as? [String: Any])
         object["unknown"] = 1
@@ -213,11 +213,49 @@ final class DurableReleasePreparationTests: XCTestCase {
             }
         }
     }
+    func testRecordNamesTheVolumeAndFileAndRefusesADeviceNumber() throws {
+        try fixture { f in
+            let store = try f.store(initialize: true), destination = try f.destination()
+            defer { try? store.close(); destination.close() }
+            let record = try recordedCopy(store, destination, signature: signature())
+            let stored = try XCTUnwrap(JSONSerialization.jsonObject(with: record.encoded) as? [String: Any])
+            XCTAssertEqual(Set(try XCTUnwrap(stored["copyIdentity"] as? [String: Any]).keys), ["volumeUUID", "fileID"])
+            for folder in try XCTUnwrap(stored["ancestry"] as? [[String: Any]]) {
+                XCTAssertEqual(Set(folder.keys), ["volumeUUID", "fileID"])
+            }
+            let old: [String: Any] = ["device": 1, "inode": 9]
+            for (key, value) in [("copyIdentity", old as Any), ("ancestry", [old])] {
+                var changed = stored; changed[key] = value
+                let bytes = try JSONSerialization.data(withJSONObject: changed, options: [.sortedKeys, .withoutEscapingSlashes])
+                XCTAssertThrowsError(try PreparationIntentRecord.decode(bytes), key)
+            }
+        }
+    }
+    func testStoredCopyIdentityFollowsTheBundleAndRefusesALinkOrFile() throws {
+        try fixture { f in
+            let store = try f.store(initialize: true), destination = try f.destination()
+            defer { try? store.close(); destination.close() }
+            let record = try recordedCopy(store, destination, signature: signature())
+            let parent = URL(fileURLWithPath: destination.path), copy = parent.appendingPathComponent(record.bundleName)
+            let moved = parent.appendingPathComponent("Moved.app")
+            try FileManager.default.moveItem(at: copy, to: moved)
+            XCTAssertEqual(try destination.storedCopyIdentity(name: "Moved.app"), record.copyIdentity)
+            XCTAssertThrowsError(try destination.storedCopyIdentity(name: record.bundleName)) {
+                XCTAssertEqual($0 as? JournalLeaseError, .system(ENOENT))
+            }
+            try FileManager.default.createSymbolicLink(at: copy, withDestinationURL: moved)
+            XCTAssertThrowsError(try destination.storedCopyIdentity(name: record.bundleName))
+            try FileManager.default.removeItem(at: copy)
+            try FileManager.default.createDirectory(at: copy, withIntermediateDirectories: false)
+            XCTAssertEqual(chmod(copy.path, 0o755), 0)
+            XCTAssertNotEqual(try destination.storedCopyIdentity(name: record.bundleName), record.copyIdentity)
+        }
+    }
     func testInvalidTargetRollsBackWithoutRetiringHealthyStore() throws {
         try fixture { f in
             let store = try f.store(initialize: true); defer { try? store.close() }
             for path in ["relative", "/Fixture/../Release", "/Fixture//Release", "/Fixture/Release/"] {
-                XCTAssertThrowsError(try store.begin(parent: path, ancestry: [.init(device: 1, inode: 2)])) {
+                XCTAssertThrowsError(try store.begin(parent: path, ancestry: [.init(testVolume: 1, fileID: 2)])) {
                     XCTAssertEqual($0 as? PreparationRecordError, .invalidRecord)
                 }
                 XCTAssertTrue(try store.records().isEmpty)
@@ -246,7 +284,7 @@ final class DurableReleasePreparationTests: XCTestCase {
     func testCorruptStoredRecordPermanentlyRetiresConnection() throws {
         try fixture { f in
             let first = try f.store(initialize: true), destination = try f.destination(); defer { destination.close() }
-            _ = try first.begin(parent: destination.path, ancestry: destination.preparationAncestry())
+            _ = try first.begin(parent: destination.path, ancestry: destination.storedAncestry())
             try first.close()
             var database: OpaquePointer?
             XCTAssertEqual(sqlite3_open_v2(f.root.appendingPathComponent("State/installation.sqlite").path, &database,
@@ -264,7 +302,7 @@ final class DurableReleasePreparationTests: XCTestCase {
         try fixture { f in
             let store = try f.store(initialize: true), destination = try f.destination()
             defer { try? store.close(); destination.close() }
-            _ = try store.begin(parent: destination.path, ancestry: destination.preparationAncestry())
+            _ = try store.begin(parent: destination.path, ancestry: destination.storedAncestry())
             var database: OpaquePointer?
             XCTAssertEqual(sqlite3_open_v2(f.root.appendingPathComponent("State/installation.sqlite").path, &database,
                 SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, nil), SQLITE_OK)
@@ -313,7 +351,7 @@ final class DurableReleasePreparationTests: XCTestCase {
             }
             try DurableReleasePreparation.reconcileAbandonedInLease(destination: destination, store: store)
             XCTAssertTrue(try store.records().isEmpty)
-            XCTAssertNoThrow(try store.begin(parent: destination.path, ancestry: destination.preparationAncestry()))
+            XCTAssertNoThrow(try store.begin(parent: destination.path, ancestry: destination.storedAncestry()))
         }
     }
     func testReconciliationRetainsAbandonedRecordAndExistingCopy() throws {
@@ -327,13 +365,20 @@ final class DurableReleasePreparationTests: XCTestCase {
             XCTAssertTrue(try destination.preparationCopyExists(name: record.bundleName))
         }
     }
+    func testStoredAncestryLeavesOutTheRootFolder() throws {
+        let destination = try ReleaseDestinationLease.readForServiceRegistration(path: "/usr/bin")
+        defer { destination.close() }
+        let held = try destination.preparationAncestry(), stored = try destination.storedAncestry()
+        XCTAssertEqual(held.count, 3)
+        XCTAssertEqual(stored.map(\.fileID), held.dropFirst().map { UInt64($0.inode) })
+    }
     func testReconciliationRetainsMismatchedAncestryAndTarget() throws {
         try fixture { f in
             let store = try f.store(initialize: true), destination = try f.destination()
             defer { try? store.close(); destination.close() }
-            let original = try destination.preparationAncestry()
+            let original = try destination.storedAncestry()
             var changed = original
-            changed[changed.count - 1] = .init(device: original.last!.device, inode: UInt64.max)
+            changed[changed.count - 1] = .init(volumeUUID: try XCTUnwrap(original.last?.volumeUUID), fileID: UInt64.max)
             let first = try store.begin(parent: destination.path, ancestry: changed)
             _ = try store.abandon(id: first.id, expectedRevision: first.revision)
             let second = try store.begin(parent: destination.path + "-other", ancestry: original)
@@ -347,7 +392,7 @@ final class DurableReleasePreparationTests: XCTestCase {
         try fixture { f in
             let store = try f.store(initialize: true), destination = try f.destination()
             defer { try? store.close(); destination.close() }
-            let record = try store.begin(parent: destination.path, ancestry: destination.preparationAncestry())
+            let record = try store.begin(parent: destination.path, ancestry: destination.storedAncestry())
             XCTAssertThrowsError(try store.forgetAbsentAbandoned(id: record.id, expectedRevision: record.revision)) {
                 XCTAssertEqual($0 as? PreparationStoreError, .invalidTransition)
             }
@@ -431,7 +476,7 @@ final class DurableReleasePreparationTests: XCTestCase {
             XCTAssertThrowsError(try schedulingCandidate(store, destination, record, schedulingSignature()))
         }
         try schedulingFixture { _, store, destination, _, signed, _ in
-            let intent = try store.begin(parent: destination.path, ancestry: destination.preparationAncestry())
+            let intent = try store.begin(parent: destination.path, ancestry: destination.storedAncestry())
             XCTAssertThrowsError(try schedulingCandidate(store, destination, intent, signed)) {
                 XCTAssertEqual($0 as? UpdateSchedulingPreparedReleaseError, .changedPreparation)
             }

@@ -213,11 +213,11 @@ struct UninstallFinalizerHandoff {
         let bundle = URL(fileURLWithPath: MachineBootstrap.bundlePath)
         let appParent = try ReleaseDestinationLease.acquire(path: bundle.deletingLastPathComponent().path)
         defer { appParent.close() }
-        guard try UninstallPreview.FileIdentity(appParent.preparationCopyIdentity(name: bundle.lastPathComponent)) == plan.preview.bundleIdentity else {
+        guard try appParent.storedCopyIdentity(name: bundle.lastPathComponent) == plan.preview.bundleIdentity else {
             throw UninstallDrainError.wrongInstallation
         }
         try appParent.validate()
-        return try .init(parent.preparationCopyIdentity(name: directory.lastPathComponent))
+        return try parent.storedCopyIdentity(name: directory.lastPathComponent)
     }
 
     private static func requireSetupRegistered() throws {

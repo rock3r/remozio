@@ -292,7 +292,7 @@ class ReleaseManifestBuildTests(unittest.TestCase):
         for role, *_ in MANIFEST.COMPONENTS:
             by_name = {value[0]: value for value in MANIFEST.declarations(role)}
             if role in (2, 8):
-                self.assertEqual(by_name[name], {0: name, 1: [1], 2: [1], 3: {}})
+                self.assertEqual(by_name[name], {0: name, 1: [2], 2: [2], 3: {}})
             else:
                 self.assertNotIn(name, by_name)
 

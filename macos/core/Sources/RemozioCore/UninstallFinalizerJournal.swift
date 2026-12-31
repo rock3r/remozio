@@ -12,25 +12,26 @@ struct UninstallFinalizerBinding: Equatable, Sendable {
     private static let limits = try! CBORLimits(maxBytes: 128, maxDepth: 1, maxItems: 13)
 
     var bytes: Data { get throws {
-        guard planDigest.count == 32, protectedRoot.inode > 0, daemonPID > 1 else { throw UninstallDrainError.invalidRecord }
+        guard planDigest.count == 32, protectedRoot.isValid, daemonPID > 1 else { throw UninstallDrainError.invalidRecord }
         var uuid = attempt.uuid
-        return try DeterministicCBOR.encode(.map([0: .unsigned(1),
+        return try DeterministicCBOR.encode(.map([0: .unsigned(2),
             1: .bytes(withUnsafeBytes(of: &uuid) { Data($0) }), 2: .bytes(planDigest),
-            3: .unsigned(UInt64(protectedRoot.device)), 4: .unsigned(protectedRoot.inode),
+            3: .bytes(protectedRoot.volumeBytes), 4: .unsigned(protectedRoot.fileID),
             5: .unsigned(UInt64(daemonPID))]), limits: Self.limits)
     } }
 
     static func decode(_ bytes: Data) throws -> Self {
         guard case .map(let fields) = try DeterministicCBOR.decode(bytes, limits: limits),
-              Set(fields.keys) == Set(UInt64(0)...5), fields[0] == .unsigned(1),
+              Set(fields.keys) == Set(UInt64(0)...5), fields[0] == .unsigned(2),
               case .bytes(let uuid) = fields[1], uuid.count == 16,
-              case .bytes(let digest) = fields[2], case .unsigned(let rawDevice) = fields[3],
-              let device = UInt32(exactly: rawDevice), case .unsigned(let inode) = fields[4],
+              case .bytes(let digest) = fields[2], case .bytes(let volume) = fields[3],
+              case .unsigned(let fileID) = fields[4],
+              let root = try? UpdateAdmissionLockIdentity(volumeBytes: volume, fileID: fileID),
               case .unsigned(let pid) = fields[5], let daemon = pid_t(exactly: pid) else {
             throw UninstallDrainError.invalidRecord
         }
         let value = Self(attempt: UUID(uuid: uuid.withUnsafeBytes { $0.loadUnaligned(as: uuid_t.self) }),
-            planDigest: digest, protectedRoot: .init(.init(device: device, inode: inode)), daemonPID: daemon)
+            planDigest: digest, protectedRoot: root, daemonPID: daemon)
         guard try value.bytes == bytes else { throw UninstallDrainError.invalidRecord }
         return value
     }
