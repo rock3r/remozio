@@ -13,7 +13,7 @@ final class UninstallDrainTests: XCTestCase {
     private func preview(revision: UInt8 = 3, inode: UInt64 = 20) -> UninstallPreview {
         .init(macID: Data(repeating: 1, count: 16), installationID: Data(repeating: 2, count: 16),
             inventoryRevision: Data(repeating: revision, count: 16), releaseDigest: Data(repeating: 4, count: 32),
-            bundlePath: MachineBootstrap.bundlePath, bundleIdentity: .init(.init(device: 1, inode: inode)),
+            bundlePath: MachineBootstrap.bundlePath, bundleIdentity: .init(testVolume: 1, fileID: inode),
             protectedRootPath: "/synthetic/remozio", applicationEntryIdentity: nil, accounts: [], dedicatedAccounts: [],
             recordedJobs: [])
     }
@@ -39,15 +39,15 @@ final class UninstallDrainTests: XCTestCase {
         token.close()
     }
 
-    func testMissingFullDiskAccessRefusesOfferWithoutCapturingPreview() throws {
+    func testMissingFullDiskAccessRefusesPreflightWithoutCapturingPreview() throws {
         for failure in [UninstallRemovalPermission.fullDiskAccessDenied, .fullDiskAccessIndeterminate, .fullDiskAccessProbeUnavailable] {
-            let f = try UpdateAdmissionTestFixture(), peer = caller()
+            let f = try UpdateAdmissionTestFixture()
             let host = try UninstallDrainCoordinator.openOwned(anchor: f.activity.root.path, relativeDirectory: "Machine",
                 expected: f.identity, requireRemovalPermission: { throw failure }, capture: {
                     XCTFail("Captured an uninstall preview for a removal offer without Full Disk Access")
                     return self.preview()
                 })
-            XCTAssertThrowsError(try host.offerOwned(observe: { peer })) {
+            XCTAssertThrowsError(try host.statusOwned()) {
                 XCTAssertEqual($0 as? UninstallRemovalPermission, failure)
             }
             try requireAdmissionOpen(f)
@@ -62,9 +62,9 @@ final class UninstallDrainTests: XCTestCase {
             expected: f.identity, requireRemovalPermission: {
                 if !granted { throw UninstallRemovalPermission.fullDiskAccessDenied }
             }, capture: { self.preview() })
-        let offer = try host.offerOwned(observe: { peer })
+
         granted = false
-        XCTAssertThrowsError(try host.beginOwned(offer.request, offer: offer) { XCTFail("Imported authorization after revocation") }) {
+        XCTAssertThrowsError(try host.beginOwned(observe: { peer }) { XCTFail("Imported authorization after revocation") }) {
             XCTAssertEqual($0 as? UninstallRemovalPermission, .fullDiskAccessDenied)
         }
         try requireAdmissionOpen(f)
@@ -78,8 +78,8 @@ final class UninstallDrainTests: XCTestCase {
             expected: f.identity, requireRemovalPermission: {
                 if !granted { throw UninstallRemovalPermission.fullDiskAccessDenied }
             }, capture: { self.preview() })
-        let offer = try host.offerOwned(observe: { peer })
-        XCTAssertThrowsError(try host.beginOwned(offer.request, offer: offer) { granted = false }) {
+
+        XCTAssertThrowsError(try host.beginOwned(observe: { peer }) { granted = false }) {
             XCTAssertEqual($0 as? UninstallRemovalPermission, .fullDiskAccessDenied)
         }
         try requireAdmissionOpen(f)
@@ -106,90 +106,200 @@ final class UninstallDrainTests: XCTestCase {
         XCTAssertNotEqual(digest, try UninstallDrainRecord.digest(preview(inode: 99)))
     }
 
-    func testOfferReplyShowsTheServerPreviewBoundToTheEchoedRequest() throws {
-        let scope = preview()
-        let request = UninstallDrainRequest(offerID: UUID(), previewDigest: try UninstallDrainRecord.digest(scope))
-        let offer = try SetupUninstallWire.decodeOffer(SetupUninstallWire.offer(request: request, preview: scope))
-        XCTAssertEqual(offer.request, request)
-        XCTAssertEqual(offer.preview.bundlePath, scope.bundlePath)
-        XCTAssertEqual(offer.preview.protectedRootPath, scope.protectedRootPath)
-        XCTAssertEqual(offer.preview.receiptIdentifiers, scope.receiptIdentifiers)
-        XCTAssertNil(offer.preview.installedShortcutPath)
-    }
-
-    func testStalePreviewRefusesBeforeAdministratorImport() throws {
-        let f = try UpdateAdmissionTestFixture(), original = preview()
-        var installed = original
-        let host = try coordinator(f) { installed }, peer = caller()
-        let offer = try host.offerOwned(observe: { peer })
-        installed = preview(revision: 10)
-        XCTAssertThrowsError(try host.beginOwned(offer.request, offer: offer) { XCTFail("Imported stale consent") }) {
-            XCTAssertEqual($0 as? UninstallDrainError, .stalePreview)
-        }
-        try requireAdmissionOpen(f)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: recordPath(f, .admissionClosed).path))
-    }
-
-    func testOfferRejectsAnotherAuditSessionConnectionAndConsoleUser() throws {
+    func testBeginRejectsAChangedCallerAfterAuthorization() throws {
         let f = try UpdateAdmissionTestFixture(), host = try coordinator(f) { self.preview() }
         let peer = caller()
         let mismatches = [caller(session: 10, incarnation: peer.incarnation), caller(), caller(incarnation: peer.incarnation, consoleUID: nil)]
         for changed in mismatches {
             var current = peer
-            let offer = try host.offerOwned(observe: { current })
-            current = changed
-            XCTAssertThrowsError(try host.beginOwned(offer.request, offer: offer) { XCTFail("Imported consent from another scope") }) {
+            XCTAssertThrowsError(try host.beginOwned(observe: { current }) { current = changed }) {
                 XCTAssertEqual($0 as? UninstallDrainError, .wrongPeer)
             }
         }
         try requireAdmissionOpen(f)
     }
 
-    func testExpiredOrMismatchedOfferCannotStartDrain() throws {
+    func testDeniedAuthorizationLeavesAdmissionOpenAndCannotBeReused() throws {
         let f = try UpdateAdmissionTestFixture(), host = try coordinator(f) { self.preview() }, peer = caller()
-        var now = ContinuousClock.now
-        let offer = try host.offerOwned(observe: { peer }, now: { now })
-        let wrong = UninstallDrainRequest(offerID: offer.request.offerID, previewDigest: Data(repeating: 0, count: 32))
-        XCTAssertThrowsError(try host.beginOwned(wrong, offer: offer) { XCTFail("Imported the wrong preview") }) {
-            XCTAssertEqual($0 as? UninstallDrainError, .invalidOffer)
-        }
-        now = now + .seconds(120)
-        XCTAssertThrowsError(try host.beginOwned(offer.request, offer: offer) { XCTFail("Imported an expired offer") }) {
-            XCTAssertEqual($0 as? UninstallDrainError, .offerExpired)
-        }
-        try requireAdmissionOpen(f)
-    }
-
-    func testDeniedOfferIsConsumedAndLeavesAdmissionOpen() throws {
-        let f = try UpdateAdmissionTestFixture(), host = try coordinator(f) { self.preview() }, peer = caller()
-        let offer = try host.offerOwned(observe: { peer })
-        XCTAssertThrowsError(try host.beginOwned(offer.request, offer: offer) { throw Fault.denied }) {
+        XCTAssertThrowsError(try host.beginOwned(observe: { peer }) { throw Fault.denied }) {
             XCTAssertEqual($0 as? Fault, .denied)
         }
-        XCTAssertThrowsError(try host.beginOwned(offer.request, offer: offer) { XCTFail("Replayed an offer") }) {
-            XCTAssertEqual($0 as? UninstallDrainError, .invalidOffer)
-        }
         try requireAdmissionOpen(f)
+        let session = try host.beginOwned(observe: { peer }) {}
+        defer { session.close() }
+        XCTAssertThrowsError(try host.beginOwned(observe: { peer }) { XCTFail("Asked for duplicate authorization") }) {
+            XCTAssertEqual($0 as? UninstallDrainError, .alreadyStarted)
+        }
     }
 
-    func testPreviewChangingDuringAdministratorImportLeavesNoJournal() throws {
+    func testOnlyTheCurrentScopeAfterAuthorizationEntersTheJournal() throws {
         let f = try UpdateAdmissionTestFixture()
         var installed = preview()
         let host = try coordinator(f) { installed }, peer = caller()
-        let offer = try host.offerOwned(observe: { peer })
-        XCTAssertThrowsError(try host.beginOwned(offer.request, offer: offer) { installed = self.preview(inode: 99) }) {
-            XCTAssertEqual($0 as? UninstallDrainError, .stalePreview)
-        }
+        let session = try host.beginOwned(observe: { peer }) { installed = self.preview(inode: 99) }
+        defer { session.close() }
+        let record = try UninstallDrainRecord.decode(Data(contentsOf: recordPath(f, .admissionClosed)))
+        XCTAssertEqual(record.previewDigest, try UninstallDrainRecord.digest(installed))
+    }
+
+    func testTimedOutDrainReopensWithoutRemovingActiveWork() throws {
+        let f = try UpdateAdmissionTestFixture(), host = try coordinator(f) { self.preview() }, peer = caller()
+        let work = try f.activity.open().acquireShared()
+        defer { work.close() }
+        let session = try host.beginOwned(observe: { peer }) {}
+        XCTAssertEqual(try session.poll(), .waitingForActivity)
+        try session.abortBeforeRemoval()
+        try work.validate()
         try requireAdmissionOpen(f)
         XCTAssertFalse(FileManager.default.fileExists(atPath: recordPath(f, .admissionClosed).path))
+    }
+
+    func testWaitingDrainPollsReuseTheSignedReleaseFromBegin() throws {
+        // The capture stands in for previewUninstall: it checks the signature only when the reuse lookup misses.
+        let reuse = PackageBootstrap.SignedReleaseReuse(now: { 0 })
+        let app = try ReleaseComponent(role: .app, identifier: "dev.remozio.app", generation: 1,
+            relativePath: "Contents/MacOS/App", codeDirectoryHash: nil, build: "1", teamID: "ABCDEFGHIJ", formats: [])
+        let release = try SignedReleaseEvidence(manifest: .init(release: "0.1.0", build: "1", components: [app], dependencies: []),
+            codeDirectoryHashes: [.app: Data(repeating: 7, count: 20)])
+        let bundle = PreparationFileIdentity(device: 1, inode: 20)
+        var tree = ReleaseCopyCounts()
+        tree.entries = 4; tree.files = 3
+        var fullChecks = 0
+        var publishingQuiescence = false
+        var checksBeforeFenceLock: [Bool] = []
+        var appendChecks: [Bool] = []
+        var stagedAppendChecks: [Bool] = []
+        var checksWithSharedEvidence: [Bool] = []
+        let f = try UpdateAdmissionTestFixture(), peer = caller()
+        let directory = try ProtectedSetupDirectory(anchor: f.activity.root.path, relativePath: "Machine",
+            owner: getuid(), createIfMissing: false)
+        defer { directory.close() }
+        let host = try UninstallDrainCoordinator.openOwned(anchor: f.activity.root.path, relativeDirectory: "Machine",
+            expected: f.identity, releaseReuse: reuse, captureWithReuse: { offered in
+                let needsFullCheck = offered?.evidence(bundle: bundle, tree: .counts(tree)) == nil
+                if needsFullCheck {
+                    fullChecks += 1
+                    offered?.store(release, bundle: bundle, tree: .counts(tree))
+                }
+                if offered == nil {
+                    checksWithSharedEvidence.append(reuse.evidence(bundle: bundle, tree: .counts(tree)) != nil)
+                }
+                if publishingQuiescence {
+                    // The coordinator takes the exclusive fence lock after verifying the fence and before appending.
+                    do {
+                        try directory.withDirectory { parent in
+                            try UninstallDrainJournal.withFence(parent: parent, owner: getuid(), mode: LOCK_SH,
+                                allowAbsent: false) {}
+                        }
+                        checksBeforeFenceLock.append(needsFullCheck)
+                    } catch UpdateAdmissionBarrierError.busy {
+                        appendChecks.append(needsFullCheck)
+                        let files = try FileManager.default.contentsOfDirectory(atPath: f.activity.directory.path)
+                        if files.contains(where: { $0.hasPrefix(".remozio-setup-") }) {
+                            stagedAppendChecks.append(needsFullCheck)
+                        }
+                    }
+                }
+                return self.preview()
+            }, capture: { self.preview() })
+        let work = try f.activity.open().acquireShared()
+        let session = try host.beginOwned(observe: { peer }) {}
+        XCTAssertEqual(fullChecks, 1, "begin checks the signature once")
+        for _ in 0..<3 { XCTAssertEqual(try session.poll(), .waitingForActivity) }
+        XCTAssertEqual(fullChecks, 1, "waiting drain polls reuse the evidence from begin")
+        work.close()
+        publishingQuiescence = true
+        XCTAssertEqual(try session.poll(), .activityQuiesced)
+        XCTAssertEqual(checksBeforeFenceLock, [false, true, false], "the poll and retained fence readback reuse evidence")
+        XCTAssertEqual(appendChecks, [false, false, true, false, false], "append checks the signature in full once")
+        XCTAssertEqual(stagedAppendChecks, [true], "the full check happens while the record is still staged")
+        XCTAssertEqual(checksWithSharedEvidence, [true], "the full check ignores shared evidence that is available")
+    }
+
+    func testFirstRemovalCommitUsesLocalProofOnlyForReadChecks() throws {
+        enum Check { case seed, read, full }
+        for retainFence in [true, false] {
+            let f = try UpdateAdmissionTestFixture(), peer = caller()
+            var checks: [Check] = []
+            var recording = false
+            var failPublication = false
+            var scopes: [PackageBootstrap.SignedReleaseReuse] = []
+            let expected: [Check] = retainFence
+                ? [.seed, .read, .read, .read, .read, .full]
+                : [.seed, .full, .full, .full, .read, .read, .full]
+            let host = try UninstallDrainCoordinator.openOwned(anchor: f.activity.root.path, relativeDirectory: "Machine",
+                expected: f.identity, captureWithReuse: { reuse in
+                    if recording {
+                        if let reuse {
+                            XCTAssertTrue(reuse.requiresSnapshot)
+                            if scopes.last === reuse { checks.append(.read) }
+                            else { checks.append(.seed); scopes.append(reuse) }
+                        } else {
+                            checks.append(.full)
+                            if failPublication, checks.count == expected.count { throw Fault.denied }
+                        }
+                    }
+                    return self.preview()
+                }, capture: { self.preview() })
+            let session = try host.beginOwned(observe: { peer }) {}
+            defer { session.close() }
+            XCTAssertEqual(try session.poll(), .activityQuiesced)
+            let fence = f.activity.directory.appendingPathComponent(UninstallDrainJournal.fenceLockName)
+            let planPath = f.activity.directory.appendingPathComponent(UninstallRemovalJournal.planName)
+            if !retainFence { try FileManager.default.removeItem(at: fence) }
+
+            recording = true
+            failPublication = retainFence
+            if failPublication {
+                XCTAssertThrowsError(try session.commitRemovalOwned(observe: { peer })) {
+                    XCTAssertEqual($0 as? Fault, .denied)
+                }
+                XCTAssertEqual(checks, expected)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: planPath.path))
+                checks.removeAll()
+                failPublication = false
+            }
+
+            let plan = try session.commitRemovalOwned(observe: { peer })
+            XCTAssertEqual(checks, expected)
+            XCTAssertEqual(scopes.count, retainFence ? 2 : 1)
+            checks.removeAll()
+            XCTAssertEqual(try session.commitRemovalOwned(observe: { peer }), plan)
+            XCTAssertTrue(checks.isEmpty)
+        }
+    }
+
+    func testAChangeAfterThePlanPreviewStopsTheRemovalCommitAtTheFullCheck() throws {
+        let f = try UpdateAdmissionTestFixture(), peer = caller()
+        var recording = false
+        var reusing = 0, full = 0
+        let host = try UninstallDrainCoordinator.openOwned(anchor: f.activity.root.path, relativeDirectory: "Machine",
+            expected: f.identity, captureWithReuse: { reuse in
+                guard recording else { return self.preview() }
+                if reuse != nil { reusing += 1; return self.preview() }
+                full += 1
+                return self.preview(inode: 99)
+            }, capture: { self.preview() })
+        let session = try host.beginOwned(observe: { peer }) {}
+        defer { session.close() }
+        XCTAssertEqual(try session.poll(), .activityQuiesced)
+
+        recording = true
+        XCTAssertThrowsError(try session.commitRemovalOwned(observe: { peer })) {
+            XCTAssertEqual($0 as? UninstallDrainError, .stalePreview)
+        }
+        XCTAssertEqual(reusing, 5)
+        XCTAssertEqual(full, 1)
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: f.activity.directory.appendingPathComponent(UninstallRemovalJournal.planName).path))
     }
 
     func testRetainedDrainClosesAdmissionAfterSessionLossAndRespectsExistingWork() throws {
         let f = try UpdateAdmissionTestFixture(), host = try coordinator(f) { self.preview() }, peer = caller()
         let work = try f.activity.open().acquireShared()
-        let offer = try host.offerOwned(observe: { peer })
+
         var authorizations = 0
-        var live: UninstallDrainCoordinator.Session? = try host.beginOwned(offer.request, offer: offer) { authorizations += 1 }
+        var live: UninstallDrainCoordinator.Session? = try host.beginOwned(observe: { peer }) { authorizations += 1 }
         XCTAssertEqual(try live?.poll(), .waitingForActivity)
         try work.validate()
         live = nil
@@ -205,13 +315,13 @@ final class UninstallDrainTests: XCTestCase {
         XCTAssertThrowsError(try f.activity.open().acquireShared()) { XCTAssertEqual($0 as? ReleaseActivityError, .busy) }
         let journal = try UninstallDrainRecord.decode(Data(contentsOf: recordPath(f, .activityQuiesced)))
         XCTAssertEqual(journal.phase, .activityQuiesced)
-        XCTAssertEqual(journal.previewDigest, offer.request.previewDigest)
+        XCTAssertEqual(journal.previewDigest, try UninstallDrainRecord.digest(preview()))
     }
 
     func testDisconnectKeepsTheServiceDrainAndRequiresFreshCancellationAuthorization() throws {
         let f = try UpdateAdmissionTestFixture(), host = try coordinator(f) { self.preview() }, peer = caller()
-        let offer = try host.offerOwned(observe: { peer })
-        let session = try host.beginOwned(offer.request, offer: offer) {}
+
+        let session = try host.beginOwned(observe: { peer }) {}
         session.detachCaller(peer.incarnation)
         XCTAssertEqual(try session.poll(), .activityQuiesced)
         XCTAssertThrowsError(try f.open().acquireAdmission())
@@ -234,14 +344,69 @@ final class UninstallDrainTests: XCTestCase {
             if unstable { throw JournalLeaseError.system(EAGAIN) }
             return self.preview()
         }
-        let offer = try host.offerOwned(observe: { peer })
-        let session = try host.beginOwned(offer.request, offer: offer) {}
+
+        let session = try host.beginOwned(observe: { peer }) {}
         unstable = true
         XCTAssertEqual(try host.statusOwned(), .retry)
         XCTAssertThrowsError(try f.open().acquireAdmission())
         unstable = false
         XCTAssertEqual(try host.statusOwned(), .admissionClosed)
         XCTAssertEqual(try session.poll(), .activityQuiesced)
+    }
+
+    func testStatusRetriesWhileTheDrainPollHoldsTheOwnerLock() throws {
+        let f = try UpdateAdmissionTestFixture()
+        let peer = caller()
+        let expected = preview()
+        let holdNextCapture = Mutex(false)
+        let pollEntered = DispatchSemaphore(value: 0)
+        let releasePoll = DispatchSemaphore(value: 0)
+        let pollFinished = DispatchSemaphore(value: 0)
+        let statusFinished = DispatchSemaphore(value: 0)
+        let host = try coordinator(f) {
+            let hold = holdNextCapture.withLock { flag in
+                defer { flag = false }
+                return flag
+            }
+            if hold {
+                pollEntered.signal()
+                XCTAssertEqual(releasePoll.wait(timeout: .now() + 10), .success)
+            }
+            return expected
+        }
+        let shared = try f.activity.open().acquireShared()
+        defer { shared.close() }
+        do { _ = try host.beginOwned(observe: { peer }) {} }
+        let service = try SetupUninstallServiceOwner.openOwned(coordinator: host)
+        defer { service.close() }
+        XCTAssertTrue(try service.drainOnceOwned())
+
+        holdNextCapture.withLock { $0 = true }
+        DispatchQueue.global().async {
+            defer { pollFinished.signal() }
+            do {
+                let waiting = try service.drainOnceOwned()
+                XCTAssertTrue(waiting)
+            } catch {
+                XCTFail("Drain poll failed: \(error)")
+            }
+        }
+        XCTAssertEqual(pollEntered.wait(timeout: .now() + 5), .success)
+        DispatchQueue.global().async {
+            defer { statusFinished.signal() }
+            do {
+                let status = try service.statusOwned()
+                XCTAssertEqual(status, .retry)
+            } catch {
+                XCTFail("Status read failed: \(error)")
+            }
+        }
+        XCTAssertEqual(statusFinished.wait(timeout: .now() + 5), .success)
+        releasePoll.signal()
+        XCTAssertEqual(pollFinished.wait(timeout: .now() + 5), .success)
+        shared.close()
+        XCTAssertFalse(try service.drainOnceOwned())
+        XCTAssertEqual(try service.statusOwned(), .activityQuiesced)
     }
 
     func testIsolatedIOReportsRecoveryAndTheSameWorkerCanFinish() throws {
@@ -251,8 +416,8 @@ final class UninstallDrainTests: XCTestCase {
             if readFails { throw JournalLeaseError.system(EIO) }
             return self.preview()
         }
-        let offer = try host.offerOwned(observe: { peer })
-        do { _ = try host.beginOwned(offer.request, offer: offer) {} }
+
+        do { _ = try host.beginOwned(observe: { peer }) {} }
         let service = try SetupUninstallServiceOwner.openOwned(coordinator: host)
         defer { service.close() }
 
@@ -280,8 +445,8 @@ final class UninstallDrainTests: XCTestCase {
             if workerResumed { workerRead.fulfill() }
             return self.preview()
         }
-        let offer = try host.offerOwned(observe: { peer })
-        do { _ = try host.beginOwned(offer.request, offer: offer) {} }
+
+        do { _ = try host.beginOwned(observe: { peer }) {} }
         let service = try SetupUninstallServiceOwner.openOwned(coordinator: host)
         defer { service.close() }
 
@@ -305,8 +470,8 @@ final class UninstallDrainTests: XCTestCase {
             if readFails { throw PreparationStoreError.storage(SQLITE_IOERR | (1 << 8)) }
             return self.preview()
         }
-        let offer = try host.offerOwned(observe: { peer })
-        do { _ = try host.beginOwned(offer.request, offer: offer) {} }
+
+        do { _ = try host.beginOwned(observe: { peer }) {} }
         let service = try SetupUninstallServiceOwner.openOwned(coordinator: host)
         defer { service.close() }
 
@@ -320,8 +485,8 @@ final class UninstallDrainTests: XCTestCase {
     func testInitiatingPeerMustPassFreshAuthorizationWhenRequested() throws {
         let f = try UpdateAdmissionTestFixture(), peer = caller()
         let host = try coordinator(f) { self.preview() }
-        let offer = try host.offerOwned(observe: { peer })
-        let session = try host.beginOwned(offer.request, offer: offer) {}
+
+        let session = try host.beginOwned(observe: { peer }) {}
         XCTAssertThrowsError(try session.cancelOwned(observe: { peer }, requireFreshAuthorization: true)) {
             XCTAssertEqual($0 as? UninstallDrainError, .authorizationRequired)
         }
@@ -332,8 +497,8 @@ final class UninstallDrainTests: XCTestCase {
 
     func testDeniedCancelBeforeRecoveryTickDoesNotStrandTheDrain() throws {
         let f = try UpdateAdmissionTestFixture(), host = try coordinator(f) { self.preview() }, peer = caller()
-        let offer = try host.offerOwned(observe: { peer })
-        do { _ = try host.beginOwned(offer.request, offer: offer) {} }
+
+        do { _ = try host.beginOwned(observe: { peer }) {} }
 
         let service = try SetupUninstallServiceOwner.openOwned(coordinator: host)
         defer { service.close() }
@@ -348,9 +513,9 @@ final class UninstallDrainTests: XCTestCase {
 
     func testQuiescedRecordRequiresFreshKernelQuiescenceOnRestart() throws {
         let f = try UpdateAdmissionTestFixture(), host = try coordinator(f) { self.preview() }, peer = caller()
-        let offer = try host.offerOwned(observe: { peer })
+
         do {
-            let session = try host.beginOwned(offer.request, offer: offer) {}
+            let session = try host.beginOwned(observe: { peer }) {}
             XCTAssertEqual(try session.poll(), .activityQuiesced)
         }
         let independent = try f.activity.open().acquireSetupStartupInspection()
@@ -362,9 +527,9 @@ final class UninstallDrainTests: XCTestCase {
 
     func testRecoveryRefusesAnotherPreviewAndPreservesClosedAdmission() throws {
         let f = try UpdateAdmissionTestFixture(), host = try coordinator(f) { self.preview() }, peer = caller()
-        let offer = try host.offerOwned(observe: { peer })
+
         do {
-            let session = try host.beginOwned(offer.request, offer: offer) {}
+            let session = try host.beginOwned(observe: { peer }) {}
             XCTAssertEqual(try session.poll(), .activityQuiesced)
         }
         let changed = try coordinator(f) { self.preview(revision: 10) }
@@ -394,8 +559,8 @@ final class UninstallDrainTests: XCTestCase {
     func testCancelAtAdmissionClosedLetsNewWorkIn() throws {
         let f = try UpdateAdmissionTestFixture(), host = try coordinator(f) { self.preview() }, peer = caller()
         let existing = try f.activity.open().acquireShared()
-        let offer = try host.offerOwned(observe: { peer })
-        let session = try host.beginOwned(offer.request, offer: offer) {}
+
+        let session = try host.beginOwned(observe: { peer }) {}
         XCTAssertEqual(try host.statusOwned(), .admissionClosed)
         try session.cancelOwned(observe: { peer },
             authorizeRecovery: { XCTFail("The original connection does not need another prompt") })
@@ -408,8 +573,8 @@ final class UninstallDrainTests: XCTestCase {
 
     func testCancelAtActivityQuiescedReleasesBothLeases() throws {
         let f = try UpdateAdmissionTestFixture(), host = try coordinator(f) { self.preview() }, peer = caller()
-        let offer = try host.offerOwned(observe: { peer })
-        let session = try host.beginOwned(offer.request, offer: offer) {}
+
+        let session = try host.beginOwned(observe: { peer }) {}
         XCTAssertEqual(try session.poll(), .activityQuiesced)
         XCTAssertEqual(try host.statusOwned(), .activityQuiesced)
         try session.cancelOwned(observe: { peer })
@@ -421,9 +586,9 @@ final class UninstallDrainTests: XCTestCase {
 
     func testCancelRejectsDifferentConnectionAndReassignedOwner() throws {
         let f = try UpdateAdmissionTestFixture(), host = try coordinator(f) { self.preview() }, peer = caller()
-        let offer = try host.offerOwned(observe: { peer })
+
         do {
-            let session = try host.beginOwned(offer.request, offer: offer) {}
+            let session = try host.beginOwned(observe: { peer }) {}
             XCTAssertThrowsError(try session.cancelOwned(observe: { self.caller() })) {
                 XCTAssertEqual($0 as? UninstallDrainError, .wrongPeer)
             }
@@ -438,9 +603,9 @@ final class UninstallDrainTests: XCTestCase {
 
     func testCancelInterruptedBetweenRecordsRemainsClosedAndCanRetry() throws {
         let f = try UpdateAdmissionTestFixture(), host = try coordinator(f) { self.preview() }, peer = caller()
-        let offer = try host.offerOwned(observe: { peer })
+
         do {
-            let session = try host.beginOwned(offer.request, offer: offer) {}
+            let session = try host.beginOwned(observe: { peer }) {}
             XCTAssertEqual(try session.poll(), .activityQuiesced)
             XCTAssertThrowsError(try session.cancelOwned(observe: { peer },
                 afterQuiescedRemoval: { throw Fault.denied })) {
@@ -465,9 +630,9 @@ final class UninstallDrainTests: XCTestCase {
 
     func testCancelOnlyRecoveryAllowsPreviewDriftWithSameInstallation() throws {
         let f = try UpdateAdmissionTestFixture(), host = try coordinator(f) { self.preview() }, peer = caller()
-        let offer = try host.offerOwned(observe: { peer })
+
         do {
-            _ = try host.beginOwned(offer.request, offer: offer) {}
+            _ = try host.beginOwned(observe: { peer }) {}
         }
         let changed = try coordinator(f) { self.preview(revision: 10) }
         XCTAssertEqual(try changed.statusOwned(), .cancelOnly)

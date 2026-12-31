@@ -5,8 +5,12 @@ import RemozioCore
 
 @main
 struct SetupMain {
+    private static let serviceLog = ServiceLog(.setup)
     // Exit 0 reports successful one-shot setup or actual orderly service closure.
     static func main() async {
+        if CommandLine.arguments.dropFirst().first == UninstallPOSIXAbsenceProbe.mode {
+            exit(UninstallPOSIXAbsenceProbe.exitCode(for: Array(CommandLine.arguments.dropFirst(2))))
+        }
         if Array(CommandLine.arguments.dropFirst()) == [UninstallFinalizerEntry.mode] {
             guard getuid() == 0, geteuid() == 0 else { fail("Setup finalizer requires the Root account.", code: EX_NOPERM) }
             do { try UninstallFinalizerEntry.run(); return }
@@ -106,7 +110,7 @@ struct SetupMain {
                         failureStage = stage
                         treeFailure = nil
                     })
-                FileHandle.standardError.write(Data("Machine bootstrap prepared. Account enrollment and service registration remain separate.\n".utf8))
+                serviceLog.notice("Machine bootstrap prepared. Account enrollment and service registration remain separate.")
                 return
             } catch {
                 logPackageMessage(MachineBootstrap.failureMessage(stage: failureStage, treeFailure: treeFailure, error: error))
@@ -130,7 +134,7 @@ struct SetupMain {
                 fail("Setup recovery did not join before its retirement deadline.", code: code)
             })
             try termination.checkCancellation()
-            FileHandle.standardError.write(Data("Local setup status is available. Recovery can still keep normal requests pending.\n".utf8))
+            serviceLog.notice("Local setup status is available. Recovery can still keep normal requests pending.")
             await withTaskCancellationHandler {
                 await service.waitUntilStopped()
             } onCancel: { service.requestRetirement() }
@@ -152,6 +156,6 @@ struct SetupMain {
     }
 
     private static func fail(_ message: String, code: Int32) -> Never {
-        FileHandle.standardError.write(Data((message + "\n").utf8)); exit(code)
+        serviceLog.exit(message, code: code)
     }
 }

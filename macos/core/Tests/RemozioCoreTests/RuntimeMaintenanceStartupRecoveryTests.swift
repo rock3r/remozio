@@ -55,7 +55,8 @@ final class StartupHarness: @unchecked Sendable {
         let changed = try AccountPreparationIntent(setupID: target.setupID, revision: revision, macID: target.macID,
             installationID: target.installationID, releaseDigest: target.releaseDigest, accountID: target.accountID,
             ownerUID: target.ownerUID, directoryID: target.directoryID, policyBytes: target.policyBytes,
-            initializationBytes: target.initializationBytes, authorityPublicKey: target.authorityPublicKey, storagePrepared: target.storagePrepared)
+            initializationBytes: target.initializationBytes, authorityPublicKey: target.authorityPublicKey, storagePrepared: target.storagePrepared,
+            pairingPolicy: target.pairingPolicy)
         let drifted = try MachineUpdateStableRuntimeSource(actual: source.actual,
             preparations: source.preparations.map { $0.accountID == target.accountID ? changed : $0 },
             initializations: source.initializations, candidate: f.candidate)
@@ -419,7 +420,8 @@ final class RuntimeMaintenanceStartupRecoveryTests: XCTestCase {
             func changed(_ marker: UInt8) throws -> RuntimeMaintenanceStartupFrame {
                 let preparation = try AccountPreparationIntent(setupID: setup, revision: Data(repeating: marker, count: 16),
                     macID: template.macID, installationID: template.installationID, releaseDigest: source.actual.inventory.releaseDigest,
-                    accountID: account, ownerUID: uid, directoryID: directory, policyBytes: policy.canonicalBytes, initializationBytes: bytes)
+                    accountID: account, ownerUID: uid, directoryID: directory, policyBytes: policy.canonicalBytes, initializationBytes: bytes,
+                    pairingPolicy: .disabled)
                 let initialization = try AuthorityInitializationIntent(setupID: setup, revision: Data(repeating: marker, count: 16),
                     installationID: template.installationID, macID: template.macID, accountID: account,
                     releaseDigest: source.actual.inventory.releaseDigest, initializationDigest: digest, initializationBytes: bytes,
@@ -912,10 +914,10 @@ final class RuntimeMaintenanceStartupRecoveryTests: XCTestCase {
         rpc: AutomaticSupervisorPhaseGate.Control.RPC? = nil, close: Bool, secondRestore: Bool = false) throws {
         try withAsyncStartup(.stopped) { h, driver in
             let deadline = ContinuousClock.now.advanced(by: restorationTestForwardDeadline)
-            let gate = AutomaticSupervisorPhaseGate(boundary, rpc: rpc, until: deadline), cancellation = SetupAuditUpgradeCancellation()
+            let gate = AutomaticSupervisorPhaseGate(boundary, rpc: rpc, until: deadline), cancellation = SetupMaintenanceCancellation()
             defer { gate.open() }
             defer { XCTAssertLessThan(ContinuousClock.now, deadline, "forward deadline expired") }
-            let phases = try SetupExecutorAdmissionTestPhases.owned(executor: SetupAuditUpgradeWorkExecutor(),
+            let phases = try SetupExecutorAdmissionTestPhases.owned(executor: SetupMaintenanceWorkExecutor(),
                 deadline: deadline, cancellation: cancellation)
             let work = try RuntimeMaintenanceStartupRecovery.OwnedSupervisorWork(phases: phases,
                 cancellation: cancellation, control: gate.control())
@@ -976,10 +978,10 @@ final class RuntimeMaintenanceStartupRecoveryTests: XCTestCase {
         rpc: AutomaticSupervisorPhaseGate.Control.RPC? = nil, action: SupervisorReconnectReentry) throws {
         try withAsyncStartup(.draining, epoch: 71) { h, driver in
             let deadline = ContinuousClock.now.advanced(by: restorationTestForwardDeadline)
-            let gate = AutomaticSupervisorPhaseGate(boundary, rpc: rpc, until: deadline), cancellation = SetupAuditUpgradeCancellation()
+            let gate = AutomaticSupervisorPhaseGate(boundary, rpc: rpc, until: deadline), cancellation = SetupMaintenanceCancellation()
             defer { gate.open() }
             defer { XCTAssertLessThan(ContinuousClock.now, deadline, "forward deadline expired") }
-            let phases = try SetupExecutorAdmissionTestPhases.owned(executor: SetupAuditUpgradeWorkExecutor(),
+            let phases = try SetupExecutorAdmissionTestPhases.owned(executor: SetupMaintenanceWorkExecutor(),
                 deadline: deadline, cancellation: cancellation)
             let work = try RuntimeMaintenanceStartupRecovery.OwnedSupervisorWork(phases: phases,
                 cancellation: cancellation, control: gate.control())
@@ -1019,9 +1021,9 @@ final class RuntimeMaintenanceStartupRecoveryTests: XCTestCase {
     }
     private func nativeDeadlineAfterWrite(_ phase: RuntimeMaintenanceWindowRecord.Phase) throws {
         try withAsyncStartup(.stopped) { h, driver in
-            let expired = Mutex(false), cancellation = SetupAuditUpgradeCancellation(), deadline = ContinuousClock.now.advanced(by: restorationTestForwardDeadline)
+            let expired = Mutex(false), cancellation = SetupMaintenanceCancellation(), deadline = ContinuousClock.now.advanced(by: restorationTestForwardDeadline)
             defer { XCTAssertLessThan(ContinuousClock.now, deadline, "forward deadline expired") }
-            let base = try SetupExecutorAdmissionTestPhases.owned(executor: SetupAuditUpgradeWorkExecutor(),
+            let base = try SetupExecutorAdmissionTestPhases.owned(executor: SetupMaintenanceWorkExecutor(),
                 deadline: deadline, cancellation: cancellation)
             let trigger = try SetupRetainedInvocationReservation.RestorationPhases.OwnedDeadlineControl(
                 phase: phase == .restoring ? .beforePending : phase == .reopenPending ? .beforeRestored : .afterRestored,
@@ -2732,7 +2734,7 @@ final class RuntimeMaintenanceRestartRestorationTests: XCTestCase {
             })
             let claim = try await Self.claim(f, authorization: rights)
             XCTAssertGreaterThan(checks.withLock { $0 }, 1)
-            XCTAssertGreaterThanOrEqual(stack.withLock { $0 }, SetupAuditUpgradeWorkExecutor.stackBytes)
+            XCTAssertGreaterThanOrEqual(stack.withLock { $0 }, SetupMaintenanceWorkExecutor.stackBytes)
             claim.abandon(); try await Self.releasedAndClosed(f)
         }
     }

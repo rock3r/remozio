@@ -14,10 +14,11 @@ struct UninstallFinalizerRetirement {
         try withDirectories { original, retained in try inspect(original: original, retained: retained) }
     }
 
-    func retire(verifying verify: () throws -> Void) throws {
+    func retire(beforeMove: () -> Void, verifying verify: () throws -> Void) throws {
         try withDirectories { original, retained in
             try verify()
             guard try inspect(original: original, retained: retained) == .exact else { throw UninstallDrainError.invalidRecord }
+            beforeMove()
             try verify()
             try source.validate(); try quarantine.validate()
             guard try inspect(original: original, retained: retained) == .exact else { throw UninstallDrainError.invalidRecord }
@@ -74,6 +75,6 @@ struct UninstallFinalizerRetirement {
         guard info.st_mode & S_IFMT == S_IFDIR, info.st_uid == owner, info.st_mode & 0o022 == 0 else {
             throw JournalLeaseError.unsafeMetadata
         }
-        return .init(.init(device: UInt32(bitPattern: info.st_dev), inode: info.st_ino))
+        return try .read(info, parent: fd)
     }
 }

@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import RemozioProtocol
 import XCTest
 @testable import RemozioCore
 
@@ -56,6 +57,115 @@ final class RuntimeJobStopSessionTests: XCTestCase {
         witness.exited = true
         XCTAssertEqual(try session.poll(), .registrationRemoved)
     }
+
+    func testUninstallWaitsForRegistrationAndOriginalProcessAfterOneStopRequest() throws {
+        let witness = Witness(100)
+        var registered = true, stops = 0, captures = 0, pauses = 0
+        var time = ContinuousClock.now
+        let session = RuntimeJobStopSession(verifyCurrent: {}, inspect: { registered ? .matching(100) : .absent },
+            capture: { _ in captures += 1; return witness }, bootout: { stops += 1 })
+
+        try UninstallNativeJobEffects.waitForStop(request: { try session.poll() == .registrationRemoved },
+            observe: { try session.observeRemoval() == .registrationRemoved }, now: { time }, pause: {
+                pauses += 1
+                time = time + .milliseconds(100)
+                registered = false
+                if pauses == 2 { witness.exited = true }
+            })
+
+        try session.requireRemoved()
+        XCTAssertEqual(pauses, 2)
+        XCTAssertEqual(captures, 1)
+        XCTAssertEqual(stops, 1)
+    }
+
+    func testUninstallLooksAgainWhenLaunchdStillNamesTheProcessThatJustEnded() throws {
+        let witness = Witness(100)
+        var registered = true, stops = 0, captures = 0
+        let session = RuntimeJobStopSession(verifyCurrent: {}, inspect: { registered ? .matching(100) : .absent },
+            capture: { _ in
+                captures += 1
+                if witness.exited { throw CommandAncestryObservation.Unavailable(reason: .exited) }
+                return witness
+            }, bootout: { stops += 1; witness.exited = true })
+
+        try UninstallNativeJobEffects.waitForStop(request: { try session.poll() == .registrationRemoved },
+            observe: { try session.observeRemoval() == .registrationRemoved }, pause: { registered = false })
+
+        try session.requireRemoved()
+        XCTAssertEqual(captures, 2)
+        XCTAssertEqual(stops, 1)
+    }
+
+    func testAnEndedProcessStillFailsTheStopBeforeTheRemovalRequestAndForOtherReasons() {
+        var reason = AncestryReason.exited, witnessed = false, stops = 0
+        func session() -> RuntimeJobStopSession {
+            let witness = Witness(100)
+            witness.exited = true
+            return .init(verifyCurrent: {}, inspect: { .matching(100) }, capture: { _ in
+                if witnessed, stops == 0 { return witness }
+                throw CommandAncestryObservation.Unavailable(reason: reason)
+            }, bootout: { stops += 1 })
+        }
+        XCTAssertThrowsError(try session().poll())
+        XCTAssertEqual(stops, 0)
+        witnessed = true
+        reason = .permission
+        XCTAssertThrowsError(try session().poll())
+        XCTAssertEqual(stops, 1)
+    }
+
+    func testUninstallCapturesTheNextProcessWhenAServiceEndsByItselfBeforeTheRequest() throws {
+        let next = Witness(101)
+        var pid: pid_t = 100, removed = false, stops = 0, pauses = 0
+        let session = RuntimeJobStopSession(verifyCurrent: {}, inspect: { removed ? .absent : .matching(pid) }, capture: {
+            if $0 == 100 { throw CommandAncestryObservation.Unavailable(reason: .exited) }
+            return next
+        }, bootout: { stops += 1; removed = true; next.exited = true })
+        XCTAssertEqual(try UninstallNativeJobEffects.retryingEndedProcess(pause: { pauses += 1; pid = 101 }) { try session.poll() },
+            .registrationRemoved)
+        XCTAssertEqual(stops, 1); XCTAssertEqual(pauses, 1)
+
+        var tries = 0
+        XCTAssertThrowsError(try UninstallNativeJobEffects.retryingEndedProcess(attempts: 3, pause: {}) {
+            tries += 1; throw CommandAncestryObservation.Unavailable(reason: .exited)
+        })
+        XCTAssertEqual(tries, 3)
+        tries = 0
+        XCTAssertThrowsError(try UninstallNativeJobEffects.retryingEndedProcess(pause: {}) {
+            tries += 1; throw CommandAncestryObservation.Unavailable(reason: .permission)
+        })
+        XCTAssertEqual(tries, 1)
+    }
+    func testUninstallStopStaysBusyWhenRegistrationDoesNotSettleBeforeDeadline() {
+        var time = ContinuousClock.now
+        var requests = 0, observations = 0
+        XCTAssertThrowsError(try UninstallNativeJobEffects.waitForStop(request: {
+            requests += 1
+            return false
+        }, observe: {
+            observations += 1
+            return false
+        }, now: { time }, pause: { time = time + .seconds(1) })) {
+            XCTAssertEqual($0 as? JournalLeaseError, .busy)
+        }
+        XCTAssertEqual(requests, 1)
+        XCTAssertEqual(observations, 4)
+    }
+
+    func testUninstallStopRejectsConflictingRegistrationDuringSettlement() {
+        var observation = RuntimeJobStopSession.Observation.matching(nil)
+        var stops = 0
+        let session = RuntimeJobStopSession(verifyCurrent: {}, inspect: { observation },
+            capture: { _ in throw Failure.expected }, bootout: { stops += 1 })
+
+        XCTAssertThrowsError(try UninstallNativeJobEffects.waitForStop(request: { try session.poll() == .registrationRemoved },
+            observe: { try session.observeRemoval() == .registrationRemoved }, pause: { observation = .conflicting })) {
+            XCTAssertEqual($0 as? RuntimeActivationError, .conflictingPlan)
+        }
+        XCTAssertEqual(stops, 1)
+    }
+
     func testLostBootoutReplyReconcilesWithoutASecondRemoval() throws {
         var registered = true, stops = 0
         let session = RuntimeJobStopSession(verifyCurrent: {}, inspect: { registered ? .matching(nil) : .absent },

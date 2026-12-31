@@ -25,9 +25,6 @@ struct RuntimeReleaseCompatibilitySnapshot: Sendable {
         let runtimes: [Runtime]
         let gateways: [Gateway]
         let sharedImport: SharedSetupImportCompatibilitySnapshot?
-        let auditUpgrades: [RuntimeAuditUpgradeRecord]
-        let auditGraphs: [RuntimeAuditUpgradeGraphRecord]
-        let auditCutovers: [RuntimeAuditUpgradeCutoverRecord]
         /// Canonical update admission registration bytes at schema 16 and later, so a registration change makes earlier inputs stale.
         let updateAdmissionRegistration: Data?
         /// Canonical machine update activation record bytes at schema 17 and later, so an activation change makes earlier inputs stale.
@@ -41,12 +38,11 @@ struct RuntimeReleaseCompatibilitySnapshot: Sendable {
         private(set) var completionPublication: Data?
         let installedRelease: Data?
         init(schemaVersion: Int64, macID: Data, inventory: Data?, runtimes: [Runtime], gateways: [Gateway],
-             sharedImport: SharedSetupImportCompatibilitySnapshot? = nil, auditUpgrades: [RuntimeAuditUpgradeRecord] = [],
-             auditGraphs: [RuntimeAuditUpgradeGraphRecord] = [], auditCutovers: [RuntimeAuditUpgradeCutoverRecord] = [],
+             sharedImport: SharedSetupImportCompatibilitySnapshot? = nil,
              updateAdmissionRegistration: Data? = nil, machineUpdateActivation: Data? = nil, machineUpdateReplacement: Data? = nil, machineUpdateConfigurationEpoch: Data? = nil, machineUpdateBackendEpoch: Data? = nil,
              completionIntent: Data? = nil, completionPublication: Data? = nil, installedRelease: Data? = nil) {
             self.schemaVersion = schemaVersion; self.macID = macID; self.inventory = inventory
-            self.runtimes = runtimes; self.gateways = gateways; self.sharedImport = sharedImport; self.auditUpgrades = auditUpgrades; self.auditGraphs = auditGraphs; self.auditCutovers = auditCutovers
+            self.runtimes = runtimes; self.gateways = gateways; self.sharedImport = sharedImport
             self.updateAdmissionRegistration = updateAdmissionRegistration; self.machineUpdateActivation = machineUpdateActivation
             self.machineUpdateReplacement = machineUpdateReplacement
             self.machineUpdateConfigurationEpoch = machineUpdateConfigurationEpoch
@@ -70,14 +66,14 @@ struct RuntimeReleaseCompatibilitySnapshot: Sendable {
     }
     let inputs: Inputs
     let requirements: RetainedReleaseRequirements
-    private var native: Bool { (inputs.runtimes.contains { $0.reference.serviceActivity != nil } || !inputs.auditUpgrades.isEmpty || !inputs.auditGraphs.isEmpty || !inputs.auditCutovers.isEmpty) }
+    private var native: Bool { inputs.runtimes.contains { $0.reference.serviceActivity != nil } }
 
     static func capture(machine: PreparationIntentStore) throws -> Self {
         try describe(inputs: machine.retainedRuntimeCompatibilityInputs())
     }
 
     static func describe(inputs: Inputs) throws -> Self {
-        let native = (inputs.runtimes.contains { $0.reference.serviceActivity != nil } || !inputs.auditUpgrades.isEmpty || !inputs.auditGraphs.isEmpty || !inputs.auditCutovers.isEmpty)
+        let native = inputs.runtimes.contains { $0.reference.serviceActivity != nil }
         var formats = try native ? GatewaySettingsNativeHostPlan.releaseRequirements.formats : []
         func include(_ role: AuthorityCodeRole, _ name: String, _ reads: Set<UInt64>, _ writes: Set<UInt64>) throws {
             if let index = formats.firstIndex(where: { $0.role == role && $0.name == name }) {
@@ -163,41 +159,6 @@ struct RuntimeReleaseCompatibilitySnapshot: Sendable {
         if native {
             for item in try CommandMonitorActivityContract.requirements {
                 try include(item.role, item.name, item.readVersions, item.writeVersions)
-            }
-        }
-        let upgrades = inputs.auditUpgrades + inputs.auditGraphs.map(\.upgrade) + inputs.auditCutovers.map { $0.graph.upgrade }
-        if !upgrades.isEmpty {
-            for role in [AuthorityCodeRole.authority, .setupController] {
-                try include(role, RuntimeAuditUpgradeRecord.formatName, [1], role == .setupController ? [1] : [])
-            }
-            for record in try PhoneAuditReleaseContract.requirements + PhoneAuditReleaseContract.deliveryRequirements {
-                try include(record.role, record.name, record.readVersions, record.writeVersions)
-            }
-            for upgrade in upgrades {
-                for reference in [upgrade.intent.source, upgrade.intent.target] {
-                    for role in [AuthorityCodeRole.authority, .transport, .notificationGateway, .setupController] {
-                        try include(role, RuntimeMaterialReference.formatName, [reference.formatVersion], role == .setupController ? [reference.formatVersion] : [])
-                    }
-                    for role in [AuthorityCodeRole.authority, .setupController] {
-                        try include(role, RuntimePreparationMaterial.formatName, [reference.formatVersion], role == .setupController ? [reference.formatVersion] : [])
-                    }
-                }
-            }
-        }
-        if !inputs.auditGraphs.isEmpty {
-            for record in try RuntimeAuditUpgradeGraph.requirements {
-                try include(record.role, record.name, record.readVersions, record.writeVersions)
-            }
-            for role in [AuthorityCodeRole.authority, .setupController] {
-                try include(role, RuntimeAuditUpgradeGraphRecord.formatName, [1], role == .setupController ? [1] : [])
-            }
-        }
-        if !inputs.auditCutovers.isEmpty {
-            for item in try RuntimeAuditUpgradeStartupFence.requirements {
-                try include(item.role, item.name, item.readVersions, item.writeVersions)
-            }
-            for role in [AuthorityCodeRole.authority, .setupController] {
-                try include(role, RuntimeAuditUpgradeCutoverRecord.formatName, [1], role == .setupController ? [1] : [])
             }
         }
         if let imports = inputs.sharedImport {
@@ -297,17 +258,25 @@ struct RuntimeReleaseCompatibilitySnapshot: Sendable {
         return try .init(inputs: inputs, requirements: .init(formats: formats, requests: []))
     }
     /// Pins external public snapshots in addition to the machine SQLite rows. Digests contain no credential bytes.
+    /// Update records keep this digest across a restart, so it names the volume and never its device number.
     static func externalSourceDigest(sharedImport: SharedSetupImportCompatibilitySnapshot?) throws -> Data {
-        func identity(_ value: ProtectedStorageLease.DirectoryIdentity) -> CBORValue {
-            .array([.unsigned(UInt64(bitPattern: Int64(value.device))), .unsigned(UInt64(value.inode))])
-        }
-        func file(_ value: (ProtectedStorageLease.DirectoryIdentity, Data)?) -> CBORValue {
-            value.map { .array([identity($0.0), .bytes($0.1)]) } ?? .null
-        }
         let imported: CBORValue
         if let snapshot = sharedImport {
-            let records = snapshot.records.map { record in
-                CBORValue.map([0: .bytes(record.accountID), 1: .bytes(record.operationID), 2: .bytes(record.revision),
+            guard let folder = snapshot.directories.last, let volume = snapshot.storedDirectories.last,
+                  volume.fileID == UInt64(folder.inode) else { throw JournalLeaseError.identityChanged }
+            func stored(_ value: UpdateAdmissionLockIdentity) -> CBORValue {
+                .array([.bytes(value.volumeBytes), .unsigned(value.fileID)])
+            }
+            // Every file is directly in the import folder, so the volume of that folder names it.
+            func identity(_ value: ProtectedStorageLease.DirectoryIdentity) throws -> CBORValue {
+                guard value.device == folder.device else { throw JournalLeaseError.identityChanged }
+                return .array([.bytes(volume.volumeBytes), .unsigned(UInt64(value.inode))])
+            }
+            func file(_ value: (ProtectedStorageLease.DirectoryIdentity, Data)?) throws -> CBORValue {
+                try value.map { try .array([identity($0.0), .bytes($0.1)]) } ?? .null
+            }
+            let records = try snapshot.records.map { record in
+                try CBORValue.map([0: .bytes(record.accountID), 1: .bytes(record.operationID), 2: .bytes(record.revision),
                     3: .unsigned(record.phase), 4: .bytes(record.digest), 5: .unsigned(record.portableVersion),
                     6: .unsigned(record.settingsVersion), 7: file(record.relay.map { ($0.identity, $0.digest) }),
                     8: file(record.relayProvisioning.map { ($0.identity, $0.digest) }),
@@ -315,13 +284,13 @@ struct RuntimeReleaseCompatibilitySnapshot: Sendable {
                     10: file(record.dnsRecord.map { ($0.identity, $0.digest) }),
                     11: file(record.runCredential.map { ($0.identity, $0.digest) })])
             }
-            imported = .map([0: .array(snapshot.directories.map(identity)), 1: identity(snapshot.database),
+            imported = try .map([0: .array(snapshot.storedDirectories.map(stored)), 1: identity(snapshot.database),
                 2: identity(snapshot.writer), 3: .array(records)])
         } else { imported = .null }
         // Schema 19 has no separate retained-setup provisioning store.
         let bytes = try DeterministicCBOR.encode(.map([0: imported, 1: .array([])]),
             limits: .init(maxBytes: 262144, maxDepth: 6, maxItems: 16384))
-        return MachineUpdateActivationRecord.digest(Data("Remozio/MachineEpochExternalSource/v1\0".utf8) + bytes)
+        return MachineUpdateActivationRecord.digest(Data("Remozio/MachineEpochExternalSource/v2\0".utf8) + bytes)
     }
     func requireCurrent(machine: PreparationIntentStore) throws {
         guard try machine.retainedRuntimeCompatibilityInputs() == inputs else { throw RuntimeActivationError.changedScope }

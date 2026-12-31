@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 /// The normal lane behind the facade: the unchanged endpoint, or a recording fixture.
-protocol SetupNormalEndpoint: AnyObject, AdministrativeSetupMaintenanceXPCProtocol { func close() }
+protocol SetupNormalEndpoint: AnyObject, AdministrativeSetupXPCProtocol { func close() }
 extension AdministrativeSetupXPCEndpoint: SetupNormalEndpoint {}
 
 protocol SetupRecoveryEndpoint: AnyObject, Sendable {
@@ -30,8 +30,10 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
     private let status: (XPCPeerCredentials) -> SetupRetainedInvocationStatus
     private let statusV3: ((XPCPeerCredentials) -> SetupRetainedStatusProjection)?
     private let phaseStatus: ((XPCPeerCredentials) -> SetupPhaseStatus.Observation?)?
+    private let serviceStatus: ((XPCPeerCredentials) -> [SetupServiceStatus.Observation]?)?
     private let check: () -> SetupAccountOwner.StatusLaneCheck
     private let touch: () -> Void
+    private let helloRefused: (SetupProgressDiagnostics.HelloRefusal, (any Error)?) -> Void
     private let invalidate: () -> Void
     private var current = State.undecided
     private var endpoint: (any SetupNormalEndpoint)?
@@ -47,15 +49,18 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
          status: @escaping (XPCPeerCredentials) -> SetupRetainedInvocationStatus,
          statusV3: ((XPCPeerCredentials) -> SetupRetainedStatusProjection)? = nil,
          phaseStatus: ((XPCPeerCredentials) -> SetupPhaseStatus.Observation?)? = nil,
+         serviceStatus: ((XPCPeerCredentials) -> [SetupServiceStatus.Observation]?)? = nil,
          check: @escaping () -> SetupAccountOwner.StatusLaneCheck = { .verified }, touch: @escaping () -> Void = {},
          now: @escaping () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }, normalAllowed: @escaping () -> Bool = { true },
          openRecovery: ((_ close: @escaping @Sendable () -> Void) throws -> any SetupRecoveryEndpoint)? = nil,
          checkRecoveryOpening: @escaping () throws -> Void = {}, recoveryAllowed: @escaping () -> Bool = { false },
          onRecoveryHandshake: @escaping () -> Void = {},
          uninstall: (any SetupUninstallLane)? = nil,
+         helloRefused: @escaping (SetupProgressDiagnostics.HelloRefusal, (any Error)?) -> Void = SetupProgressDiagnostics.helloRefused,
          invalidate: @escaping () -> Void) {
+        self.helloRefused = helloRefused
         self.verify = verify; self.select = select; self.openNormal = openNormal; self.status = status; self.statusV3 = statusV3
-        self.phaseStatus = phaseStatus
+        self.phaseStatus = phaseStatus; self.serviceStatus = serviceStatus
         self.openRecovery = openRecovery; self.checkRecoveryOpening = checkRecoveryOpening
         self.recoveryAllowed = recoveryAllowed; self.onRecoveryHandshake = onRecoveryHandshake
         self.uninstall = uninstall
@@ -102,8 +107,9 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
         // Installation and configuration drift are checked when status is selected, then at most every
         // `checkInterval` on this connection, so repeated status calls cannot keep mutations waiting on the owner lock.
         let phase = try? SetupPhaseStatusWire.Request.decode(request)
-        let versioned = phase == nil ? try? SetupRetainedStatusV3Wire.Request.decode(request) : nil
-        guard checkInstallation(), phase == nil || phaseStatus != nil,
+        let service = phase == nil ? try? SetupServiceStatusWire.Request.decode(request) : nil
+        let versioned = phase == nil && service == nil ? try? SetupRetainedStatusV3Wire.Request.decode(request) : nil
+        guard checkInstallation(), phase == nil || phaseStatus != nil, service == nil || serviceStatus != nil,
               versioned == nil || statusV3 != nil else { close(); reply(nil); return }
         let admitted = lock.withLock { () -> Bool in
             guard !statusInFlight else { return false }
@@ -124,6 +130,8 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
             let bytes: Data
             if let phase, let phaseStatus {
                 bytes = try SetupPhaseStatusWire.reply(phase, phaseStatus(peer))
+            } else if let service, let serviceStatus {
+                bytes = try SetupServiceStatusWire.reply(service, serviceStatus(peer))
             } else if let versioned, let statusV3 {
                 // Both versions share the installation check. The projection itself only reads published evidence.
                 bytes = try SetupRetainedStatusV3Wire.reply(versioned, statusV3(peer))
@@ -250,26 +258,17 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
         routeUninstall(action, selectLane: selectLane, failure: SetupUninstallWire.failure, operation: operation, reply: reply)
     }
 
-    func uninstallOffer(reply: @escaping @Sendable (Data) -> Void) {
-        withUninstall({ try $0.makeOffer() }, selectLane: true, operation: .offer, reply: reply)
+    func uninstallBegin(_ authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
+        withUninstall({ try $0.begin(authorization: authorization) }, selectLane: false, operation: .begin, reply: reply)
     }
-    func uninstallBegin(_ request: Data, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
-        withUninstall({ try $0.begin(request, authorization: authorization) }, selectLane: false, reply: reply)
-    }
+
     func uninstallStatus(reply: @escaping @Sendable (Data) -> Void) {
         withUninstall({ try $0.status() }, selectLane: true, operation: .status, reply: reply)
     }
-    func uninstallRemovalScope(reply: @escaping @Sendable (Data) -> Void) {
-        withUninstall({ try $0.removalScope() }, selectLane: false, reply: reply)
-    }
-    func uninstallCancel(_ authorization: Data?, reply: @escaping @Sendable (Data) -> Void) {
-        withUninstall({ try $0.cancel(authorization: authorization) }, selectLane: false, reply: reply)
-    }
 
-    func uninstallPrepareFinalizer(_ previewDigest: Data, authorization: Data,
-                                   reply: @escaping @Sendable (Data, FileHandle?) -> Void) {
+    func uninstallAdvance(reply: @escaping @Sendable (Data, FileHandle?) -> Void) {
         routeUninstall({ lane -> (Data, UninstallFinalizerHandoff.Armed?) in
-            let armed = try lane.prepareFinalizer(previewDigest, authorization: authorization)
+            let armed = try lane.advance()
             let diagnostic = SetupUninstallDiagnostics(.prepareFinalizer, stage: .response)
             do {
                 let bytes = try SetupUninstallWire.finalizerProgress(armed.map { .ready($0.attempt) } ?? .pending)
@@ -299,32 +298,39 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
     // MARK: Normal routing
 
     /// A supported hello on an undecided connection is the only path that builds the mutation endpoint.
+    /// Each refusal that closes the connection reports the check that failed.
     private func hello(_ forward: (any SetupNormalEndpoint) -> Void, refuse: () -> Void) {
+        func refuseAndClose(_ refusal: SetupProgressDiagnostics.HelloRefusal, _ error: (any Error)? = nil) {
+            helloRefused(refusal, error)
+            close(); refuse()
+        }
         // Prove the peer on the exported call stack before the owner is touched. The endpoint checks again per call.
-        guard (try? verify()) != nil else { close(); refuse(); return }
+        do { _ = try verify() } catch { refuseAndClose(.peerVerification, error); return }
         let state = lock.withLock { current }
         if state == .recoveryOnly || state == .openingRecovery || state == .uninstallOnly { refuse(); return }
-        guard normalAllowed() else { close(); refuse(); return }
-        let decision = lock.withLock { () -> (open: Bool, existing: (any SetupNormalEndpoint)?) in
+        guard normalAllowed() else { refuseAndClose(.normalNotAllowed); return }
+        let decision = lock.withLock { () -> (refusal: SetupProgressDiagnostics.HelloRefusal?, existing: (any SetupNormalEndpoint)?) in
             switch current {
             case .undecided:
-                guard select(.normal) else { return (false, nil) }
+                guard select(.normal) else { return (.slotNotAvailable, nil) }
                 current = .openingNormal
-                return (true, nil)
-            case .normal: return (false, endpoint)
-            case .statusOnly, .openingNormal, .openingRecovery, .recoveryOnly, .uninstallOnly, .closed: return (false, nil)
+                return (nil, nil)
+            case .normal: return (endpoint == nil ? .connectionClosed : nil, endpoint)
+            case .closed: return (.connectionClosed, nil)
+            case .statusOnly, .openingNormal, .openingRecovery, .recoveryOnly, .uninstallOnly: return (.laneAlreadySelected, nil)
             }
         }
         if let existing = decision.existing { forward(existing); return }
-        guard decision.open else { close(); refuse(); return }
+        if let refusal = decision.refusal { refuseAndClose(refusal); return }
         let opened: any SetupNormalEndpoint
-        do { opened = try openNormal({ [weak self] in self?.close() }) } catch { close(); refuse(); return }
-        let installed = lock.withLock { () -> Bool in
-            guard current == .openingNormal, normalAllowed() else { return false }
+        do { opened = try openNormal({ [weak self] in self?.close() }) } catch { refuseAndClose(.endpointNotOpened, error); return }
+        let refusal = lock.withLock { () -> SetupProgressDiagnostics.HelloRefusal? in
+            guard current == .openingNormal else { return .closedDuringOpening }
+            guard normalAllowed() else { return .normalStoppedDuringOpening }
             current = .normal; endpoint = opened
-            return true
+            return nil
         }
-        guard installed else { opened.close(); close(); refuse(); return }
+        if let refusal { opened.close(); refuseAndClose(refusal); return }
         forward(opened)
     }
     /// Every other normal selector requires the endpoint that only a successful normal hello can create.
@@ -388,15 +394,6 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
         }, refuse: { reply(nil) })
     }
 
-    func auditUpgradeHello(reply: @escaping @Sendable (UInt64) -> Void) {
-        hello({ $0.auditUpgradeHello(reply: reply) }, refuse: { reply(0) })
-    }
-    func auditUpgradeProgress(reply: @escaping @Sendable (Data?) -> Void) {
-        normal({ $0.auditUpgradeProgress(reply: reply) }, refuse: { reply(nil) })
-    }
-    func performAuditUpgrade(_ expected: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-        normal({ $0.performAuditUpgrade(expected, authorization: authorization, reply: reply) }, refuse: { reply(nil) })
-    }
     func portableImportRecoveryHello(reply: @escaping @Sendable (UInt64) -> Void) {
         hello({ $0.portableImportRecoveryHello(reply: reply) }, refuse: { reply(0) })
     }
@@ -411,39 +408,6 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
     }
     func performPortableImport(_ request: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
         normal({ $0.performPortableImport(request, authorization: authorization, reply: reply) }, refuse: { reply(nil) })
-    }
-    func gatewaySettingsHello(reply: @escaping @Sendable (UInt64) -> Void) {
-        hello({ $0.gatewaySettingsHello(reply: reply) }, refuse: { reply(0) })
-    }
-    func gatewaySettingsProgress(reply: @escaping @Sendable (Data?) -> Void) {
-        normal({ $0.gatewaySettingsProgress(reply: reply) }, refuse: { reply(nil) })
-    }
-    func retainGatewaySettings(_ expected: Data, selection: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-        normal({ $0.retainGatewaySettings(expected, selection: selection, authorization: authorization, reply: reply) }, refuse: { reply(nil) })
-    }
-    func resumeGatewaySettings(_ expected: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-        normal({ $0.resumeGatewaySettings(expected, authorization: authorization, reply: reply) }, refuse: { reply(nil) })
-    }
-    func gatewayActivationHello(reply: @escaping @Sendable (UInt64) -> Void) {
-        hello({ $0.gatewayActivationHello(reply: reply) }, refuse: { reply(0) })
-    }
-    func gatewayActivationProgress(reply: @escaping @Sendable (Data?) -> Void) {
-        normal({ $0.gatewayActivationProgress(reply: reply) }, refuse: { reply(nil) })
-    }
-    func activateGateway(_ expected: Data, settings: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-        normal({ $0.activateGateway(expected, settings: settings, authorization: authorization, reply: reply) }, refuse: { reply(nil) })
-    }
-    func gatewayHello(reply: @escaping @Sendable (UInt64) -> Void) {
-        hello({ $0.gatewayHello(reply: reply) }, refuse: { reply(0) })
-    }
-    func gatewayProgress(reply: @escaping @Sendable (Data?) -> Void) {
-        normal({ $0.gatewayProgress(reply: reply) }, refuse: { reply(nil) })
-    }
-    func prepareGateway(_ expected: Data, choices: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-        normal({ $0.prepareGateway(expected, choices: choices, authorization: authorization, reply: reply) }, refuse: { reply(nil) })
-    }
-    func resumeGatewayJournal(_ expected: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-        normal({ $0.resumeGatewayJournal(expected, authorization: authorization, reply: reply) }, refuse: { reply(nil) })
     }
     func activationHello(reply: @escaping @Sendable (UInt64) -> Void) {
         hello({ $0.activationHello(reply: reply) }, refuse: { reply(0) })

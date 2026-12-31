@@ -39,38 +39,12 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
             record("performRetainedActivation:authorization:reply:")
             reply(Data([1]))
         }
-        func auditUpgradeHello(reply: @escaping @Sendable (UInt64) -> Void) { record("auditUpgradeHelloWithReply:"); reply(1) }
-        func auditUpgradeProgress(reply: @escaping @Sendable (Data?) -> Void) { record("auditUpgradeProgressWithReply:"); reply(Data([1])) }
-        func performAuditUpgrade(_ expected: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-            record("performAuditUpgrade:authorization:reply:"); reply(Data([1]))
-        }
         func portableImportRecoveryHello(reply: @escaping @Sendable (UInt64) -> Void) { record("portableImportRecoveryHelloWithReply:"); reply(1) }
         func portableImportRecovery(reply: @escaping @Sendable (Data?) -> Void) { record("portableImportRecoveryWithReply:"); reply(Data([1])) }
         func portableImportHello(reply: @escaping @Sendable (UInt64) -> Void) { record("portableImportHelloWithReply:"); reply(1) }
         func portableImportProgress(reply: @escaping @Sendable (Data?) -> Void) { record("portableImportProgressWithReply:"); reply(Data([1])) }
         func performPortableImport(_ request: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
             record("performPortableImport:authorization:reply:"); reply(Data([1]))
-        }
-        func gatewaySettingsHello(reply: @escaping @Sendable (UInt64) -> Void) { record("gatewaySettingsHelloWithReply:"); reply(1) }
-        func gatewaySettingsProgress(reply: @escaping @Sendable (Data?) -> Void) { record("gatewaySettingsProgressWithReply:"); reply(Data([1])) }
-        func retainGatewaySettings(_ expected: Data, selection: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-            record("retainGatewaySettings:selection:authorization:reply:"); reply(Data([1]))
-        }
-        func resumeGatewaySettings(_ expected: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-            record("resumeGatewaySettings:authorization:reply:"); reply(Data([1]))
-        }
-        func gatewayActivationHello(reply: @escaping @Sendable (UInt64) -> Void) { record("gatewayActivationHelloWithReply:"); reply(1) }
-        func gatewayActivationProgress(reply: @escaping @Sendable (Data?) -> Void) { record("gatewayActivationProgressWithReply:"); reply(Data([1])) }
-        func activateGateway(_ expected: Data, settings: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-            record("activateGateway:settings:authorization:reply:"); reply(Data([1]))
-        }
-        func gatewayHello(reply: @escaping @Sendable (UInt64) -> Void) { record("gatewayHelloWithReply:"); reply(1) }
-        func gatewayProgress(reply: @escaping @Sendable (Data?) -> Void) { record("gatewayProgressWithReply:"); reply(Data([1])) }
-        func prepareGateway(_ expected: Data, choices: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-            record("prepareGateway:choices:authorization:reply:"); reply(Data([1]))
-        }
-        func resumeGatewayJournal(_ expected: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-            record("resumeGatewayJournal:authorization:reply:"); reply(Data([1]))
         }
         func activationHello(reply: @escaping @Sendable (UInt64) -> Void) { record("activationHelloWithReply:"); reply(1) }
         func activationProgress(reply: @escaping @Sendable (Data?) -> Void) { record("activationProgressWithReply:"); reply(Data([1])) }
@@ -129,6 +103,7 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
         let checks = Mutex(SetupAccountOwner.StatusLaneCheck.verified), touches = Mutex(0)
         let dispatchAllowed = Mutex(true), closeWhileOpening = Mutex(false)
         let clock = Mutex<UInt64>(1)
+        let refusals = Mutex<[String]>([]), openFails = Mutex(false), disconnectWhileOpening = Mutex(false)
         var phaseStatus: ((XPCPeerCredentials) -> SetupPhaseStatus.Observation?)? {
             guard phaseStatusSupported else { return nil }
             return { [unowned self] value in
@@ -146,8 +121,10 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
                 self.selections.withLock { $0.append(mode) }
                 return mode == .statusOnly ? self.statusAllowed.withLock { $0 } : self.normalAllowed.withLock { $0 }
             },
-            openNormal: { [unowned self] _ in
+            openNormal: { [unowned self] close in
                 self.opens.withLock { $0 += 1 }
+                if self.openFails.withLock({ $0 }) { throw AdministrativeSetupError.changedInstallation }
+                if self.disconnectWhileOpening.withLock({ $0 }) { close() }
                 if self.closeWhileOpening.withLock({ $0 }) { self.dispatchAllowed.withLock { $0 = false } }
                 return self.recorder
             },
@@ -168,6 +145,10 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
             },
             recoveryAllowed: { [unowned self] in self.recoveryAllowed.withLock { $0 } },
             onRecoveryHandshake: { [unowned self] in self.recoveryHandshakes.withLock { $0 += 1 } },
+            helloRefused: { [unowned self] refusal, error in
+                let entry = refusal.rawValue + (error.map { " " + SetupProgressDiagnostics.errorCase($0) } ?? "")
+                self.refusals.withLock { $0.append(entry) }
+            },
             invalidate: { [unowned self] in self.invalidations.withLock { $0 += 1 } })
     }
 
@@ -282,8 +263,8 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
     }
 
     /// Every exported normal selector, keyed by its Objective-C name. Hello selectors are the only ones that may open the lane.
-    private static let hellos: Set<String> = ["setupRunHelloWithReply:", "retainedActivationHelloWithReply:", "auditUpgradeHelloWithReply:", "portableImportRecoveryHelloWithReply:", "portableImportHelloWithReply:",
-        "gatewaySettingsHelloWithReply:", "gatewayActivationHelloWithReply:", "gatewayHelloWithReply:", "activationHelloWithReply:", "runtimeHelloWithReply:", "helloWithReply:",
+    private static let hellos: Set<String> = ["setupRunHelloWithReply:", "retainedActivationHelloWithReply:", "portableImportRecoveryHelloWithReply:", "portableImportHelloWithReply:",
+        "activationHelloWithReply:", "runtimeHelloWithReply:", "helloWithReply:",
         "serviceAccountsHelloWithReply:", "enrollmentHelloWithReply:"]
     /// Returns (forwarded, repliedOnce): a nonzero hello or non-nil data reply means the recorder answered.
     nonisolated(unsafe) private static let selectors: [String: (Facade) -> (Bool, Bool)] = {
@@ -306,31 +287,11 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
             "retainedActivationHelloWithReply:": hello { $0.retainedActivationHello(reply: $1) },
             "retainedActivationProgressWithReply:": data { $0.retainedActivationProgress(reply: $1) },
             "performRetainedActivation:authorization:reply:": data { $0.performRetainedActivation(bytes, authorization: bytes, reply: $1) },
-            "auditUpgradeHelloWithReply:": hello { $0.auditUpgradeHello(reply: $1) },
-            "auditUpgradeProgressWithReply:": data { $0.auditUpgradeProgress(reply: $1) },
-            "performAuditUpgrade:authorization:reply:": data { $0.performAuditUpgrade(bytes, authorization: bytes, reply: $1) },
             "portableImportRecoveryHelloWithReply:": hello { $0.portableImportRecoveryHello(reply: $1) },
             "portableImportRecoveryWithReply:": data { $0.portableImportRecovery(reply: $1) },
             "portableImportHelloWithReply:": hello { $0.portableImportHello(reply: $1) },
             "portableImportProgressWithReply:": data { $0.portableImportProgress(reply: $1) },
             "performPortableImport:authorization:reply:": data { $0.performPortableImport(bytes, authorization: bytes, reply: $1) },
-            "gatewaySettingsHelloWithReply:": hello { $0.gatewaySettingsHello(reply: $1) },
-            "gatewaySettingsProgressWithReply:": data { $0.gatewaySettingsProgress(reply: $1) },
-            "retainGatewaySettings:selection:authorization:reply:": data {
-                $0.retainGatewaySettings(bytes, selection: bytes, authorization: bytes, reply: $1)
-            },
-            "resumeGatewaySettings:authorization:reply:": data { $0.resumeGatewaySettings(bytes, authorization: bytes, reply: $1) },
-            "gatewayActivationHelloWithReply:": hello { $0.gatewayActivationHello(reply: $1) },
-            "gatewayActivationProgressWithReply:": data { $0.gatewayActivationProgress(reply: $1) },
-            "activateGateway:settings:authorization:reply:": data {
-                $0.activateGateway(bytes, settings: bytes, authorization: bytes, reply: $1)
-            },
-            "gatewayHelloWithReply:": hello { $0.gatewayHello(reply: $1) },
-            "gatewayProgressWithReply:": data { $0.gatewayProgress(reply: $1) },
-            "prepareGateway:choices:authorization:reply:": data {
-                $0.prepareGateway(bytes, choices: bytes, authorization: bytes, reply: $1)
-            },
-            "resumeGatewayJournal:authorization:reply:": data { $0.resumeGatewayJournal(bytes, authorization: bytes, reply: $1) },
             "activationHelloWithReply:": hello { $0.activationHello(reply: $1) },
             "activationProgressWithReply:": data { $0.activationProgress(reply: $1) },
             "activateRuntime:authorization:reply:": data { $0.activateRuntime(bytes, authorization: bytes, reply: $1) },
@@ -386,12 +347,11 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
     func testEverySelectorOfTheExportedInterfaceHasARouteInThisTest() {
         let routed = Set(Self.selectors.keys).union([Self.statusSelector,
             "recoveryHelloWithReply:", "startRecovery:authorization:reply:", "recoveryProgress:reply:",
-            "uninstallOfferWithReply:", "uninstallBegin:authorization:reply:", "uninstallStatusWithReply:",
-            "uninstallRemovalScopeWithReply:", "uninstallCancel:reply:", "uninstallPrepareFinalizer:authorization:reply:"])
+            "uninstallBegin:reply:", "uninstallStatusWithReply:", "uninstallAdvanceWithReply:"])
         XCTAssertEqual(Self.exportedSelectors(), routed)
         XCTAssertTrue(Self.hellos.isSubset(of: Set(Self.selectors.keys)))
         XCTAssertTrue(Facade.self.instancesRespond(to: NSSelectorFromString(Self.statusSelector)))
-        XCTAssertTrue(Facade.self.instancesRespond(to: NSSelectorFromString("uninstallRemovalScopeWithReply:")))
+        XCTAssertTrue(Facade.self.instancesRespond(to: NSSelectorFromString("uninstallAdvanceWithReply:")))
         for name in Self.selectors.keys { XCTAssertTrue(Facade.self.instancesRespond(to: NSSelectorFromString(name)), name) }
     }
     func testNoNonHelloSelectorOpensTheNormalLaneOnAnUndecidedConnection() {
@@ -452,6 +412,35 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
         let reply = Reply<UInt64>(); failing.hello(reply: reply.callback)
         XCTAssertEqual(reply.only, 0); XCTAssertEqual(failing.state, .closed); XCTAssertEqual(h.invalidations.withLock { $0 }, 1)
         XCTAssertEqual(status(failing, try request()), .some(nil))
+    }
+    func testEachRefusedHelloReportsItsOwnReasonOnceAndClosesTheConnection() throws {
+        let cases: [(reason: String, opens: Int, arrange: (Harness) throws -> Void)] = [
+            ("peer_verification wrong_connection", 0, { $0.verified.withLock { $0 = false } }),
+            ("normal_not_allowed", 0, { $0.dispatchAllowed.withLock { $0 = false } }),
+            ("slot_not_available", 0, { $0.normalAllowed.withLock { $0 = false } }),
+            ("lane_already_selected", 0, { XCTAssertNotNil(self.status($0.facade, try self.request()) ?? nil) }),
+            ("connection_closed", 0, { $0.facade.close() }),
+            ("endpoint_not_opened changed_installation", 1, { $0.openFails.withLock { $0 = true } }),
+            ("closed_during_opening", 1, { $0.disconnectWhileOpening.withLock { $0 = true } }),
+            ("normal_stopped_during_opening", 1, { $0.closeWhileOpening.withLock { $0 = true } }),
+        ]
+        for (reason, opens, arrange) in cases {
+            for name in Self.hellos {
+                let h = Harness()
+                try arrange(h)
+                let result = Self.selectors[name]!(h.facade)
+                XCTAssertFalse(result.0, reason); XCTAssertTrue(result.1, reason)
+                XCTAssertEqual(h.refusals.withLock { $0 }, [reason], name)
+                XCTAssertEqual(h.opens.withLock { $0 }, opens, reason)
+                XCTAssertEqual(h.facade.state, .closed, reason)
+                XCTAssertEqual(h.invalidations.withLock { $0 }, 1, reason)
+            }
+        }
+    }
+    func testAcceptedHellosReportNoRefusal() {
+        let h = Harness()
+        for name in Self.hellos { XCTAssertTrue(Self.selectors[name]!(h.facade).0, name) }
+        XCTAssertEqual(h.refusals.withLock { $0 }, [])
     }
     func testUnverifiedHelloNeverReachesTheOwner() {
         let h = Harness(); h.verified.withLock { $0 = false }
@@ -799,6 +788,27 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
         let id = try XCTUnwrap(slots.reserve())
         XCTAssertTrue(slots.select(.recoveryOnly, id: id)); slots.recoveryHandshake(id)
         XCTAssertEqual(deadlines.withLock { $0 }, [5000])
+    }
+
+    func testRearmingUninstallSlotRejectsStaleTimeouts() throws {
+        let callbacks = Mutex<[@Sendable () -> Void]>([])
+        let slots = try SetupConnectionSlots(maximumConnections: 3, timeoutMilliseconds: 30_000, timer: { _, fire in
+            callbacks.withLock { $0.append(fire) }
+            return {}
+        })
+        try slots.start()
+        defer { slots.close() }
+        let id = try XCTUnwrap(slots.reserve())
+        XCTAssertTrue(slots.select(.uninstallOnly, id: id))
+        slots.touch(id)
+
+        let armed = callbacks.withLock { $0 }
+        XCTAssertEqual(armed.count, 3)
+        for stale in armed.dropLast() { stale() }
+        XCTAssertEqual(slots.mode(id), .uninstallOnly)
+        let expire = try XCTUnwrap(armed.last)
+        expire()
+        XCTAssertNil(slots.mode(id))
     }
 
     func testRecoveryHelloSelectsOneEndpointAndForeignSelectorsPreserveIt() throws {

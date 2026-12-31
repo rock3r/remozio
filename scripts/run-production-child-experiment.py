@@ -15,15 +15,15 @@ ROOT = Path(__file__).resolve().parents[1]
 EXPERIMENT = ROOT / "experiments/production-child"
 NATIVE = ROOT / "macos/core/Sources/RemozioMach"
 SOURCES = {
-    "probe": [EXPERIMENT / "probe.c", NATIVE / "CommandAccountCredentials.c", NATIVE / "CommandMonitor.c", NATIVE / "CommandChildSpecification.c", NATIVE / "CommandMonitorProtocol.c"],
-    "monitor": [ROOT / "macos/app/CommandMonitor/MonitorMain.c", NATIVE / "CommandProcess.c", NATIVE / "CommandChildSpecification.c", NATIVE / "CommandMonitorProtocol.c"],
+    "probe": [EXPERIMENT / "probe.c", EXPERIMENT / "output-helper.c", NATIVE / "CommandOutputRelay.c", NATIVE / "CommandAccountCredentials.c", NATIVE / "CommandMonitor.c", NATIVE / "CommandChildSpecification.c", NATIVE / "CommandMonitorProtocol.c"],
+    "monitor": [ROOT / "macos/app/CommandMonitor/MonitorMain.c", NATIVE / "CommandProcess.c", NATIVE / "CommandChildSpecification.c", NATIVE / "CommandMonitorProtocol.c", NATIVE / "CommandOutputRelay.c"],
     "child": [ROOT / "macos/app/CommandChild/ChildMain.c", NATIVE / "CommandAccountCredentials.c", NATIVE / "CommandChildSpecification.c"],
     "target": [EXPERIMENT / "target.c"],
 }
 
 
 def source_inputs():
-    paths = {Path(__file__).resolve(), EXPERIMENT / "result.h", EXPERIMENT / "owner-controls.c"}
+    paths = {Path(__file__).resolve(), EXPERIMENT / "result.h", EXPERIMENT / "output-helper.h", EXPERIMENT / "owner-controls.c"}
     paths.update(path for group in SOURCES.values() for path in group)
     paths.update((NATIVE / "include").glob("*.h"))
     return {str(path.relative_to(ROOT)): path.read_bytes() for path in sorted(paths)}
@@ -89,7 +89,8 @@ def prepare(directory):
         subprocess.run(["xcrun", "clang", "-target", "arm64-apple-macos26.0", "-std=c11", "-Wall", "-Wextra", "-Werror",
                         "-DREMOZIO_PRODUCTION_CHILD_OWNER_FIXTURE=1", "-I", str(snapshot / (NATIVE / "include").relative_to(ROOT)), "-I", str(snapshot / EXPERIMENT.relative_to(ROOT)),
                         str(snapshot / (EXPERIMENT / "owner-controls.c").relative_to(ROOT)), str(snapshot / (NATIVE / "CommandAccountCredentials.c").relative_to(ROOT)),
-                        str(snapshot / (NATIVE / "CommandChildSpecification.c").relative_to(ROOT)), "-o", str(controls)], check=True, timeout=120)
+                        str(snapshot / (NATIVE / "CommandChildSpecification.c").relative_to(ROOT)),
+                        str(snapshot / (EXPERIMENT / "output-helper.c").relative_to(ROOT)), str(snapshot / (NATIVE / "CommandOutputRelay.c").relative_to(ROOT)), "-o", str(controls)], check=True, timeout=120)
         owner = subprocess.run([str(controls)], check=True, capture_output=True, text=True, timeout=30)
         expected_owner = {"schemaVersion": 1, "ownerControls": 30, "privilegedControlsRun": False, "realProcessesSpawned": 0}
         if json.loads(owner.stdout) != expected_owner:
@@ -100,7 +101,7 @@ def prepare(directory):
     uid = os.getuid()
     inspect = subprocess.run([str(directory / "probe"), "--inspect", str(uid)], check=True,
                              capture_output=True, text=True, timeout=30)
-    expected = {"schemaVersion": 1, "codecControls": 8, "privilegedControlsRun": False}
+    expected = {"schemaVersion": 1, "codecControls": 8, "outputHelperControls": 2, "privilegedControlsRun": False}
     if json.loads(inspect.stdout) != expected:
         raise RuntimeError("Unexpected ordinary frame inspection")
     for name in SOURCES:

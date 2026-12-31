@@ -15,7 +15,7 @@ final class RetainedSetupPromotionGateExclusionTests: XCTestCase {
                 }) { XCTAssertEqual($0 as? PreparationStoreError, .transactionActive) }
                 refusals += 1
             }
-            _ = try f.machine().beginStableAccountPreparation(owner: f.owner, allowedTargetUIDs: [0], disclosureAccepted: true,
+            _ = try f.machine().beginStableAccountPreparation(owner: f.owner, allowedTargetUIDs: [0], disclosureAccepted: true, pairingPolicy: .disabled,
                 expected: f.machine().stableAccountSetupSnapshot(owner: f.owner, candidate: f.candidate),
                 candidate: f.candidate, directory: f.directory, admission: f.admission,
                 makeInitial: f.initial, verifyScoped: verify)
@@ -39,7 +39,7 @@ final class RetainedSetupPromotionGateExclusionTests: XCTestCase {
                 }
                 refusals += 1
             }
-            _ = try f.machine().beginStableAccountPreparation(owner: f.owner, allowedTargetUIDs: [0], disclosureAccepted: true,
+            _ = try f.machine().beginStableAccountPreparation(owner: f.owner, allowedTargetUIDs: [0], disclosureAccepted: true, pairingPolicy: .disabled,
                 expected: f.machine().stableAccountSetupSnapshot(owner: f.owner, candidate: f.candidate),
                 candidate: f.candidate, directory: f.directory, admission: f.admission,
                 makeInitial: f.initial, verifyScoped: verify)

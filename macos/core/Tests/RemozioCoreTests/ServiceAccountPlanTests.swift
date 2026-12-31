@@ -25,7 +25,7 @@ final class ServiceAccountPlanTests: XCTestCase {
         return try .init(setupID: Data(repeating: 5, count: 16), revision: Data(repeating: 6, count: 16), macID: mac,
             installationID: Data(repeating: 7, count: 16), releaseDigest: Data(repeating: 8, count: 32), accountID: accountID,
             ownerUID: owner, directoryID: directoryID, policyBytes: policy.canonicalBytes, initializationBytes: initial.initializationBytes,
-            authorityPublicKey: P256.Signing.PrivateKey().publicKey.x963Representation, storagePrepared: prepared)
+            authorityPublicKey: P256.Signing.PrivateKey().publicKey.x963Representation, storagePrepared: prepared, pairingPolicy: .disabled)
     }
     private func claims(account: Data? = nil) throws -> [ServiceAccountClaim] {
         try [.init(accountID: account ?? accountID, role: .transport, number: 20000, userID: UUID(), groupID: UUID()),
@@ -42,6 +42,19 @@ final class ServiceAccountPlanTests: XCTestCase {
         XCTAssertEqual(Set(plan.claims.map(\.number)).count, 2)
         XCTAssertEqual(Set(plan.claims.flatMap { [$0.userID, $0.groupID] }).count, 4)
         XCTAssertLessThan(try plan.encoded.count, 1024)
+    }
+    func testEachPlanCreatesItsOwnRelaySenderIDAndKeepsIt() throws {
+        let account = try account(), first = try plan(account), second = try plan(account)
+        XCTAssertEqual(first.relaySenderID.count, 16)
+        XCTAssertNotEqual(first.relaySenderID, second.relaySenderID, "Setup creates a random relay sender ID for each installation")
+        XCTAssertNotEqual(first.relaySenderID, first.macID); XCTAssertNotEqual(first.relaySenderID, first.installationID)
+        XCTAssertEqual(try ServiceAccountPlan.decode(first.encoded).relaySenderID, first.relaySenderID)
+        let limits = try CBORLimits(maxBytes: 4096, maxDepth: 3, maxItems: 96)
+        guard case .map(let fields) = try DeterministicCBOR.decode(first.encoded, limits: limits) else { return XCTFail() }
+        var missing = fields; missing[11] = nil
+        XCTAssertThrowsError(try ServiceAccountPlan.decode(DeterministicCBOR.encode(.map(missing), limits: limits)))
+        var short = fields; short[11] = .bytes(Data(repeating: 1, count: 15))
+        XCTAssertThrowsError(try ServiceAccountPlan.decode(DeterministicCBOR.encode(.map(short), limits: limits)))
     }
     func testNamesAreStableAndBoundToTheAccountAndRole() throws {
         let first = try claims(), repeated = try claims(), other = try claims(account: Data(repeating: 10, count: 16))
@@ -227,7 +240,7 @@ final class ServiceAccountPlanTests: XCTestCase {
                         makePlan: (() throws -> ServiceAccountPlan)? = nil,
                         stage: (ServiceAccountPreparation.Stage) throws -> Void = { _ in }) throws -> ServiceAccountPlan {
         try ServiceAccountPreparation.resume(account: account, storage: storage, directory: directory,
-            makePlan: makePlan ?? { value }, verifyCurrent: verify, didStage: stage)
+            makePlan: makePlan ?? { value }, verifyCurrent: verify, verifyBoundary: verify, didStage: stage)
     }
     func testControllerRetainsClaimsBeforeDirectoryWritesAndNeverRepeatsCompletedCreation() throws {
         try storageFixture { _, account, _, storage in

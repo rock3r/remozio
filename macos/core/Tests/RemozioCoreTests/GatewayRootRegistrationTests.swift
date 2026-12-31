@@ -29,7 +29,7 @@ final class GatewayRootRegistrationTests: XCTestCase, @unchecked Sendable {
         }
         func id(_ n: UInt8) -> Data { Data(repeating: n, count: 16) }
         func envelope(_ activation: Bool) throws -> GatewayAuthorityEnvelope {
-            let binding = try GatewayTokenBinding(ownerID: id(1), macID: id(2), accountID: id(3), gatewayID: id(4),
+            let binding = try GatewayTokenBinding(ownerID: id(1), macID: id(2), accountID: id(3), relaySenderID: id(4),
                 lifecycleEpoch: id(5), phoneID: id(6), enrollmentEpoch: id(7), candidateID: id(8),
                 tokenDigest: Data(SHA256.hash(data: Data(token.utf8))), challenge: Data(repeating: 9, count: 32),
                 enrollmentTag: Data(repeating: 10, count: 32))

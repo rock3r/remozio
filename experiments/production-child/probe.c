@@ -1,6 +1,7 @@
 /* Actual product monitor and child. No credential substitution or service installation. */
 #include "RemozioCommandCredentials.h"
 #include "RemozioCommandMonitor.h"
+#include "output-helper.h"
 #include "result.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -244,7 +245,9 @@ int main(int argc, char **argv) {
             }
             remozio_child_spec_close(&spec);
         }
-        puts("{\"schemaVersion\":1,\"codecControls\":8,\"privilegedControlsRun\":false}"); return 0;
+        /* An ordinary account cannot start the helper's job, whoever it names. */
+        if (!output_helper_observations_work() || output_helper_control(monitor_path, target.uid, target.gid, true)) return 71;
+        puts("{\"schemaVersion\":1,\"codecControls\":8,\"outputHelperControls\":2,\"privilegedControlsRun\":false}"); return 0;
     }
     if (!protected_helpers()) return 78;
     long limit = sysconf(_SC_NGROUPS_MAX);
@@ -284,6 +287,16 @@ int main(int argc, char **argv) {
         }
         else passed++;
     }
+    int helper_passed = 0;
+    for (int i = 0; !failure && i < 2; ++i) {
+        bool refused = i == 1;
+        int stage = output_helper_control(monitor_path, refused ? 0 : target.uid, refused ? 0 : target.gid, refused);
+        if (stage) {
+            fprintf(stderr, "Output helper control %d failed at stage %d.\n", i, stage);
+            if (stage == output_helper_cleanup) all_reaped = false;
+            failure = 1;
+        } else helper_passed++;
+    }
     gid_t after[CAPACITY]; int after_count = getgroups(CAPACITY, after);
     bool unchanged = after_count >= 0 && distinct(after, after_count) == initial_count &&
         !memcmp(initial, after, (size_t)initial_count * sizeof(gid_t)) && !getuid() && !geteuid() &&
@@ -291,9 +304,9 @@ int main(int argc, char **argv) {
     bool removed = false;
     if (all_reaped) removed = unlink(fixture) == 0;
     char summary[512];
-    snprintf(summary, sizeof(summary), "{\"schemaVersion\":1,\"privilegedControlsRun\":true,\"passed\":%d,\"parentCredentialsUnchanged\":%s,\"allOwnedCleanupConfirmed\":%s,\"fixtureRemoved\":%s,\"installedRemozio\":false}\n",
-        passed, unchanged ? "true" : "false", all_reaped ? "true" : "false", removed ? "true" : "false");
+    snprintf(summary, sizeof(summary), "{\"schemaVersion\":1,\"privilegedControlsRun\":true,\"passed\":%d,\"outputHelperControls\":%d,\"parentCredentialsUnchanged\":%s,\"allOwnedCleanupConfirmed\":%s,\"fixtureRemoved\":%s,\"installedRemozio\":false}\n",
+        passed, helper_passed, unchanged ? "true" : "false", all_reaped ? "true" : "false", removed ? "true" : "false");
     fputs(summary, stdout);
-    if (failure || passed != controls || !unchanged || !all_reaped || !removed) fputs(summary, stderr);
-    return !failure && passed == controls && unchanged && all_reaped && removed ? 0 : 71;
+    if (failure || passed != controls || helper_passed != 2 || !unchanged || !all_reaped || !removed) fputs(summary, stderr);
+    return !failure && passed == controls && helper_passed == 2 && unchanged && all_reaped && removed ? 0 : 71;
 }

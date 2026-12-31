@@ -74,17 +74,30 @@ public final class AdministrativeSetupXPCListener: NSObject, NSXPCListenerDelega
     }
     public func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
         lock.withLock {
-            guard getuid() == 0, geteuid() == 0, listener === self.listener, running, !closed,
-                  let id = registry.reserve() else { connection.invalidate(); return false }
+            guard getuid() == 0, geteuid() == 0, listener === self.listener, running, !closed else {
+                connection.invalidate(); return false
+            }
+            var diagnostic = SetupProgressDiagnostics(.listener, phase: .reserveSlot)
+            guard let id = registry.reserve() else {
+                diagnostic.failed(AdministrativeSetupChannelError.busy)
+                connection.invalidate(); return false
+            }
             do {
+                diagnostic.begin(.verifyPeer)
                 let uid = connection.effectiveUserIdentifier
                 guard uid > 0, uid < UInt32.max else { throw AdministrativeSetupError.wrongAccount }
                 let policy = try XPCPeerPolicy(teamID: teamID, componentIdentifier: appIdentifier,
                     approvedCodeDirectoryHashes: appHashes, expectedUserID: uid)
                 let facade = try Self.facade(connection: connection, policy: policy, routing: routing, registry: registry, id: id, nativeRecoveryContext: nativeRecoveryContext, uninstallOwner: uninstallOwner)
                 let retained = NativeAdministrativeSetupConnection(connection: connection, facade: facade)
-                return registry.install(retained, id: id)
-            } catch { registry.remove(id); connection.invalidate(); return false }
+                diagnostic.begin(.installConnection)
+                let accepted = registry.install(retained, id: id)
+                if !accepted { diagnostic.failed(AdministrativeSetupChannelError.closed) }
+                return accepted
+            } catch {
+                diagnostic.failed(error)
+                registry.remove(id); connection.invalidate(); return false
+            }
         }
     }
     static func statusApplicabilityReader(available: Bool, routing: AdministrativeSetupLifecycle.Routing)
@@ -110,6 +123,7 @@ public final class AdministrativeSetupXPCListener: NSObject, NSXPCListenerDelega
             status: { routing.status($0) },
             statusV3: statusApplicabilityReader(available: nativeRecoveryContext?.supportsStatusApplicability == true, routing: routing),
             phaseStatus: nativeRecoveryContext?.supportsPhaseStatus == true ? { routing.setupPhaseStatus($0) } : nil,
+            serviceStatus: nativeRecoveryContext?.supportsServiceStatus == true ? { routing.serviceStatus($0) } : nil,
             check: { routing.checkStatus() },
             touch: { [weak registry] in registry?.touch(id) },
             normalAllowed: { routing.allowsNormal },

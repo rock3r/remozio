@@ -5,6 +5,7 @@ import OSLog
 import Security
 import SQLite3
 import RemozioProtocol
+import Synchronization
 
 private final class AuthorityJournalLock {
     private let underlying = NSRecursiveLock()
@@ -64,6 +65,11 @@ public final class AuthorityJournal: @unchecked Sendable {
     private var commandPollIntervalMilliseconds: Int?
     private var commandRuntimeChecks: [Data: () throws -> Void] = [:]
     private var commandStreamChecks: [Data: () throws -> Void] = [:]
+
+    /// Phones that opened an approval connection since this process started. Display data only.
+    private let phoneConnections = Mutex(Set<DeliveryRecipient>())
+    var connectedPhones: Set<DeliveryRecipient> { phoneConnections.withLock { $0 } }
+    func recordConnection(of phone: DeliveryRecipient) { phoneConnections.withLock { _ = $0.insert(phone) } }
 
     /// Transfer exclusive ownership. The caller must not keep another user of this connection.
     public convenience init(database: sending JournalDatabase) {
@@ -340,6 +346,17 @@ public final class AuthorityJournal: @unchecked Sendable {
         try withPairingRequestOwner { requests in
             try requests.revokePairedPhone(selection, eventID: eventID, verifyHost: validateSetupCode,
                 recheckAdministrator: recheckAdministrator)
+        }
+    }
+
+    /// The lock of this owner also covers the last list check of a new request, so none can slip past a change.
+    func changeAllowedTargetUsers(_ change: AllowedTargetUsersChange, store: AllowedTargetUserStore,
+                                  now: () throws -> AuthorityMoment, receiptTimeMs: UInt64?,
+                                  recheckAdministrator: () throws -> Void,
+                                  validateSetupCode: (JournalTransaction) throws -> Void) throws -> AllowedTargetUsers {
+        try withPairingRequestOwner { requests in
+            try requests.changeAllowedTargetUsers(change, store: store, now: now(), receiptTimeMs: receiptTimeMs,
+                verifyHost: validateSetupCode, recheckAdministrator: recheckAdministrator)
         }
     }
 

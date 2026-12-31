@@ -4,7 +4,9 @@ The push relay lets your Mac wake your phone when a command waits for your appro
 
 Each person who uses Remozio runs their own relay. No public build of Remozio points at anybody's relay.
 
-Status: the Mac app does not use the relay yet. That change follows in issue #1185. Until then, steps 3 and 4 below describe the planned Mac settings.
+The same Worker can also pass encrypted data between the phone and the Mac when they are not on the same network. This part is optional. See [Use the phone on another network](#use-the-phone-on-another-network).
+
+Status: the Mac app and the Android app use the relay for push notifications.
 
 ## What the relay does
 
@@ -18,6 +20,7 @@ The relay accepts requests only from Macs that you allow. A Mac can only reach t
 |---|---|
 | Worker secrets | Your Firebase service account, a key that encrypts phone tokens, and one public key for each Mac you allow |
 | One Durable Object for each Mac | An encrypted FCM token for each paired phone (at most 16), the identifiers of requests from the last 10 minutes, and rate-limit counters |
+| A second Durable Object for each Mac that relays | A hash of each phone's relay secret, the Mac's public key, the identifiers of requests from the last 10 minutes, and the daily budgets |
 
 The relay does not store or log commands, phone names, request bodies, phone tokens or IP addresses. Each request writes one log line with the operation, the HTTP status and the first 8 characters of a hash of the Mac's key.
 
@@ -102,9 +105,38 @@ Pair the phone with the Mac as usual. The Mac registers the phone with the relay
 
 In the Android app, open **Settings > Notifications** and import the `google-services.json` from step 1. You only do this once.
 
+## Use the phone on another network
+
+Status: the Mac app and the Android app both support this. It was tested on 29 December 2026 with a real Mac, a Pixel 11 Pro and a deployed relay behind Access. Issue #1419 lists what is still untested.
+
+The phone and the Mac keep their own encrypted connection, and the relay only passes its data. The relay cannot read a request and cannot approve one.
+
+This part works only behind [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/), which stops strangers before they reach the Worker. Push works without it. In Cloudflare Zero Trust:
+
+1. Create a service token.
+2. On the Mac, open **Remozio > Settings > Push notifications** and save the token's Client ID and Client Secret. Do this **before the next step**: once Access is active, it refuses every request without the token, and push notifications stop.
+3. Create a self-hosted Access application for the relay's exact address, for example `remozio-push-relay.<your-subdomain>.workers.dev`. Use an address and not the Worker itself, because Access for a whole Worker refuses WebSocket connections.
+4. Give it one policy with the action **Service Auth** that includes this token.
+5. Wait until the Mac's settings say that Cloudflare Access protects the relay.
+6. Open Remozio on the phone once while it is on the same network as the Mac. The Mac then gives the phone its access to the relay.
+
+A new Access application needs about half a minute until it works everywhere. During this time, some requests can still pass without the token, so do not trust one single check. The Mac asks every 10 seconds for two minutes, and then every 10 minutes. **Check** in the settings starts this again.
+
+When Access refuses a request, its answer is status 403 with a web page, not the error format of the relay. The Mac's settings then say that Access refused the token.
+
+The Mac keeps the token in Remozio's protected storage and sends it only to the relay address that you saved it for. The app never shows the secret again. A new relay address deletes the token, an uninstall deletes it with the other data, and the setup export does not contain it. A deleted token still works for anyone who has a copy, so rotate it in Cloudflare if you think that somebody does.
+
+**After you lose a phone,** do these steps in this order:
+
+1. Remove the phone on the Mac. This also ends the phone's open connections at the relay.
+2. In Cloudflare Zero Trust, **rotate** the service token. You cannot delete a token that an Access policy uses. The token keeps its client ID and gets a new secret. Cloudflare refuses the old secret after about 20 seconds.
+3. On the Mac, select **Replace Token** in the push notification settings and enter the new secret. Your other phones need it too.
+
+After step 1, the lost phone cannot reach your Mac anymore, but it still has the old token. With it, somebody could use up the free daily requests of your Cloudflare account, and then push notifications stop too. Do not rotate the token first: Access would then also refuse the Mac's request to remove the phone, until the Mac has the new secret.
+
 ## Remove a Mac
 
-Delete that Mac's secret. Its requests stop at once:
+Delete that Mac's secret. Its requests stop at once, and its open relay connections end at the next message:
 
 ```sh
 cf workers secrets delete MAC_KEY_0123456789abcdef --worker remozio-push-relay
@@ -151,11 +183,13 @@ Every body has `ts`, the time in Unix seconds, and `id`, 16 random bytes. The re
 
 | Operation | Other body fields | Reply on success |
 |---|---|---|
-| `info` | none | `{"result":"ok","project_id":...,"package":...}` |
+| `info` | none | `{"result":"ok","project_id":...,"package":...,"relay":...}` |
 | `register` | `phone` (32 bytes), `token` (the FCM token) | `{"result":"ok"}`, or status 409 with `{"result":"phone_limit"}` |
 | `challenge` | `phone`, `candidate` (16 bytes), `challenge` (32 bytes), `enrollment` (32 bytes) | `{"result": "sent" \| "unknown_phone" \| "unregistered" \| "wrong_project"}` |
-| `wake` | `phone`, `wake` (32 bytes), `enrollment` (32 bytes), `ttl` (1 to 60 seconds) | the same as `challenge` |
+| `wake` | `phone`, `wake` (32 bytes), `enrollment` (32 bytes), `ttl` (1 to 300 seconds) | the same as `challenge` |
 | `revoke` | `phone` | `{"result":"ok"}`, also when the phone was not registered |
+
+The relay between the phone and the Mac has its own document, [RELAY-PROTOCOL.md](RELAY-PROTOCOL.md). It also describes the operation `relay-allow` and the values of `relay`.
 
 `unregistered` means that Firebase no longer knows the phone's token. `wrong_project` means that the token belongs to another Firebase project. In both cases the relay deletes the phone, and the Mac asks the phone to register again.
 
@@ -169,4 +203,4 @@ npm test
 npm run typecheck
 ```
 
-The tests run the Worker in the local Workers runtime. They make new test keys on each run, and they replace every request to Google with a fake, so they need no Cloudflare or Firebase account.
+The tests run the Worker in the local Workers runtime. They make new test keys on each run, and they replace every request to Google with a fake, so they need no Cloudflare or Firebase account. They also decide for each request whether Cloudflare Access let it through, so they do not test Access itself.

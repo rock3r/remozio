@@ -68,6 +68,12 @@ actor AdministrativeSetupLifecycle {
             lock.unlock()
             return owner?.setupPhaseObservation(authenticatedPeer: peer)
         }
+        func serviceStatus(_ peer: XPCPeerCredentials) -> [SetupServiceStatus.Observation]? {
+            guard getpid() == process, lock.try() else { return nil }
+            let owner = current == .serving ? self.owner : nil
+            lock.unlock()
+            return owner?.serviceStatus(authenticatedPeer: peer)
+        }
 
         func statusApplicability(_ peer: XPCPeerCredentials) -> SetupRetainedStatusProjection {
             guard getpid() == process, lock.try() else { return .unavailable }
@@ -374,7 +380,7 @@ actor AdministrativeSetupLifecycle {
                     do { try await timing.sleep(timing.now().advanced(by: .seconds(60))) } catch { return }
                     continue
                 }
-                if error is SetupAccountOwner.MaintenanceRecoveryAdmissionError || error is SetupAuditUpgradeWorkExecutor.BusyBeforeBody {
+                if error is SetupAccountOwner.MaintenanceRecoveryAdmissionError || error is SetupMaintenanceWorkExecutor.BusyBeforeBody {
                     if let runtime { await waitForDiscoveryAvailability(runtime) }
                     else { do { try await timing.sleep(timing.now().advanced(by: .seconds(60))) } catch { return } }
                     continue

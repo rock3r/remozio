@@ -94,11 +94,18 @@ public struct PairedPhoneSnapshot: Sendable {
     public let gatewayInconclusiveSinceUnixMillis: UInt64?
     public let repairNotices: [DeliveryRecipient: PhoneRepairNoticeFrame.Reason]
     public let phonesRequiringNewPairing: [Data]
+    /// Names that the phones gave themselves, by phone ID. A phone without a name is absent.
+    public let phoneNames: [Data: String]
+    /// Phones that opened an approval connection since the approval service started.
+    public let connectedPhones: Set<DeliveryRecipient>
+    /// Phones that the push relay can wake for a request. Nil when this Mac has no push relay.
+    public let wakeablePhones: Set<DeliveryRecipient>?
 
     init(macID: Data, accountID: Data, revision: UUID, phones: [DeliveryRecipient], rePairablePhones: [DeliveryRecipient],
          revocationAvailability: PairedPhoneRevocationAvailability, gatewayRevocationHealth: GatewayRevocationHealth,
          gatewayInconclusiveSinceUnixMillis: UInt64?, repairNotices: [DeliveryRecipient: PhoneRepairNoticeFrame.Reason] = [:],
-         phonesRequiringNewPairing: [Data] = []) {
+         phonesRequiringNewPairing: [Data] = [], phoneNames: [Data: String] = [:],
+         connectedPhones: Set<DeliveryRecipient> = [], wakeablePhones: Set<DeliveryRecipient>? = nil) {
         self.macID = macID
         self.accountID = accountID
         self.revision = revision
@@ -109,6 +116,9 @@ public struct PairedPhoneSnapshot: Sendable {
         self.gatewayInconclusiveSinceUnixMillis = gatewayInconclusiveSinceUnixMillis
         self.repairNotices = repairNotices
         self.phonesRequiringNewPairing = phonesRequiringNewPairing
+        self.phoneNames = phoneNames
+        self.connectedPhones = connectedPhones
+        self.wakeablePhones = wakeablePhones
     }
 
     public var gatewayRevocationStatus: GatewayRevocationStatus {
@@ -142,15 +152,19 @@ public struct PairedPhoneSnapshot: Sendable {
         }
         if includeRePairRestrictions {
             fields.append(.array(phonesRequiringNewPairing.sorted { $0.lexicographicallyPrecedes($1) }.map(CBORValue.bytes)))
+            fields.append(.array(phoneNames.sorted { $0.key.lexicographicallyPrecedes($1.key) }.map { .array([.bytes($0.key), .text($0.value)]) }))
+            fields.append(.array(phones.map { .unsigned(connectedPhones.contains($0) ? 1 : 0) }))
+            fields.append(wakeablePhones.map { wakeable in .array(phones.map { .unsigned(wakeable.contains($0) ? 1 : 0) }) } ?? .null)
         }
-        return try DeterministicCBOR.encode(.array(fields), limits: Self.limits(includeRepairNotices))
+        return try DeterministicCBOR.encode(.array(fields), limits: Self.limits(includeRepairNotices: includeRepairNotices, includeNames: includeRePairRestrictions))
     }
 
     static func decode(_ data: Data, macID: Data, accountID: Data, includeRePair: Bool = false,
                        includeRepairNotices: Bool = false, includeRePairRestrictions: Bool = false) throws -> Self {
-        let fieldCount = 7 + (includeRePair ? 1 : 0) + (includeRepairNotices ? 1 : 0) + (includeRePairRestrictions ? 1 : 0)
+        let fieldCount = 7 + (includeRePair ? 1 : 0) + (includeRepairNotices ? 1 : 0) + (includeRePairRestrictions ? 4 : 0)
         guard !includeRepairNotices || includeRePair, !includeRePairRestrictions || includeRepairNotices,
-              case .array(let fields) = try DeterministicCBOR.decode(data, limits: limits(includeRepairNotices)),
+              case .array(let fields) = try DeterministicCBOR.decode(data, limits: limits(
+                  includeRepairNotices: includeRepairNotices, includeNames: includeRePairRestrictions)),
               fields.count == fieldCount, fields[0] == .bytes(macID), fields[1] == .bytes(accountID),
               case .bytes(let revision) = fields[2], revision.count == 16, case .array(let rows) = fields[3],
               case .unsigned(let availability) = fields[4],
@@ -196,6 +210,9 @@ public struct PairedPhoneSnapshot: Sendable {
             }
         }
         let restricted: [Data]
+        var names: [Data: String] = [:]
+        var connected: Set<DeliveryRecipient> = []
+        var wakeable: Set<DeliveryRecipient>?
         if includeRePairRestrictions {
             guard case .array(let values) = fields[9],
                   phones.count + rePairablePhones.count + values.count <= EnrollmentJournal.maximumRows else {
@@ -211,6 +228,25 @@ public struct PairedPhoneSnapshot: Sendable {
                   Set(restricted).isDisjoint(with: (phones + rePairablePhones).map(\.phoneID)) else {
                 throw AuthorityPairingChannelError.invalidMessage
             }
+            guard case .array(let named) = fields[10], named.count <= EnrollmentJournal.maximumRows else {
+                throw AuthorityPairingChannelError.invalidMessage
+            }
+            for value in named {
+                guard case .array(let row) = value, row.count == 2, case .bytes(let phoneID) = row[0], phoneID.count == 16,
+                      case .text(let name) = row[1], PairingPhoneName.isValid(name),
+                      names.updateValue(name, forKey: phoneID) == nil else {
+                    throw AuthorityPairingChannelError.invalidMessage
+                }
+            }
+            func marked(_ field: CBORValue) throws -> Set<DeliveryRecipient> {
+                guard case .array(let marks) = field, marks.count == phones.count,
+                      marks.allSatisfy({ $0 == .unsigned(0) || $0 == .unsigned(1) }) else {
+                    throw AuthorityPairingChannelError.invalidMessage
+                }
+                return Set(zip(phones, marks).filter { $0.1 == .unsigned(1) }.map(\.0))
+            }
+            connected = try marked(fields[11])
+            wakeable = fields[12] == .null ? nil : try marked(fields[12])
         } else {
             restricted = []
         }
@@ -222,7 +258,8 @@ public struct PairedPhoneSnapshot: Sendable {
         }
         let result = try Self(macID: macID, accountID: accountID, revision: GatewayHostSnapshot.uuid(revision),
             phones: phones, rePairablePhones: rePairablePhones, revocationAvailability: revocationAvailability, gatewayRevocationHealth: gatewayRevocationHealth,
-            gatewayInconclusiveSinceUnixMillis: inconclusiveSince, repairNotices: repairNotices, phonesRequiringNewPairing: restricted)
+            gatewayInconclusiveSinceUnixMillis: inconclusiveSince, repairNotices: repairNotices, phonesRequiringNewPairing: restricted,
+            phoneNames: names, connectedPhones: connected, wakeablePhones: wakeable)
         guard try result.encode(includeRePair: includeRePair, includeRepairNotices: includeRepairNotices,
                                 includeRePairRestrictions: includeRePairRestrictions) == data else {
             throw AuthorityPairingChannelError.invalidMessage
@@ -230,7 +267,9 @@ public struct PairedPhoneSnapshot: Sendable {
         return result
     }
 
-    private static func limits(_ includeRepairNotices: Bool) throws -> CBORLimits {
-        try .init(maxBytes: 38_000, maxDepth: 4, maxItems: includeRepairNotices ? 4_150 : 3_100)
+    /// The byte limits stay below the 132,000 bytes that the app accepts in one reply.
+    private static func limits(includeRepairNotices: Bool, includeNames: Bool) throws -> CBORLimits {
+        if includeNames { return try .init(maxBytes: 126_000, maxDepth: 4, maxItems: 9_350) }
+        return try .init(maxBytes: 38_000, maxDepth: 4, maxItems: includeRepairNotices ? 4_150 : 3_100)
     }
 }

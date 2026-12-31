@@ -18,6 +18,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+internal const val ROUTING_REFRESH_MILLIS = 10_000L
+internal const val ROUTING_FRESHNESS_MILLIS = 30_000L
+internal const val ROUTING_TIMEOUT_MILLIS = 30_000L
+
 internal sealed interface ForegroundRoutingState {
     data object Stopped : ForegroundRoutingState
     data object Loading : ForegroundRoutingState
@@ -27,7 +31,9 @@ internal sealed interface ForegroundRoutingState {
 
 /** Navigation shares these jobs. A replacement foreground host waits for the previous host's cleanup. */
 internal class ForegroundRoutingConnections(private val acquireActive: suspend () -> List<StoredRoutingOwner>,
-                                            private val refreshMillis: () -> Long) {
+                                            private val models: MacModels? = null,
+                                            /** Null ends the regular reads of this Mac until the next [refresh]. */
+                                            private val refreshMillis: (CborValue.Bytes) -> Long?) {
     private class Running(val connection: MacRoutingConnection, val job: Job)
     private val running = Mutex()
     private val changes = Channel<Unit>(Channel.CONFLATED)
@@ -72,7 +78,8 @@ internal class ForegroundRoutingConnections(private val acquireActive: suspend (
                             try {
                                 while (isActive) {
                                     connection.refresh()
-                                    val interval = refreshMillis(); require(interval > 0)
+                                    connection.state.value.observation?.response?.macModel?.let { models?.save(owner.recordID, it) }
+                                    val interval = refreshMillis(owner.recordID) ?: break; require(interval > 0)
                                     delay(interval)
                                 }
                             } catch (cancelled: CancellationException) { throw cancelled }
@@ -80,6 +87,7 @@ internal class ForegroundRoutingConnections(private val acquireActive: suspend (
                         })
                     }
                     currentCoroutineContext().ensureActive()
+                    models?.retain(owners.map { it.recordID })
                     mutableState.value = ForegroundRoutingState.Ready(owners)
                 }
             } finally {

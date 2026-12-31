@@ -21,8 +21,8 @@ enum MachineUpdateRestartPlacement {
                         prepared: ReleaseDestinationLease) throws {
         try record.requireParents(installed: installed, prepared: prepared)
         guard record.phase == .observed,
-              try installed.preparationCopyIdentity(name: record.installedName) == record.preparedIdentity,
-              try prepared.preparationCopyIdentity(name: record.preparedName) == record.previousIdentity else {
+              try installed.storedCopyIdentity(name: record.installedName) == record.preparedIdentity,
+              try prepared.storedCopyIdentity(name: record.preparedName) == record.previousIdentity else {
             throw MachineUpdateReplacementError.changedBinding
         }
     }

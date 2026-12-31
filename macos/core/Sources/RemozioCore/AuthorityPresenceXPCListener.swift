@@ -6,7 +6,7 @@ public struct AuthorityPresenceEndpointConfiguration: Sendable {
     public let serviceName: String
     public let appPolicy: XPCPeerPolicy
     public init(serviceName: String, appPolicy: XPCPeerPolicy) throws {
-        guard GatewayWakeEndpointConfiguration.validServiceName(serviceName),
+        guard MacServiceNamespace.validServiceName(serviceName),
               appPolicy.expectedUserID > 0, appPolicy.expectedUserID < UInt32.max else { throw AuthorityPresenceError.invalidConfiguration }
         self.serviceName = serviceName; self.appPolicy = appPolicy
     }
@@ -47,6 +47,7 @@ public final class AuthorityPresenceXPCListener: NSObject, NSXPCListenerDelegate
     private let presence: AuthorityPresenceRuntime
     private let access: AuthorityPresenceAccess
     let pairingAccess: AuthorityPairingSetupAccess?
+    private let pushRelay: PushRelayRoot?
     let maintenancePairingOwners: AuthorityMaintenancePairingOwners?
     private let clock: AuthorityClock
     private var maintenance: AuthorityMaintenanceConnections?, setupPolicy: XPCPeerPolicy?
@@ -57,12 +58,13 @@ public final class AuthorityPresenceXPCListener: NSObject, NSXPCListenerDelegate
                 presence: AuthorityPresenceRuntime, clock: AuthorityClock,
                 pairingConfiguration: AuthorityPairingSetupConfiguration? = nil, signer: EnclaveAuthorityRequestSigner? = nil,
                 minimumEnvelopeVersion: UInt64 = 1, auditVersions: Set<UInt64> = [], maximumConnections: Int = 4, handshakeTimeoutMilliseconds: UInt64 = 5000,
-                maximumOperations: Int = 4, gatewayRevocations: AuthorityGatewayRevocationState? = nil) throws {
+                maximumOperations: Int = 4,
+                pushRelay: PushRelayRoot? = nil, commandPolicyPath: String? = nil) throws {
         try self.init(configuration: configuration, journal: journal, presence: presence, clock: clock,
             pairingConfiguration: pairingConfiguration, signer: signer, minimumEnvelopeVersion: minimumEnvelopeVersion,
             auditVersions: auditVersions, maximumConnections: maximumConnections,
             handshakeTimeoutMilliseconds: handshakeTimeoutMilliseconds, maximumOperations: maximumOperations,
-            gatewayRevocations: gatewayRevocations, owned: nil)
+            pushRelay: pushRelay, commandPolicyPath: commandPolicyPath, owned: nil)
     }
     static func openOwned(configuration: AuthorityPresenceEndpointConfiguration, journal: AuthorityJournal,
         presence: AuthorityPresenceRuntime, clock: AuthorityClock, controls: OwnedControls, maximumConnections: Int = 1) throws -> AuthorityPresenceXPCListener {
@@ -74,8 +76,9 @@ public final class AuthorityPresenceXPCListener: NSObject, NSXPCListenerDelegate
                 presence: AuthorityPresenceRuntime, clock: AuthorityClock,
                 pairingConfiguration: AuthorityPairingSetupConfiguration? = nil, signer: EnclaveAuthorityRequestSigner? = nil,
                 minimumEnvelopeVersion: UInt64 = 1, auditVersions: Set<UInt64> = [], maximumConnections: Int = 4, handshakeTimeoutMilliseconds: UInt64 = 5000,
-                maximumOperations: Int = 4, gatewayRevocations: AuthorityGatewayRevocationState? = nil, owned: OwnedControls?) throws {
-        self.owned = owned
+                maximumOperations: Int = 4,
+                pushRelay: PushRelayRoot? = nil, commandPolicyPath: String? = nil, owned: OwnedControls?) throws {
+        self.owned = owned; self.pushRelay = pushRelay
         registry = try AuthorityConnectionRegistry(maximum: maximumConnections, timeoutMilliseconds: handshakeTimeoutMilliseconds)
         budget = try AuthorityXPCWorkBudget(maximum: maximumOperations)
         policy = configuration.appPolicy; self.presence = presence; self.clock = clock
@@ -87,11 +90,14 @@ public final class AuthorityPresenceXPCListener: NSObject, NSXPCListenerDelegate
             }
             pairingAccess = try .init(journal: journal, signer: signer, appPolicy: configuration.appPolicy,
                 configuration: pairingConfiguration, minimumEnvelopeVersion: minimumEnvelopeVersion, auditVersions: auditVersions,
-                now: { try clock.now() }, gatewayRevocations: gatewayRevocations)
+                allowedUsers: commandPolicyPath.map(AllowedTargetUserStore.init(path:)), now: { try clock.now() })
         } else { pairingAccess = nil }
         maintenancePairingOwners = pairingAccess.map { .init(admission: $0.maintenanceAdmission) }
         listener = owned?.listener ?? NSXPCListener(machServiceName: configuration.serviceName)
         super.init()
+        if pushRelay != nil, pairingAccess == nil {
+            PushRelaySettingsDiagnostic.recordUnconfiguredEndpoint()
+        }
         if let owned { owned.configure(policy.requirement) } else { policy.configure(listener) }; listener.delegate = self
     }
     deinit {
@@ -170,7 +176,9 @@ public final class AuthorityPresenceXPCListener: NSObject, NSXPCListenerDelegate
                     }
                     pairing = local
                     connection.exportedInterface = NSXPCInterface(with: AuthorityAppXPCProtocol.self)
-                    connection.exportedObject = AuthorityAppXPCEndpoint(presence: endpoint, pairing: local)
+                    let invocation = XPCInvocationGuard(connection: connection, policy: policy)
+                    let relayControl = pushRelay.map { PushRelayControlEndpoint(relay: $0, verify: { _ = try invocation.verifyInvocation() }) }
+                    connection.exportedObject = AuthorityAppXPCEndpoint(presence: endpoint, pairing: local, pushRelay: relayControl)
                     connection.interruptionHandler = { [weak endpoint, weak local] in local?.close(); endpoint?.close() }
                     connection.invalidationHandler = { [weak endpoint, weak local] in local?.close(); endpoint?.close() }
                 } else { pairing = nil }

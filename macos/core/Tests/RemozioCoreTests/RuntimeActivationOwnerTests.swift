@@ -62,7 +62,7 @@ final class RuntimeActivationOwnerTests: XCTestCase {
                    activation: RuntimeActivationOperations? = nil,
                    makeHostCheck: (() -> SetupAccountOwner.RuntimeHostCheck)? = nil) throws -> SetupAccountOwner {
             try .init(openMachine: open ?? { try self.f.f.open() }, expectedReleaseDigest: f.f.release,
-                resume: { _, _ in throw Interrupted() }, accountCodePolicy: f.f.policy,
+                resume: { _, _ in throw Interrupted() }, accountCodePolicy: f.f.policy, pairingPolicy: .disabled,
                 lookupAccount: { uid in
                     guard uid == self.f.f.identity.uid else { throw AdministrativeSetupError.wrongAccount }; return self.f.f.identity
                 }, activationOperations: activation ?? operations, releaseActivity: activity, makeRuntimeHostCheck: makeHostCheck)
@@ -83,7 +83,7 @@ final class RuntimeActivationOwnerTests: XCTestCase {
         let observed = RuntimeActivationOperations(prepare: operations.prepare, validate: operations.validate,
             register: { job, verify, boundary in
                 try RuntimeJobRegistration.reconcile(job: job, verifyCurrent: verify, verifyBoundary: boundary,
-                    requireMaintenanceOpen: { selected in
+                    afterBootstrap: .current, requireMaintenanceOpen: { selected in
                         try RuntimeMaintenanceBootstrapGuard.requireOpen(selected, installationID: h.f.account.installationID,
                             openMachine: { try h.f.f.open() }, verifyConfiguration: {})
                     }, inspect: {
@@ -106,7 +106,7 @@ final class RuntimeActivationOwnerTests: XCTestCase {
         defer { try? owner.close() }
         let before = try XCTUnwrap(owner.activationProgress(callerUID: getuid()))
         XCTAssertTrue(try owner.resumeActivation(callerUID: getuid(), expected: before).jobsRegistered)
-        XCTAssertEqual(stageSignatures, [3, 9, 11, 13, 15, 17])
+        XCTAssertEqual(stageSignatures, [2, 5, 7, 8, 9, 10])
         XCTAssertEqual(transitions, 1)
         XCTAssertGreaterThan(currents, signed)
         XCTAssertEqual(walks, currents + 2 * signed)

@@ -1,16 +1,18 @@
 package dev.sebastiano.remozio.android.push
 
 import android.content.Context
+import dev.sebastiano.remozio.android.relay.relayRoutes
 import dev.sebastiano.remozio.android.transport.AndroidTransportIdentities
 import dev.sebastiano.remozio.android.transport.AndroidTransportIdentity
-import dev.sebastiano.remozio.android.transport.LocalNetworkSettings
 import dev.sebastiano.remozio.android.transport.androidDirectRoutes
+import dev.sebastiano.remozio.android.transport.logRouteFailure
 import dev.remozio.phone.enrollment.EnrollmentPhase
 import dev.remozio.phone.enrollment.StoredPhoneEnrollment
 import dev.remozio.phone.transport.*
 import dev.remozio.protocol.*
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 
 internal interface PushRecoveryWire : AutoCloseable {
@@ -38,6 +40,12 @@ internal suspend fun androidPushProofWire(context: Context, parent: CoroutineSco
     try { return AndroidProofWire(PhonePushRegistrationChannel.bind(record, carrier.channel, timeoutMillis), carrier.identity) }
     catch (failure: Throwable) { carrier.closeAndJoin(); throw failure }
 }
+internal suspend fun androidPushTestAnswer(context: Context, record: StoredPhoneEnrollment, identifier: ByteArray,
+                                           timeoutMillis: Long): PhonePushRegistrationOutcome = coroutineScope {
+    val carrier = openPushCarrier(context, this, record, EnrolledChannelPurpose.PUSH_REGISTRATION)
+    try { PhonePushRegistrationChannel.bind(record, carrier.channel, timeoutMillis).test(identifier) }
+    finally { carrier.closeAndJoin() }
+}
 private class PushCarrier(val channel: NegotiatedTLSChannel, val identity: AndroidTransportIdentity) {
     suspend fun closeAndJoin() = withContext(NonCancellable) { try { channel.closeAndJoin() } finally { identity.close() } }
 }
@@ -52,10 +60,9 @@ private suspend fun openPushCarrier(context: Context, parent: CoroutineScope, re
         val connector = ApprovalChannelConnector(arrayOf(identity.keyManager), e.transportPublicKey.copyBytes(),
             ChannelScope(e.macID.copyBytes(), e.accountID.copyBytes(), e.phoneID.copyBytes(), e.epoch.copyBytes()),
             emptyList(), emptySet(), PhonePushRecoveryFrame.MAXIMUM_BYTES,
-            trustedMinimum = record.pairing?.minimumEnvelopeVersion ?: 1u, purpose = purpose)
-        val relay = e.relayCredential?.let { credential -> ApprovalCarrierRoute { owner -> RelayConnector().connect(owner, credential) } }
-        channel = connector.connect(parent, androidDirectRoutes(context, e.macID.copyBytes()), relay,
-            directTimeoutMillis = LocalNetworkSettings(context).timeoutSeconds() * 1000L)
+            trustedMinimum = record.pairing?.minimumEnvelopeVersion ?: 1u, purpose = purpose,
+            onRouteFailure = ::logRouteFailure)
+        channel = context.relayRoutes().connect(parent, e.recordID, purpose, connector, androidDirectRoutes(context, e.macID.copyBytes()))
         return PushCarrier(channel, identity)
     } catch (failure: Throwable) {
         withContext(NonCancellable) { try { channel?.closeAndJoin() } finally { identity?.close() } }

@@ -44,7 +44,7 @@ final class RuntimeServiceActivityPreparationTests: XCTestCase {
         var state: RuntimePreparationState { get throws { try machine.runtimePreparation(accountID: account.accountID) } }
         var privatePath: String { privateDirectory.path + "/" + AdministrativeSetupPublication.File.runtimeRecord.name }
         func path(_ role: ServiceAccountRole) -> String { shared.path + "/" + ServiceReleaseActivityBarrier.fileName(role) }
-        func provision(expected: [ServiceAccountRole: PreparationFileIdentity]? = nil) throws -> ServiceReleaseActivityFileProvisioning.Result {
+        func provision(expected: [ServiceAccountRole: UpdateAdmissionLockIdentity]? = nil) throws -> ServiceReleaseActivityFileProvisioning.Result {
             try ServiceReleaseActivityFileProvisioning.prepare(parent: shared, owner: getuid(), groups: [.transport: getgid(), .gateway: getgid()],
                 mode: expected == nil ? .createIfAbsent : .requireExisting, expected: expected, verifyCurrent: { try self.verifyServices(self.services) })
         }

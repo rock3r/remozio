@@ -65,7 +65,7 @@ Platform references: [Keystore AES example](https://developer.android.com/refere
 
 `AuditHistory.list` returns separate Mac/account groups. Snapshot scope comes from the evidence store, including when the store is empty. Duplicate scopes are rejected instead of merging possibly different owners. Device names remain editable UI labels; this model uses stable identities.
 
-Mac, category and outcome filters select records. They never remove gaps, epoch boundaries, conflict warnings or retained reconciliation reports. Null means all values; an empty filter set means none. Each epoch reports its total retained record count separately from the filtered list.
+The list keeps only the latest event of each request in a chain, also when the request continues in a later epoch. Events without a request all stay. A filter selects from these events, so it never matches an earlier state of a request. It never removes gaps, epoch boundaries, conflict warnings or retained reconciliation reports. Each epoch reports its total retained record count separately from the filtered list.
 
 Within an epoch, the list uses descending sequence order. A request timeline uses ascending sequence order and ignores list filters. Timestamps, missing timestamps and unknown outcomes remain unchanged. No method infers a final outcome or offers an action.
 
@@ -98,7 +98,7 @@ stateDiagram-v2
 
 Discovery prioritizes the reported current epoch. Cached old epochs receive explicit cursor checks. Ahead or unavailable old history remains visible while the new epoch can progress. A cached cursor above the reported current head also gets an explicit reconciliation query. Existing records never disappear because a restored Mac reports a lower head.
 
-Each epoch fetch stops at the head observed when that epoch entered the round. Later growth remains a visible gap for the next round. The positive response budget pauses work without discarding the plan; `resume` continues it with fresh query nonces. Pagination fills the earliest available hole and skips already cached records. A head that falls during its own page fetch fails the round, preserving evidence for fresh discovery and reconciliation.
+Each epoch fetch stops at the head observed when that epoch entered the round. Later growth remains a visible gap for the next round. The positive response budget pauses work without discarding the plan; `resume` continues it with fresh query nonces. A host never resumes a paused round by itself, also when a request changes on the Mac. Pagination fills the earliest available hole and skips already cached records. A head that falls during its own page fetch fails the round, preserving evidence for fresh discovery and reconciliation.
 
 `COMPLETE` means this round reached its observed boundaries. It does not mean history has no gaps, outcomes are known, or the Mac is still online. Retention gaps, quarantined conflicts and signed history reports remain in the snapshot. Last-successful-sync advances only after the whole plan finishes. Failed or cancelled rounds retain its old value. Epoch observations carry their own receipt times; later page receipts do not refresh them. Reopening a cache restores evidence, never current-epoch or last-sync claims.
 

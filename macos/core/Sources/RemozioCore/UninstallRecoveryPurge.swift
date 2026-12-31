@@ -37,7 +37,7 @@ struct UninstallRecoveryPurge {
             }
             if let shortcut {
                 guard try PackageBootstrap.checkedApplicationLink(fd, name: shortcutName, owner: journal.owner,
-                    requireOwnedEntry: true).map(UninstallPreview.FileIdentity.init) == shortcut.identity else {
+                    requireOwnedEntry: true) == shortcut.identity else {
                     throw PackageBootstrapError.shortcutConflict
                 }
             }
@@ -49,7 +49,7 @@ struct UninstallRecoveryPurge {
                             throw JournalLeaseError.identityChanged
                         }
                     } else {
-                        try UninstallRecoveryFiles.emptyTree(tree, device: root.identity.device, deadline: deadline, verify: verify)
+                        try UninstallRecoveryFiles.emptyTree(tree, volume: root.identity.volumeUUID, deadline: deadline, verify: verify)
                         guard fsync(tree) == 0 else { throw JournalLeaseError.system(errno) }
                         try journal.publish(scope, as: .rootRemoval, verify: verify)
                     }

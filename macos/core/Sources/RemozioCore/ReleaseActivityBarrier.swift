@@ -59,7 +59,7 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
         try lock.withLock { try validateLocked() }
     }
 
-    func uninstallActivityIdentity(in target: ReleaseDestinationLease) throws -> PreparationFileIdentity {
+    func uninstallActivityIdentity(in target: ReleaseDestinationLease) throws -> UpdateAdmissionLockIdentity {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
         return try lock.withLock {
             try validateLocked()
@@ -67,12 +67,21 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
         }
     }
 
-    /// Checks the uninstall fence for a reservation whose operation acquires its own activity.
-    func requireOrdinaryAdmission() throws {
+    /// Reads the current uninstall decision under the same fence as Setup publication.
+    func isUninstalling(macID: Data) throws -> Bool {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
-        try lock.withLock {
+        return try lock.withLock {
             try validateLocked()
-            try directory.withDirectory { try Self.requireNewWorkOpen($0, owner: owner) }
+            return try directory.withDirectory { parent in
+                try UninstallDrainJournal.withFence(parent: parent, owner: owner, mode: LOCK_SH, allowAbsent: true) {
+                    guard let record = try UninstallDrainJournal.read(anchor: directory.path, owner: owner) else {
+                        try UninstallDrainJournal.requireAbsent(parent: parent)
+                        return false
+                    }
+                    guard record.macID == macID else { throw UninstallDrainError.wrongInstallation }
+                    return true
+                }
+            }
         }
     }
 
@@ -198,7 +207,7 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
         }
     }
 
-    private func checkedIdentityLocked(in target: ReleaseDestinationLease) throws -> PreparationFileIdentity {
+    private func checkedIdentityLocked(in target: ReleaseDestinationLease) throws -> UpdateAdmissionLockIdentity {
         try directory.withDirectory { heldDirectory in
             try target.withDirectory { targetDirectory in
                 var held = stat(), named = stat()
@@ -209,9 +218,7 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
                     throw JournalLeaseError.identityChanged
                 }
                 try Self.inspect(baseline, parent: targetDirectory, owner: owner, matching: active >= 0 ? active : nil)
-                var activity = stat()
-                guard fstat(baseline, &activity) == 0 else { throw JournalLeaseError.system(errno) }
-                return .init(device: UInt32(bitPattern: activity.st_dev), inode: activity.st_ino)
+                return try .read(from: baseline)
             }
         }
     }

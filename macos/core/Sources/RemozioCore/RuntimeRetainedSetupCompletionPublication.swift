@@ -3,7 +3,7 @@ import RemozioProtocol
 
 /// Reads exact replacement metadata. This value grants no file access, publication, native health, or startup authority.
 struct RuntimeRetainedSetupCompletionPublication: CustomStringConvertible, CustomDebugStringConvertible {
-    enum File: UInt64, CaseIterable, Sendable { case host = 1, transport, gateway, presence, pairing, frontend }
+    enum File: UInt64, CaseIterable, Sendable { case host = 1, transport = 2, gateway = 3, presence = 4, pairing = 5, frontend = 6 }
     enum Location: Equatable, Sendable { case runtime, services, clients }
     enum Progress: Equatable { case source, mixed, selected }
     struct Observation {

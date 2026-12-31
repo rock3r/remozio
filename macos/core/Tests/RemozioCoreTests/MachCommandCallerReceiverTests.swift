@@ -2332,9 +2332,11 @@ final class MachCommandCallerReceiverTests: XCTestCase {
         var continuity: ContinuityStore?
         init(maximumRequests: Int = 8, checkpointed: Bool = false, owned: Bool = false, ready: Bool = true, commandSchema: UInt64 = 1,
              installReplay: Bool = true, maximumSubmissions: Int = 30, retiredEnrollmentEpoch: UInt8? = nil,
-             commandFilesystem: CommandFilesystemProbePool = .init(), permanentReplay: Bool = false,
+             commandFilesystem: CommandFilesystemProbePool = .init(), permanentReplay: Bool = false, routed: Bool = false,
              replayCapacityDiagnostics: ReplayCapacityDiagnostics = .init()) throws {
             limits = try CBORLimits(maxBytes: 8192, maxDepth: 16, maxItems: 1024)
+            let routing = try routed ? RoutingJournalPolicy(clockEpoch: clock, challengeLifetimeMillis: 30_000, maximumOperations: 8,
+                payloadLimits: limits, signingLimits: limits) : nil
             contract = try RequestContract(requestKind: .command, wireVersion: 1, schemaVersion: commandSchema)
             guard let canonical = realpath(FileManager.default.temporaryDirectory.path, nil) else { throw MachCommandCallerError.unavailable }
             defer { free(canonical) }
@@ -2348,7 +2350,7 @@ final class MachCommandCallerReceiverTests: XCTestCase {
             let mac = Data(repeating: 1, count: 16), account = Data(repeating: 2, count: 16), epoch = Data(repeating: 3, count: 16)
             db = try JournalDatabase(lease: ProtectedJournalLease(anchor: root.path, relativeDirectory: "store", owner: getuid()),
                 macID: mac, accountID: account, recordLimits: limits, descriptorLimits: limits, decisionLimits: limits,
-                maximumConsumptions: 30, busyMilliseconds: 100, initialize: true, maximumCommandSubmissions: maximumSubmissions)
+                maximumConsumptions: 30, busyMilliseconds: 100, initialize: true, routingPolicy: routing, maximumCommandSubmissions: maximumSubmissions)
             if installReplay {
                 let policy = try AuthorityCodePolicy(entries: [AuthorityCodeEntry(role: .commandFrontend, teamID: "TEAMID1234",
                     identifier: "dev.remozio.test.frontend", installedGeneration: 1, minimumGeneration: 1,
@@ -2416,7 +2418,7 @@ final class MachCommandCallerReceiverTests: XCTestCase {
                     let storage = try AuthorityStorage(openJournal: {
                         try JournalDatabase(lease: ProtectedJournalLease(anchor: anchor, relativeDirectory: "store", owner: getuid()),
                             macID: mac, accountID: account, recordLimits: limits, descriptorLimits: limits, decisionLimits: limits,
-                            maximumConsumptions: 30, busyMilliseconds: 100, initialize: false, maximumCommandSubmissions: maximumSubmissions)
+                            maximumConsumptions: 30, busyMilliseconds: 100, initialize: false, routingPolicy: routing, maximumCommandSubmissions: maximumSubmissions)
                     }, openContinuity: { _ in
                         try ContinuityStore(lease: ProtectedContinuityLease(anchor: anchor, relativeDirectory: "continuity", owner: getuid()),
                             macID: mac, accountID: account, initialize: nil)
@@ -2437,7 +2439,7 @@ final class MachCommandCallerReceiverTests: XCTestCase {
                     try db.close()
                     let ownedDatabase = try JournalDatabase(lease: ProtectedJournalLease(anchor: root.path, relativeDirectory: "store", owner: getuid()),
                         macID: mac, accountID: account, recordLimits: limits, descriptorLimits: limits, decisionLimits: limits,
-                        maximumConsumptions: 30, busyMilliseconds: 100, initialize: false, maximumCommandSubmissions: maximumSubmissions)
+                        maximumConsumptions: 30, busyMilliseconds: 100, initialize: false, routingPolicy: routing, maximumCommandSubmissions: maximumSubmissions)
                     let ownedDescriptor = try AuditEpochDescriptor.decode(DeterministicCBOR.encode(.map([
                         0: .unsigned(1), 1: .bytes(mac), 2: .bytes(account), 3: .bytes(Data(repeating: 4, count: 16)),
                         4: .unsigned(1), 5: .unsigned(1), 6: .null, 7: .null, 8: .null,
@@ -2790,7 +2792,8 @@ final class MachCommandCallerReceiverTests: XCTestCase {
     }
 
     func testCommandDeclineAndPendingRetirementCloseOriginalObjects() throws {
-        for reason in [PendingRequestRetirement.cancelled, .deadlineElapsed, .targetTimedOut, .targetDisappeared, .authorityRestart] {
+        for reason in [PendingRequestRetirement.cancelled, .deadlineElapsed, .targetTimedOut, .targetDisappeared, .authorityRestart,
+                       .requesterExited, .noApprover, .targetUserRemoved] {
             let fixture = try CommandRequestFixture(), (received, command) = try requestCommand()
             let request = try admitCommand(command, fixture: fixture)
             _ = try fixture.requests.retirePending(requestID: request.requestID, reason: reason,
@@ -3249,7 +3252,7 @@ final class MachCommandCallerReceiverTests: XCTestCase {
 
     func testFrontendPipeSelectionWithAvailableTerminalPassesRootCaptureWithoutConsumingStreams() throws {
         let invocation = try CommandFrontendInvocation(arguments: ["remozio", "run", "--pipes", "--", "/usr/bin/true"].map { Data($0.utf8) },
-            defaultIOMode: .pty, defaultDisconnectBehavior: .terminate, limits: assemblyLimits)
+            defaultIOMode: .pty, limits: assemblyLimits)
         var input: [Int32] = [-1, -1], output: [Int32] = [-1, -1], error: [Int32] = [-1, -1]
         XCTAssertEqual(pipe(&input), 0); XCTAssertEqual(pipe(&output), 0); XCTAssertEqual(pipe(&error), 0)
         var master: Int32 = -1, slave: Int32 = -1
@@ -4283,12 +4286,19 @@ final class MachCommandCallerReceiverTests: XCTestCase {
 
     private func host(_ endpoint: Endpoint, maximum: Int = 4, wait: UInt32 = 20,
                       capabilities: CommandHandshakeCapabilities = .current, mac: Data? = nil, account: Data? = nil,
+                      clock: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
                       context: (() throws -> CommandSessionRegistry.Context)? = nil) throws -> CommandReceiveHost {
         let initial = try registryContext()
         return try CommandReceiveHost(takingReceiveRight: endpoint.transferReceiveRight(), macID: mac ?? handshakeMac,
             accountID: account ?? handshakeAccount, userID: geteuid(), auditSessionID: nil, maximumSessions: maximum,
             maximumPayloadBytes: 8192, receiveWaitMilliseconds: wait, replyTimeoutMilliseconds: 20, capabilities: capabilities,
-            context: { _ in try context?() ?? initial })
+            context: { _, _ in try context?() ?? initial }, clock: clock)
+    }
+    /// Time moves only when a test asks for it, so a slow machine cannot expire the remembered policy.
+    private final class ReceiveClock: Sendable {
+        private let value = Mutex(ContinuousClock.now)
+        func now() -> ContinuousClock.Instant { value.withLock { $0 } }
+        func advance(_ duration: Duration) { value.withLock { $0 = $0.advanced(by: duration) } }
     }
     private func hostSession(_ host: CommandReceiveHost, endpoint: Endpoint,
                              capabilities: CommandHandshakeCapabilities = .current) throws -> CommandHandshakeProfile {
@@ -4400,12 +4410,13 @@ final class MachCommandCallerReceiverTests: XCTestCase {
     }
 
     func testHostPrunesOnIdleAndInvalidTrafficWhileKeepingTheReceiveLifetimeUsable() throws {
-        let endpoint = try Endpoint()
+        let endpoint = try Endpoint(), clock = ReceiveClock()
         var current = try registryContext()
-        let host = try host(endpoint, context: { current })
+        let host = try host(endpoint, clock: { clock.now() }, context: { current })
         _ = try hostSession(host, endpoint: endpoint)
         XCTAssertEqual(host.retainedSessionCount, 1)
         current = try registryContext(revision: UUID())
+        clock.advance(CommandReceiveRecentPolicy.reuseLimit)
         XCTAssertEqual(try host.poll { $0.closeIfUnclaimed(); XCTFail("unexpected input") }, .idle)
         XCTAssertEqual(host.retainedSessionCount, 0)
         _ = try hostSession(host, endpoint: endpoint)
@@ -4418,6 +4429,350 @@ final class MachCommandCallerReceiverTests: XCTestCase {
         _ = try hostSession(host, endpoint: endpoint)
         XCTAssertEqual(host.retainedSessionCount, 1)
         host.close()
+    }
+
+    func testHostIdleTurnsReuseOnePolicyBelowTheLimitAndReadItAgainAtTheLimitAndAfterSleep() throws {
+        let endpoint = try Endpoint(), current = try registryContext(), clock = ReceiveClock()
+        var reads = 0
+        let host = try host(endpoint, clock: { clock.now() }, context: { reads += 1; return current })
+        defer { host.close() }
+        for _ in 1...3 { try pollIdle(host) }
+        XCTAssertEqual(reads, 1)
+        clock.advance(.seconds(1) - .nanoseconds(1))
+        try pollIdle(host)
+        XCTAssertEqual(reads, 1)
+        // Exactly one second old is too old.
+        clock.advance(.nanoseconds(1))
+        try pollIdle(host)
+        XCTAssertEqual(reads, 2)
+        // The clock counts while the Mac sleeps.
+        clock.advance(.seconds(8 * 3600))
+        try pollIdle(host)
+        XCTAssertEqual(reads, 3)
+        try pollIdle(host)
+        XCTAssertEqual(reads, 3)
+    }
+
+    func testHostPolicyAgeCountsFromTheStartOfTheRead() throws {
+        let endpoint = try Endpoint(), current = try registryContext(), clock = ReceiveClock()
+        var reads = 0
+        let host = try host(endpoint, clock: { clock.now() }, context: {
+            reads += 1
+            clock.advance(.milliseconds(600))
+            return current
+        })
+        defer { host.close() }
+        try pollIdle(host)
+        clock.advance(.milliseconds(400) - .nanoseconds(1))
+        try pollIdle(host)
+        XCTAssertEqual(reads, 1)
+        clock.advance(.nanoseconds(1))
+        try pollIdle(host)
+        XCTAssertEqual(reads, 2)
+    }
+
+    func testHostReadsThePolicyAfterEveryMessageAndThenRemembersThatRead() throws {
+        let endpoint = try Endpoint(), clock = ReceiveClock()
+        var current = try registryContext(), reads = 0
+        let host = try host(endpoint, clock: { clock.now() }, context: { reads += 1; return current })
+        defer { host.close() }
+        try pollIdle(host)
+        XCTAssertEqual(reads, 1)
+        // The policy changes below the limit. The hello must be accepted under the new one.
+        current = try registryContext(revision: UUID())
+        clock.advance(.milliseconds(900))
+        let profile = try hostSession(host, endpoint: endpoint)
+        XCTAssertEqual(reads, 2)
+        // The older read is too old now, but the read after the hello is not. The old revision would retire the session.
+        clock.advance(.milliseconds(900))
+        try pollIdle(host)
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(host.retainedSessionCount, 1)
+        try enqueueHostInput(endpoint, binding: profile.callerBinding)
+        XCTAssertEqual(try host.poll { $0.closeIfUnclaimed() }, .inputHandled)
+        XCTAssertEqual(reads, 3)
+        // Rejected traffic also reads again, and its read is remembered.
+        current = try registryContext(revision: UUID())
+        try endpoint.send(Data([1]))
+        XCTAssertEqual(try host.poll { $0.closeIfUnclaimed(); XCTFail("unexpected input") }, .rejected(.malformed))
+        XCTAssertEqual(reads, 4)
+        XCTAssertEqual(host.retainedSessionCount, 0)
+        clock.advance(.milliseconds(900))
+        try pollIdle(host)
+        XCTAssertEqual(reads, 4)
+    }
+
+    func testHostRejectsACallerUnderAnOldPolicyAndAcceptsItsNextHello() throws {
+        let endpoint = try Endpoint(), clock = ReceiveClock(), reply = try Endpoint()
+        var current = try registryContext(expression: "identifier \"dev.remozio.never\""), reads = 0
+        let host = try host(endpoint, clock: { clock.now() }, context: { reads += 1; return current })
+        defer { host.close() }
+        try pollIdle(host)
+        current = try registryContext(revision: UUID())
+        // The remembered policy refuses this caller. Our client sees no reply and sends a new hello.
+        try MachCommandWire.send(CommandHandshakeOffer(nonce: Data(repeating: 1, count: 32)).canonicalBytes,
+            destination: endpoint.port, replyPort: reply.port, identifier: MachCommandCallerReceiver.helloMessageID,
+            timeoutMilliseconds: 1000)
+        XCTAssertEqual(try host.poll { $0.closeIfUnclaimed(); XCTFail("unexpected input") }, .rejected(.wrongPeer))
+        XCTAssertEqual(reads, 2)
+        _ = try hostSession(host, endpoint: endpoint)
+        XCTAssertEqual(host.retainedSessionCount, 1)
+    }
+
+    func testHostChecksRetainedSessionsOnTurnsThatReuseThePolicy() throws {
+        let endpoint = try Endpoint(), clock = ReceiveClock(), context = try registryContext(expression: "true")
+        var owned: CommandSessionRegistry?, reads = 0
+        let host = try CommandReceiveHost(takingReceiveRight: endpoint.transferReceiveRight(), macID: handshakeMac,
+            accountID: handshakeAccount, userID: geteuid(), auditSessionID: nil, maximumSessions: 4,
+            maximumPayloadBytes: 8192, receiveWaitMilliseconds: 20, replyTimeoutMilliseconds: 20,
+            context: { registry, _ in owned = registry; reads += 1; return context }, clock: { clock.now() })
+        defer { host.close() }
+        try pollIdle(host)
+        let registry = try XCTUnwrap(owned), peerEndpoint = try Endpoint(), peer = try Peer(endpoint: peerEndpoint)
+        let message = try receiver(peerEndpoint, expression: peer.expression).receive(timeoutMilliseconds: 5000)
+        let reply = try Endpoint()
+        XCTAssertEqual(mach_port_mod_refs(mach_task_self_, reply.port, MACH_PORT_RIGHT_SEND, 1), KERN_SUCCESS)
+        let offer = try CommandHandshakeOffer(nonce: Data(repeating: 0xd3, count: 32))
+        _ = try registry.accept(hello: MachCommandHello(payload: try offer.canonicalBytes, caller: message.caller,
+            reply: MachCommandReplyRight(taking: reply.port)), context: { context })
+        try receiver(reply, maximum: 4096).receiveHelloReply(timeoutMilliseconds: 1000).caller.close()
+        try pollIdle(host)
+        XCTAssertEqual(host.retainedSessionCount, 1)
+        try peer.stop()
+        try pollIdle(host)
+        XCTAssertEqual(host.retainedSessionCount, 0)
+        XCTAssertEqual(reads, 1)
+    }
+
+    func testHostStopRequestEndsTheNextTurnThatWouldReuseThePolicy() throws {
+        let endpoint = try Endpoint(), clock = ReceiveClock(), current = try registryContext()
+        var reads = 0
+        let host = try host(endpoint, clock: { clock.now() }, context: { reads += 1; return current })
+        try pollIdle(host)
+        host.stop.requestStop()
+        XCTAssertThrowsError(try host.poll { $0.closeIfUnclaimed(); XCTFail("unexpected input") }) {
+            XCTAssertEqual($0 as? CommandReceiveHostError, .stopped)
+        }
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(receiveReferences(endpoint.port), 0)
+    }
+
+    func testHostStopsBeforeItsNextWaitWhenPolicyFailsDuringAnIdleWait() throws {
+        let port = WorkerPort(), failed = Mutex(false), waits = Mutex(0), clock = ReceiveClock()
+        let host = try Self.workerHost(port: port, context: registryContext(), policyRead: {
+            if failed.withLock({ $0 }) { throw CommandSessionRegistryError.invalidCodePolicy }
+        }, observeTimeout: { _ in
+            waits.withLock { $0 += 1 }; failed.withLock { $0 = true }
+            clock.advance(CommandReceiveRecentPolicy.reuseLimit)
+        }, clock: { clock.now() })
+        let destination = port.value.withLock { $0 }
+        defer { host.close(); _ = mach_port_deallocate(mach_task_self_, destination) }
+        XCTAssertEqual(try host.poll { $0.closeIfUnclaimed(); XCTFail("unexpected input") }, .idle)
+        XCTAssertThrowsError(try host.poll { $0.closeIfUnclaimed(); XCTFail("unexpected input") }) {
+            XCTAssertEqual($0 as? CommandSessionRegistryError, .invalidCodePolicy)
+        }
+        XCTAssertEqual(waits.withLock { $0 }, 1)
+        XCTAssertFalse(receiveRightPresent(destination))
+    }
+
+    /// Drives the self-check of one host with a controlled clock. The requirement stands in for the protected policy.
+    private final class SelfCheckFixture: Sendable {
+        enum Failure: Error { case invalidCode }
+        struct State {
+            var requirement = "first", reads = 0, checks: [String] = [], failing = false
+            var now = ContinuousClock.now, checkDuration = Duration.zero
+        }
+        let state = Mutex(State())
+        var reads: Int { state.withLock { $0.reads } }
+        var checks: [String] { state.withLock { $0.checks } }
+        func advance(_ duration: Duration) { state.withLock { $0.now = $0.now.advanced(by: duration) } }
+    }
+    private func selfCheckedHost(_ endpoint: Endpoint, _ fixture: SelfCheckFixture) throws -> CommandReceiveHost {
+        let context = try registryContext()
+        return try CommandReceiveHost(takingReceiveRight: endpoint.transferReceiveRight(), macID: handshakeMac,
+            accountID: handshakeAccount, userID: geteuid(), auditSessionID: nil, maximumSessions: 4,
+            maximumPayloadBytes: 8192, receiveWaitMilliseconds: 20, replyTimeoutMilliseconds: 20,
+            context: { _, checkSelf in
+                let requirement = fixture.state.withLock { $0.reads += 1; return $0.requirement }
+                try checkSelf(requirement)
+                return context
+            }, validateSelf: { requirement in
+                try fixture.state.withLock {
+                    $0.checks.append(requirement)
+                    $0.now = $0.now.advanced(by: $0.checkDuration)
+                    if $0.failing { throw SelfCheckFixture.Failure.invalidCode }
+                }
+            }, clock: { fixture.state.withLock { $0.now } })
+    }
+    private func pollIdle(_ host: CommandReceiveHost) throws {
+        XCTAssertEqual(try host.poll { $0.closeIfUnclaimed(); XCTFail("unexpected input") }, .idle)
+    }
+    private func assertInvalidCodeStops(_ host: CommandReceiveHost, port: mach_port_t) {
+        XCTAssertThrowsError(try host.poll { $0.closeIfUnclaimed(); XCTFail("unexpected input") }) {
+            XCTAssertEqual($0 as? SelfCheckFixture.Failure, .invalidCode)
+        }
+        XCTAssertEqual(host.retainedSessionCount, 0)
+        XCTAssertEqual(receiveReferences(port), 0)
+        XCTAssertThrowsError(try host.poll { $0.closeIfUnclaimed(); XCTFail("unexpected input") }) {
+            XCTAssertEqual($0 as? CommandReceiveHostError, .stopped)
+        }
+    }
+
+    func testHostPolicyReadsReuseOneSelfCheckBelowTheLimit() throws {
+        let endpoint = try Endpoint(), fixture = SelfCheckFixture(), host = try selfCheckedHost(endpoint, fixture)
+        defer { host.close() }
+        for turn in 1...5 {
+            try pollIdle(host)
+            XCTAssertEqual(fixture.reads, turn)
+            XCTAssertEqual(fixture.checks, ["first"])
+            fixture.advance(.seconds(1))
+        }
+        // Exactly five seconds old is too old.
+        try pollIdle(host)
+        XCTAssertEqual(fixture.reads, 6)
+        XCTAssertEqual(fixture.checks.count, 2)
+    }
+
+    func testHostChecksItselfAtMostOnePolicyLimitAfterTheSelfCheckLimit() throws {
+        let endpoint = try Endpoint(), fixture = SelfCheckFixture(), host = try selfCheckedHost(endpoint, fixture)
+        defer { host.close() }
+        try pollIdle(host)
+        // The worst case: the last read that may reuse the check, and then the last turn that may reuse that read.
+        fixture.advance(.seconds(5) - .nanoseconds(1))
+        try pollIdle(host)
+        XCTAssertEqual(fixture.reads, 2)
+        fixture.advance(.seconds(1) - .nanoseconds(1))
+        try pollIdle(host)
+        XCTAssertEqual(fixture.reads, 2)
+        XCTAssertEqual(fixture.checks.count, 1)
+        fixture.advance(.nanoseconds(1))
+        fixture.state.withLock { $0.failing = true }
+        assertInvalidCodeStops(host, port: endpoint.port)
+        XCTAssertEqual(fixture.checks.count, 2)
+    }
+
+    func testHostSelfCheckAgeCountsFromTheStartOfTheCheck() throws {
+        let cases: [(delay: Duration, checks: Int)] = [(.seconds(2) - .nanoseconds(1), 1), (.seconds(2), 2)]
+        for (delay, checks) in cases {
+            let endpoint = try Endpoint(), fixture = SelfCheckFixture(), host = try selfCheckedHost(endpoint, fixture)
+            defer { host.close() }
+            fixture.state.withLock { $0.checkDuration = .seconds(3) }
+            try pollIdle(host)
+            fixture.advance(delay)
+            try pollIdle(host)
+            XCTAssertEqual(fixture.reads, 2)
+            XCTAssertEqual(fixture.checks.count, checks)
+        }
+    }
+
+    func testHostFirstIdleTurnAfterSleepChecksItselfAndStopsWhenItsCodeIsInvalid() throws {
+        let endpoint = try Endpoint(), fixture = SelfCheckFixture(), host = try selfCheckedHost(endpoint, fixture)
+        defer { host.close() }
+        try pollIdle(host)
+        // The clock counts while the Mac sleeps, so a sleep looks like one long step between two turns.
+        fixture.advance(.seconds(8 * 3600))
+        try pollIdle(host)
+        XCTAssertEqual(fixture.checks.count, 2)
+        fixture.advance(.seconds(8 * 3600))
+        fixture.state.withLock { $0.failing = true }
+        assertInvalidCodeStops(host, port: endpoint.port)
+        XCTAssertEqual(fixture.checks.count, 3)
+    }
+
+    func testHostChangedRequirementRunsTheSelfCheckOnTheNextPolicyRead() throws {
+        let endpoint = try Endpoint(), fixture = SelfCheckFixture(), host = try selfCheckedHost(endpoint, fixture)
+        defer { host.close() }
+        try pollIdle(host)
+        fixture.state.withLock { $0.requirement = "second" }
+        fixture.advance(CommandReceiveRecentPolicy.reuseLimit)
+        try pollIdle(host)
+        fixture.advance(CommandReceiveRecentPolicy.reuseLimit)
+        try pollIdle(host)
+        XCTAssertEqual(fixture.checks, ["first", "second"])
+        fixture.advance(CommandReceiveRecentPolicy.reuseLimit)
+        fixture.state.withLock { $0.requirement = "first"; $0.failing = true }
+        assertInvalidCodeStops(host, port: endpoint.port)
+        XCTAssertEqual(fixture.checks, ["first", "second", "first"])
+    }
+
+    func testHostChecksItselfAfterEveryHelloInputAndRejectedMessage() throws {
+        let endpoint = try Endpoint(), fixture = SelfCheckFixture(), host = try selfCheckedHost(endpoint, fixture)
+        defer { host.close() }
+        try pollIdle(host)
+        XCTAssertEqual(fixture.checks.count, 1)
+        let profile = try hostSession(host, endpoint: endpoint)
+        XCTAssertEqual(fixture.checks.count, 2)
+        try enqueueHostInput(endpoint, binding: profile.callerBinding)
+        XCTAssertEqual(try host.poll { received in
+            XCTAssertEqual(fixture.checks.count, 3)
+            let capture = try self.hostCapture(host, received: received)
+            capture.close()
+        }, .inputHandled)
+        // Assembly checks once more.
+        XCTAssertEqual(fixture.checks.count, 4)
+        try endpoint.send(Data([1]))
+        XCTAssertEqual(try host.poll { $0.closeIfUnclaimed(); XCTFail("unexpected input") }, .rejected(.malformed))
+        XCTAssertEqual(fixture.checks.count, 5)
+        try pollIdle(host)
+        XCTAssertEqual(fixture.checks.count, 5)
+    }
+
+    func testHostFailedSelfCheckAfterReceiptAcceptsNothingAndClosesTheMessage() throws {
+        let endpoint = try Endpoint(), fixture = SelfCheckFixture(), host = try selfCheckedHost(endpoint, fixture)
+        let reply = try Endpoint(), baseline = try sendReferences(reply.port)
+        defer { host.close() }
+        try pollIdle(host)
+        fixture.state.withLock { $0.failing = true }
+        try MachCommandWire.send(CommandHandshakeOffer(nonce: Data(repeating: 1, count: 32)).canonicalBytes,
+            destination: endpoint.port, replyPort: reply.port, identifier: MachCommandCallerReceiver.helloMessageID,
+            timeoutMilliseconds: 1000)
+        assertInvalidCodeStops(host, port: endpoint.port)
+        // The read before the wait reused the first success, so only the read after receipt found the failure.
+        XCTAssertEqual(fixture.checks.count, 2)
+        XCTAssertEqual(try sendReferences(reply.port), baseline)
+        XCTAssertThrowsError(try receiver(reply, maximum: 4096).receiveHelloReply(timeoutMilliseconds: 10)) {
+            XCTAssertEqual($0 as? MachCommandCallerError, .timeout)
+        }
+
+        let inputEndpoint = try Endpoint(), inputFixture = SelfCheckFixture()
+        let inputHost = try selfCheckedHost(inputEndpoint, inputFixture)
+        defer { inputHost.close() }
+        let profile = try hostSession(inputHost, endpoint: inputEndpoint)
+        let checks = inputFixture.checks.count
+        var descriptors = [Int32](repeating: -1, count: 2)
+        XCTAssertEqual(Darwin.pipe(&descriptors), 0)
+        defer { _ = Darwin.close(descriptors[1]) }
+        try enqueueHostInput(inputEndpoint, binding: profile.callerBinding, descriptor: descriptors[0])
+        XCTAssertEqual(Darwin.close(descriptors[0]), 0)
+        XCTAssertEqual(fcntl(descriptors[1], F_SETNOSIGPIPE, 1), 0)
+        inputFixture.state.withLock { $0.failing = true }
+        assertInvalidCodeStops(inputHost, port: inputEndpoint.port)
+        XCTAssertEqual(inputFixture.checks.count, checks + 1)
+        // No reader remains, so the host closed the input that it had received.
+        XCTAssertEqual(Darwin.write(descriptors[1], [1], 1), -1)
+        XCTAssertEqual(errno, EPIPE)
+    }
+
+    func testReceiveSelfCheckNeverRemembersAFailure() throws {
+        let fixture = SelfCheckFixture()
+        let check = CommandReceiveSelfCheck(validate: { requirement in
+            try fixture.state.withLock {
+                $0.checks.append(requirement)
+                if $0.failing { throw SelfCheckFixture.Failure.invalidCode }
+            }
+        }, now: { fixture.state.withLock { $0.now } })
+        try check.require("first", reusingRecentSuccess: true)
+        try check.require("first", reusingRecentSuccess: true)
+        XCTAssertEqual(fixture.checks.count, 1)
+        fixture.state.withLock { $0.failing = true }
+        XCTAssertThrowsError(try check.require("first", reusingRecentSuccess: false))
+        // The failure also cleared the earlier success.
+        XCTAssertThrowsError(try check.require("first", reusingRecentSuccess: true))
+        XCTAssertEqual(fixture.checks.count, 3)
+        fixture.state.withLock { $0.failing = false }
+        try check.require("first", reusingRecentSuccess: true)
+        try check.require("first", reusingRecentSuccess: true)
+        XCTAssertEqual(fixture.checks.count, 4)
     }
 
     func testHostReloadsAfterReceiptAndClosesImportedReplyWhenPolicyReadFails() throws {
@@ -4494,14 +4849,14 @@ final class MachCommandCallerReceiverTests: XCTestCase {
     }
 
     func testHostRejectsNonFileportInputAndRunStillAssemblesTheNextSubmission() throws {
-        let endpoint = try Endpoint(), carried = try Endpoint(), current = try registryContext()
+        let endpoint = try Endpoint(), carried = try Endpoint(), current = try registryContext(), clock = ReceiveClock()
         var reads = 0
-        let host = try host(endpoint, context: { reads += 1; return current })
+        let host = try host(endpoint, clock: { clock.now() }, context: { reads += 1; return current })
         let profile = try hostSession(host, endpoint: endpoint)
         let baseline = try sendReferences(carried.port), before = reads
         try endpoint.sendInput(Data([1]), fileport: carried.port)
         XCTAssertEqual(try host.poll { $0.closeIfUnclaimed(); XCTFail("malformed input reached handler") }, .rejected(.malformed))
-        XCTAssertEqual(reads, before + 2)
+        XCTAssertEqual(reads, before + 1)
         XCTAssertEqual(try sendReferences(carried.port), baseline)
         XCTAssertEqual(host.retainedSessionCount, 1)
         XCTAssertEqual(receiveReferences(endpoint.port), 1)
@@ -4522,12 +4877,12 @@ final class MachCommandCallerReceiverTests: XCTestCase {
 
     func testHostNonFileportRejectionStillObservesPolicyReadFailure() throws {
         enum Failure: Error { case policy }
-        let endpoint = try Endpoint(), carried = try Endpoint(), current = try registryContext()
+        let endpoint = try Endpoint(), carried = try Endpoint(), current = try registryContext(), clock = ReceiveClock()
         var reads = 0, failAt = Int.max
-        let host = try host(endpoint, context: { reads += 1; if reads == failAt { throw Failure.policy }; return current })
+        let host = try host(endpoint, clock: { clock.now() }, context: { reads += 1; if reads == failAt { throw Failure.policy }; return current })
         _ = try hostSession(host, endpoint: endpoint)
         let baseline = try sendReferences(carried.port)
-        failAt = reads + 2
+        failAt = reads + 1
         try endpoint.sendInput(Data([1]), fileport: carried.port)
         XCTAssertThrowsError(try host.poll { $0.closeIfUnclaimed(); XCTFail("malformed input reached handler") }) {
             guard case Failure.policy = $0 else { return XCTFail("expected current policy failure: \($0)") }
@@ -4938,7 +5293,8 @@ extension MachCommandCallerReceiverTests {
     }
     func testIOOwnerCommittedPendingRetirementSendsExactTerminalOnce() throws {
         let cases: [(PendingRequestRetirement, UInt64, CommandTerminalOutcome)] = [(.cancelled, 120, .cancelledBeforeStart),
-            (.deadlineElapsed, 200, .expired), (.targetTimedOut, 120, .expired), (.targetDisappeared, 120, .unknown), (.authorityRestart, 120, .cancelledBeforeStart)]
+            (.deadlineElapsed, 200, .expired), (.targetTimedOut, 120, .expired), (.targetDisappeared, 120, .unknown), (.authorityRestart, 120, .cancelledBeforeStart),
+            (.targetUserRemoved, 120, .cancelledBeforeStart)]
         for checkpointed in [false, true] {
             for (reason, time, expected) in cases {
                 let fixture = try CommandRequestFixture(checkpointed: checkpointed, owned: true)
@@ -5338,7 +5694,8 @@ extension MachCommandCallerReceiverTests {
         guard probe.terminationReason == .exit, probe.terminationStatus == 91 else { throw CocoaError(.executableNotLoadable) }
         return path.path
     }
-    private func dispatchMonitor(_ fixture: CommandRequestFixture) throws -> String {
+    /// The first call for a fixture compiles the monitor. `fault` is C code that goes before the product source.
+    @discardableResult private func dispatchMonitor(_ fixture: CommandRequestFixture, fault: String = "") throws -> String {
         let core = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let native = core.appendingPathComponent("Sources/RemozioMach"), path = fixture.root.appendingPathComponent("fixture-monitor")
         if FileManager.default.fileExists(atPath: path.path) { return path.path }
@@ -5346,15 +5703,20 @@ extension MachCommandCallerReceiverTests {
         let product = core.deletingLastPathComponent().appendingPathComponent("app/CommandMonitor/MonitorMain.c")
         // Substitute only the monitor UID guard. The synthetic launcher grants no privilege.
         try """
+        #include <errno.h>
         #include <unistd.h>
+        #include "RemozioCommandOutputRelay.h"
+        static int fixture_drop_rights(uid_t uid, gid_t gid) { return uid == getuid() && gid == getgid() ? 0 : EPERM; }
+        #define remozio_output_relay_drop_rights fixture_drop_rights
         static uid_t fixture_root_uid(void) { return 0; }
         #define getuid fixture_root_uid
         #define geteuid fixture_root_uid
+        \(fault)
         #include "\(product.path)"
         """.write(to: wrapper, atomically: false, encoding: .utf8)
         let compiler = Process(); compiler.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
         compiler.arguments = ["clang", "-target", "arm64-apple-macos26.0", "-Wall", "-Wextra", "-Werror", "-I", native.appendingPathComponent("include").path,
-            wrapper.path, native.appendingPathComponent("CommandProcess.c").path, native.appendingPathComponent("CommandChildSpecification.c").path,
+            wrapper.path, native.appendingPathComponent("CommandProcess.c").path, native.appendingPathComponent("CommandOutputRelay.c").path, native.appendingPathComponent("CommandChildSpecification.c").path,
             native.appendingPathComponent("CommandMonitorProtocol.c").path, "-o", path.path]
         try compiler.run(); compiler.waitUntilExit()
         guard compiler.terminationStatus == 0 else { throw CocoaError(.executableNotLoadable) }
@@ -5688,6 +6050,47 @@ extension MachCommandCallerReceiverTests {
         let id = test.request.requestID
         let outcome = try authority.withRequests { try $0.historicalOutcome(requestID: id) }
         XCTAssertEqual(outcome?.phase, .cancelled)
+    }
+
+    /// The file passes the check before execve. Only execve finds that the interpreter does not exist.
+    private func scriptWithoutInterpreter() throws -> URL {
+        let script = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("#!/nonexistent/remozio-interpreter\n".utf8).write(to: script)
+        XCTAssertEqual(chmod(script.path, 0o755), 0)
+        return script
+    }
+
+    func testNativeDispatchKeepsAnExecFailureUnknownWithoutACompleteMonitorReport() throws {
+        let script = try scriptWithoutInterpreter()
+        defer { try? FileManager.default.removeItem(at: script) }
+        let faults = [
+            "the target is never reported as reaped": "_exit(70);",
+            "the status channel breaks after the report": "if (!error) (void)write(5, bytes, REMOZIO_MONITOR_RECORD_BYTES);",
+        ]
+        for (name, fault) in faults {
+            let test = try nativeDispatchFixture(path: script.path)
+            try dispatchMonitor(test.fixture, fault: """
+            #include "RemozioCommandMonitorProtocol.h"
+            static int faulty_encode(const remozio_monitor_record_t *record, unsigned char *bytes) {
+                int error = remozio_monitor_record_encode(record, bytes);
+                if (record->tag == REMOZIO_MONITOR_TARGET_REAPED) { \(fault) }
+                return error;
+            }
+            #define remozio_monitor_record_encode faulty_encode
+            """)
+            try beginDispatch(test.fixture, request: test.request, launcher: test.launcher)
+            try awaitDispatchCleanup(test.authority)
+            XCTAssertEqual(try nativeDispatchOutcome(test), .unknown, name)
+        }
+    }
+
+    func testNativeDispatchReportsAFileThatCannotExecuteAsFailedBeforeStart() throws {
+        let script = try scriptWithoutInterpreter()
+        defer { try? FileManager.default.removeItem(at: script) }
+        let test = try nativeDispatchFixture(path: script.path)
+        try beginDispatch(test.fixture, request: test.request, launcher: test.launcher)
+        try awaitDispatchCleanup(test.authority)
+        XCTAssertEqual(try nativeDispatchOutcome(test), .failedBeforeStart)
     }
 
     func testNativeDispatchRejectsExecutableSymlinkRetargetedAfterAdmission() throws {
@@ -6173,6 +6576,66 @@ extension MachCommandCallerReceiverTests {
         return (peer, request, try dispatchLauncher(fixture))
     }
 
+    func testWaitingRequestEndsOnlyAfterItsCallerExits() throws {
+        for checkpointed in [false, true] {
+            let fixture = try CommandRequestFixture(checkpointed: checkpointed), endpoint = try Endpoint()
+            let peer = try Peer(endpoint: endpoint, submission: commandSubmission().canonicalBytes)
+            let received = try receiver(endpoint, expression: peer.expression, maximum: 8192).receiveIOInput(timeoutMilliseconds: 5000)
+            let command = try assemble(received, callerExpression: peer.expression)
+            let request = try fixture.requests.admitCommand(command, draft: fixture.draft(command), expression: peer.expression,
+                userID: geteuid(), auditSessionID: nil, now: { fixture.now() }, receiptTimeMs: nil)
+            let binding = CapturedSubmission(id: Data(repeating: 88, count: 16), nonce: Data(repeating: 89, count: 32), callerBinding: assemblyBinding)
+            let (_, living) = try requestCommand(binding: binding), other = try admitCommand(living, fixture: fixture)
+            let records = try fixture.auditRecordCount
+            try fixture.requests.retireAbandoned(now: fixture.now(120), receiptTimeMs: nil)
+            XCTAssertEqual(try fixture.requests.state(requestID: request.requestID).phase, .queued)
+            XCTAssertEqual(try fixture.auditRecordCount, records)
+
+            try peer.stop()
+            for _ in 0..<2 { try fixture.requests.retireAbandoned(now: fixture.now(120), receiptTimeMs: nil) }
+            let state = try fixture.requests.state(requestID: request.requestID)
+            XCTAssertEqual(state.phase, .cancelled); XCTAssertEqual(state.reason, .requesterExited)
+            XCTAssertEqual(try fixture.auditRecordCount, records + 1)
+            XCTAssertThrowsError(try fixture.consume(request)) { XCTAssertEqual($0 as? ApprovalCoordinatorError, .notPending) }
+            XCTAssertThrowsError(try command.withBorrowedDirectoryDescriptor { _ in () })
+            XCTAssertEqual(try fixture.requests.state(requestID: other.requestID).phase, .queued)
+        }
+    }
+
+    func testOnlyTheSameUserAndLoginSessionSeesAndCancelsAWaitingRequest() throws {
+        for checkpointed in [false, true] {
+            let fixture = try CommandRequestFixture(checkpointed: checkpointed), owner = fixture.requests
+            let (_, command) = try requestCommand(), requester = command.localRequester
+            XCTAssertEqual(requester.userID, geteuid())
+            let program = RequestingProgram.name(command.capture.ancestry), request = try admitCommand(command, fixture: fixture)
+            let binding = CapturedSubmission(id: Data(repeating: 88, count: 16), nonce: Data(repeating: 89, count: 32), callerBinding: assemblyBinding)
+            let (_, second) = try requestCommand(binding: binding), approved = try admitCommand(second, fixture: fixture)
+            let records = try fixture.auditRecordCount
+
+            let foreign = [LocalRequester(userID: requester.userID, auditSessionID: requester.auditSessionID &+ 1),
+                           LocalRequester(userID: requester.userID &+ 1, auditSessionID: requester.auditSessionID)]
+            for other in foreign {
+                XCTAssertEqual(try owner.waitingRequests(of: other, now: fixture.now(120)), .none)
+                XCTAssertEqual(try owner.cancelWaiting(requestID: request.requestID, of: other, now: fixture.now(120), receiptTimeMs: nil),
+                    try owner.cancelWaiting(requestID: Data(repeating: 7, count: 16), of: other, now: fixture.now(120), receiptTimeMs: nil))
+            }
+            XCTAssertEqual(try fixture.auditRecordCount, records)
+            let waiting = try owner.waitingRequests(of: requester, now: fixture.now(120))
+            XCTAssertEqual(Set(waiting.shown.map(\.id)), [request.requestID, approved.requestID])
+            XCTAssertEqual(waiting.shown.map(\.program), [program, program]); XCTAssertEqual(waiting.notShown, 0)
+
+            _ = try fixture.consume(approved)
+            XCTAssertEqual(try owner.cancelWaiting(requestID: approved.requestID, of: requester, now: fixture.now(120), receiptTimeMs: nil), .approved)
+            XCTAssertEqual(try owner.cancelWaiting(requestID: request.requestID, of: requester, now: fixture.now(120), receiptTimeMs: nil), .cancelled)
+            let state = try owner.state(requestID: request.requestID)
+            XCTAssertEqual(state.phase, .cancelled); XCTAssertEqual(state.reason, .userCancelled)
+            XCTAssertThrowsError(try fixture.consume(request)) { XCTAssertEqual($0 as? ApprovalCoordinatorError, .notPending) }
+            XCTAssertThrowsError(try command.withBorrowedDirectoryDescriptor { _ in () })
+            XCTAssertEqual(try owner.cancelWaiting(requestID: request.requestID, of: requester, now: fixture.now(120), receiptTimeMs: nil), .ended)
+            XCTAssertEqual(try owner.waitingRequests(of: requester, now: fixture.now(120)), .none)
+        }
+    }
+
     func testCallerLifetimePreSpawnExitCommitsKnownNoDispatchForOriginalRequest() throws {
         for checkpointed in [false, true] {
             let fixture = try CommandRequestFixture(checkpointed: checkpointed, owned: true), authority = try XCTUnwrap(fixture.authority)
@@ -6412,6 +6875,7 @@ extension MachCommandCallerReceiverTests {
         while exit == nil {
             if let event = try session.pollStreamEvent(timeoutMilliseconds: 1000) {
                 switch event {
+                case .route: XCTFail("A historical profile must not report a route")
                 case .output(let bytes): XCTAssertFalse(ended); receivedBytes.append(bytes)
                 case .outputEnded: ended = true; try Self.waitQueued { try session.acknowledgeOutput() }
                 case .inputCapacity(let capacity): XCTAssertEqual(capacity, 32768)
@@ -8000,9 +8464,13 @@ extension MachCommandCallerReceiverTests {
                 let fixture = try CommandRequestFixture(owned: true), authority = try XCTUnwrap(fixture.authority)
                 let launcher = try dispatchLauncher(fixture), admissionPort = try Endpoint(), terminal = try Endpoint()
                 let marker = fixture.root.appendingPathComponent("started")
+                // macOS can lose a stop signal that arrives during exec, so the target must not exec after the marker.
+                let blocked = fixture.root.appendingPathComponent("blocked")
+                XCTAssertEqual(mkfifo(blocked.path, 0o600), 0)
                 let (_, command, submission, profile) = try ownerIOCommand(admission: admissionPort, terminal: terminal,
                     executablePath: "/bin/sh", arguments: [Data("sh".utf8), Data("-c".utf8),
-                        Data("printf ready > \"$1\"; exec /bin/sleep 60".utf8), Data("sh".utf8), Data(marker.path.utf8)],
+                        Data("printf ready > \"$1\"; read line <> \"$2\"".utf8), Data("sh".utf8), Data(marker.path.utf8),
+                        Data(blocked.path.utf8)],
                     wire: wire, ioMode: wire == 6 ? .pty : .pipes)
                 let request = try admitOwnedCommand(command, fixture: fixture), admission = try ownerAdmission(admissionPort, submission: submission, profile: profile)
                 _ = try ownerDecision(request, fixture: fixture, decline: false); try beginDispatch(fixture, request: request, launcher: launcher)
@@ -8490,6 +8958,7 @@ extension MachCommandCallerReceiverTests {
         let deadline = Date().addingTimeInterval(10)
         while final == nil {
             switch try relay.advance(timeoutMilliseconds: 1000) {
+            case .route: XCTFail("A historical profile must not report a route")
             case .terminal(let value): final = value
             case .jobState(let job):
                 sawJob = true; XCTAssertEqual(job.revision, 1)
@@ -8800,7 +9269,8 @@ extension MachCommandCallerReceiverTests {
                                        -> CommandAdmissionOutcome = { _, _, _ in .uncertain(.admissionRejected) },
                                    beforeDescriptorImport: (@Sendable (CommandDescriptorImportSlot) throws -> Void)? = nil,
                                    waitAfterDescriptorRejection: @escaping @Sendable (UInt32) -> Void =
-                                       { Thread.sleep(forTimeInterval: Double($0) / 1000) }) throws -> CommandReceiveHost {
+                                       { Thread.sleep(forTimeInterval: Double($0) / 1000) },
+                                   clock: @escaping @Sendable () -> ContinuousClock.Instant = { .now }) throws -> CommandReceiveHost {
         var receiver: mach_port_t = 0
         guard mach_port_allocate(mach_task_self_, MACH_PORT_RIGHT_RECEIVE, &receiver) == KERN_SUCCESS else {
             throw MachCommandCallerError.configuration
@@ -8808,7 +9278,7 @@ extension MachCommandCallerReceiverTests {
         let host = try CommandReceiveHost(takingReceiveRight: receiver, macID: Data(repeating: 1, count: 16),
             accountID: Data(repeating: 2, count: 16), userID: geteuid(), auditSessionID: nil, maximumSessions: 4,
             maximumPayloadBytes: 8192, receiveWaitMilliseconds: receiveWaitMilliseconds, replyTimeoutMilliseconds: 100,
-            capabilities: capabilities, context: { _ in try policyRead(); return context }, observeTimeout: observeTimeout,
+            capabilities: capabilities, context: { _, _ in try policyRead(); return context }, clock: clock, observeTimeout: observeTimeout,
             descriptorOutcome: descriptorOutcome, beforeDescriptorImport: beforeDescriptorImport,
             waitAfterDescriptorRejection: waitAfterDescriptorRejection)
         guard mach_port_insert_right(mach_task_self_, receiver, receiver, UInt32(MACH_MSG_TYPE_MAKE_SEND)) == KERN_SUCCESS else {
@@ -8817,16 +9287,22 @@ extension MachCommandCallerReceiverTests {
         port.value.withLock { $0 = receiver }
         return host
     }
+    /// Every look at this clock is one policy limit later, so no turn reuses a policy and the test need not wait.
+    private static func readEveryTurn() -> @Sendable () -> ContinuousClock.Instant {
+        let clock = ReceiveClock()
+        return { clock.advance(CommandReceiveRecentPolicy.reuseLimit); return clock.now() }
+    }
     private func receiveWorker(_ fixture: CommandRequestFixture, port: WorkerPort,
                                makeHost: (@Sendable () throws -> CommandReceiveHost)? = nil,
                                policyRead: @escaping @Sendable () throws -> Void = {},
+                               clock: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
                                receiptTime: @escaping @Sendable () -> UInt64? = { nil },
                                onAdmission: @escaping @Sendable (Result<IssuedRequestPayload, any Error>) -> Void = { _ in },
                                report: @escaping @Sendable (AuthorityCommandReceiveWorker.Status) -> Void = { _ in }) throws -> AuthorityCommandReceiveWorker {
         let journal = try XCTUnwrap(fixture.authority), epoch = fixture.clock
         let context = CommandSessionRegistry.Context(expression: "always", roleRevision: UUID())
         return try AuthorityCommandReceiveWorker(ownedJournal: journal, submissionLimits: assemblyLimits,
-            makeHost: makeHost ?? { try Self.workerHost(port: port, context: context, policyRead: policyRead) },
+            makeHost: makeHost ?? { try Self.workerHost(port: port, context: context, policyRead: policyRead, clock: clock) },
             resolve: { _ in .refuse(.policyRejected) }, draft: { _ in throw ApprovalCoordinatorError.invalidDraft },
             clock: { .init(epoch: epoch, milliseconds: 110) }, receiptTime: receiptTime, onAdmission: onAdmission, report: report)
     }
@@ -8855,7 +9331,7 @@ extension MachCommandCallerReceiverTests {
         guard geteuid() != 0 else { throw XCTSkip("Normal-user fixture") }
         let fixture = try CommandRequestFixture(checkpointed: true, owned: true), port = WorkerPort()
         let reads = Mutex(0), sampled = Mutex<[UInt64]>([]), current = Mutex<UInt64>(100), admitted = Mutex(false)
-        let worker = try receiveWorker(fixture, port: port, policyRead: { reads.withLock { $0 += 1 } }, receiptTime: {
+        let worker = try receiveWorker(fixture, port: port, policyRead: { reads.withLock { $0 += 1 } }, clock: Self.readEveryTurn(), receiptTime: {
             let now = current.withLock { $0 }; sampled.withLock { $0.append(now) }; return now
         }, onAdmission: {
             guard case .failure(let error) = $0 else { return XCTFail("Normal-user fixture admitted a command") }
@@ -9002,7 +9478,7 @@ extension MachCommandCallerReceiverTests {
         let fixture = try CommandRequestFixture(checkpointed: true, owned: true), port = WorkerPort(), failed = Mutex(false)
         let worker = try receiveWorker(fixture, port: port, policyRead: {
             if failed.withLock({ $0 }) { throw CommandSessionRegistryError.invalidCodePolicy }
-        })
+        }, clock: Self.readEveryTurn())
         try await worker.start(); failed.withLock { $0 = true }
         try await waitForReceiveWorker { worker.isRetired }
         await worker.close()
@@ -9156,6 +9632,80 @@ extension MachCommandCallerReceiverTests {
                 XCTAssertEqual(box.state.withLock { $0.reads }, failAt); XCTAssertEqual(try sendReferences(reply.port), 1)
             }
         }
+    }
+
+    private func changeUsers(_ requests: ApprovalRequestCoordinator, _ list: AllowedTargetUserFixture, to new: Set<UInt32>,
+                             now: AuthorityMoment) throws -> AllowedTargetUsers {
+        try requests.changeAllowedTargetUsers(.init(shown: list.targets, new: new), store: list.store, now: now, receiptTimeMs: nil,
+            verifyHost: { _ in }, recheckAdministrator: {})
+    }
+
+    func testRemovingAUserEndsOnlyTheWaitingRequestsForThatUser() throws {
+        let me = geteuid(), list = try AllowedTargetUserFixture(targets: [me])
+        let fixture = try CommandRequestFixture(), (received, command) = try requestCommand()
+        XCTAssertEqual(command.capture.target.uid, me)
+        let request = try admitCommand(command, fixture: fixture)
+        XCTAssertEqual(try changeUsers(fixture.requests, list, to: [me, 0], now: fixture.now(112)).status, .changed)
+        XCTAssertEqual(try fixture.requests.state(requestID: request.requestID).phase, .queued)
+        XCTAssertEqual(try changeUsers(fixture.requests, list, to: [0], now: fixture.now(114)).status, .changed)
+        let state = try fixture.requests.state(requestID: request.requestID)
+        XCTAssertEqual(state.phase, .cancelled); XCTAssertEqual(state.reason, .noDispatchProved)
+        XCTAssertThrowsError(try fixture.consume(request), "An approval that arrives now must not count")
+        try expectAssemblyResourcesRetired(received)
+    }
+
+    func testAnApprovedRequestKeepsItsStateWhenItsUserIsRemoved() throws {
+        let me = geteuid(), list = try AllowedTargetUserFixture(targets: [me])
+        let fixture = try CommandRequestFixture(), (_, command) = try requestCommand()
+        let request = try admitCommand(command, fixture: fixture)
+        _ = try fixture.consume(request)
+        XCTAssertEqual(try changeUsers(fixture.requests, list, to: [0], now: fixture.now(125)).status, .changed)
+        XCTAssertEqual(try fixture.requests.state(requestID: request.requestID).phase, .authorized)
+    }
+
+    func testAFailedFileChangeEndsRequestsOnlyIfTheFileChanged() throws {
+        let me = geteuid()
+        for (failure, phase) in [(AllowedTargetUserFixture.Failure.beforeReplacement, RequestPhase.queued), (.afterReplacement, .cancelled)] {
+            let list = try AllowedTargetUserFixture(targets: [me])
+            let fixture = try CommandRequestFixture(), (_, command) = try requestCommand()
+            let request = try admitCommand(command, fixture: fixture)
+            list.state.withLock { $0.failure = failure }
+            XCTAssertThrowsError(try changeUsers(fixture.requests, list, to: [0], now: fixture.now(112))) {
+                XCTAssertEqual($0 as? AllowedTargetUserFixture.Failure, failure)
+            }
+            XCTAssertEqual(try fixture.requests.state(requestID: request.requestID).phase, phase)
+        }
+    }
+
+    func testARequestThatArrivesDuringAChangeNeverStaysWaiting() throws {
+        let me = geteuid(), list = try AllowedTargetUserFixture(targets: [me])
+        let fixture = try CommandRequestFixture(checkpointed: true, owned: true), reply = try Endpoint()
+        let journal = try XCTUnwrap(fixture.authority), moment = fixture.now(112)
+        let policy = try CurrentCommandElevationPolicy(macID: Data(repeating: 1, count: 16), accountID: Data(repeating: 2, count: 16),
+            callerUID: me, load: { try CommandElevationPolicy(macID: Data(repeating: 1, count: 16), accountID: Data(repeating: 2, count: 16),
+                callerUID: me, allowedTargetUIDs: list.targets, independentPolicyDisclosureAccepted: true) })
+        let started = DispatchSemaphore(value: 0), finished = DispatchSemaphore(value: 0), result = Mutex<AllowedTargetUsers?>(nil)
+        let (attempt, _, _) = try admissionAttempt(reply: reply)
+        // The request has passed two list checks when the change starts on another thread.
+        let request = try? admitWithElevation(attempt, fixture: fixture, policy: policy, build: {
+            let draft = self.admissionDraft($0, fixture: fixture)
+            Thread.detachNewThread {
+                started.signal()
+                let value = try? journal.changeAllowedTargetUsers(.init(shown: [me], new: [0]), store: list.store, now: { moment },
+                    receiptTimeMs: nil, recheckAdministrator: {}, validateSetupCode: { _ in })
+                result.withLock { $0 = value }; finished.signal()
+            }
+            started.wait(); Thread.sleep(forTimeInterval: 0.05)
+            return draft
+        })
+        XCTAssertEqual(finished.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(result.withLock { $0 }, .init(status: .changed, uids: [0]))
+        if let id = request?.requestID {
+            XCTAssertEqual(try journal.withRequests { try $0.state(requestID: id).phase }, .cancelled)
+        }
+        // A new request sees the new list.
+        let (next, _, _) = try admissionAttempt(reply: Endpoint())
+        XCTAssertThrowsError(try admitWithElevation(next, fixture: fixture, policy: policy))
     }
 
     func testCurrentElevationExecutionRejectsAnotherJournalScopeBeforeControllerCreation() throws {
@@ -9645,9 +10195,8 @@ extension MachCommandCallerReceiverTests {
         let request = try AuthorityRequestStartupConfiguration(service: service, keyRecordPath: "/Library/Remozio/key.cbor", authorityPublicKey: key)
         let registration = try GatewayRegistrationIdentity(ownerID: id(3), macID: id(1), accountID: id(2), gatewayID: id(4),
             lifecycleEpoch: id(5), rootPublicKey: key)
-        let wake = try AuthorityWakeStartupConfiguration(request: request, registration: registration,
-            gatewayServiceName: "dev.remozio.gateway.root", gatewayUID: 402, teamID: "TEAMID1234",
-            gatewayIdentifier: "dev.sebastiano.remozio.macos.gateway", gatewayHashes: [id(4, 20)])
+        let wake = try AuthorityWakeStartupConfiguration(request: request, ownerID: registration.ownerID,
+            lifecycleEpoch: registration.lifecycleEpoch, relaySenderID: Data(repeating: 0x5a, count: 16))
         return try .init(wake: wake, ownerUID: geteuid(), appServiceName: "dev.sebastiano.remozio.macos.presence", teamID: "TEAMID1234",
             appIdentifier: "dev.sebastiano.remozio.macos", appHashes: [id(6, 20)],
             policy: .init(observationLifetimeMilliseconds: 5000, unavailableGraceMilliseconds: 1000))
@@ -9669,7 +10218,7 @@ extension MachCommandCallerReceiverTests {
                 maximumSessions: configuration.maximumSessions, maximumPayloadBytes: configuration.submissionLimits.maxBytes,
                 receiveWaitMilliseconds: configuration.receiveWaitMilliseconds,
                 replyTimeoutMilliseconds: configuration.replyTimeoutMilliseconds, capabilities: configuration.capabilities,
-                context: { _ in context })
+                context: { _, _ in context })
             defer { host.close() }
             XCTAssertEqual(mach_port_insert_right(mach_task_self_, port, port, UInt32(MACH_MSG_TYPE_MAKE_SEND)), KERN_SUCCESS)
             defer { _ = mach_port_deallocate(mach_task_self_, port) }
@@ -9987,9 +10536,9 @@ extension MachCommandCallerReceiverTests {
     }
 
     @MainActor func testSignedCommandNoticeSchedulesMappedNativeExecutionOnceAfterHandlerFailure() async throws {
-        for wire: UInt64 in [10, 11] {
+        for wire: UInt64 in [10, 11, 12, 13] {
             for failAfterPreparation in [false, true] {
-                let fixture = try CommandRequestFixture(checkpointed: true, owned: true, commandSchema: 3)
+                let fixture = try CommandRequestFixture(checkpointed: true, owned: true, commandSchema: 3, routed: true)
                 let journal = try XCTUnwrap(fixture.authority), launcher = try dispatchLauncher(fixture)
                 let admissionPort = try Endpoint(), terminal = try Endpoint(), null = Darwin.open("/dev/null", O_RDWR | O_CLOEXEC)
                 XCTAssertGreaterThanOrEqual(null, 0); defer { _ = Darwin.close(null) }
@@ -9997,8 +10546,10 @@ extension MachCommandCallerReceiverTests {
                 let (command, submission, profile) = try ownerMappedCommand(admission: admissionPort, terminal: terminal,
                     input: null, output: null, error: null, path: "/bin/sh",
                     arguments: [Data("sh".utf8), Data("-c".utf8), Data("printf once >> \"$1\"; exit 7".utf8),
-                        Data("sh".utf8), Data(marker.path.utf8)], wire: wire, ioMode: wire == 10 ? .pty : .pipes)
+                        Data("sh".utf8), Data(marker.path.utf8)], wire: wire, ioMode: wire % 2 == 0 ? .pty : .pipes)
                 let request = try admitOwnedCommand(command, fixture: fixture)
+                let root = try RouteFixture(fixture); defer { root.close() }
+                try root.turn(.localMac, .active); try root.turn(.phones, .manualAway)
                 let admission = try ownerAdmission(admissionPort, submission: submission, profile: profile)
                 guard case .admitted(let admitted) = admission.outcome else { return XCTFail("The exact mapped request must be admitted") }
                 let binding = CommandStreamBinding(profile: profile, submission: submission.binding,
@@ -10022,7 +10573,7 @@ extension MachCommandCallerReceiverTests {
                 XCTAssertEqual(notices.withLock { $0.count }, 1)
                 let receive = try receiver(terminal, maximum: 8192)
                 var control: MachCommandAuthorityPort?, sequence = CommandStreamReceiveSequence(direction: .toFrontend)
-                var acknowledged = false, result: VerifiedCommandTerminalResult?
+                var acknowledged = false, routes: [UInt64] = [], result: VerifiedCommandTerminalResult?
                 defer { control?.close() }
                 let deadline = Date().addingTimeInterval(5)
                 while result == nil {
@@ -10033,6 +10584,7 @@ extension MachCommandCallerReceiverTests {
                         let frame = try CommandStreamFrame.decode(reply.payload, binding: binding, direction: .toFrontend)
                         try sequence.accept(frame)
                         switch frame.body {
+                        case .route(let number): routes.append(number); XCTAssertNil(carried)
                         case .opened: control = try XCTUnwrap(carried).takeControlRight()
                         case .outputEnd:
                             let acknowledgment = try CommandStreamFrame(sequence: 0, body: .outputDrained).encode(binding: binding)
@@ -10046,7 +10598,8 @@ extension MachCommandCallerReceiverTests {
                         result = try CommandTerminalResultPayload.decode(reply.payload, profile: profile, original: submission, admission: admission)
                     }
                 }
-                XCTAssertEqual(result?.outcome, .exited(7)); XCTAssertEqual(acknowledged, wire == 10)
+                XCTAssertEqual(result?.outcome, .exited(7)); XCTAssertEqual(acknowledged, wire % 2 == 0)
+                XCTAssertEqual(routes, wire >= 12 ? [3, 1] : [])
                 try awaitDispatchCleanup(journal)
                 XCTAssertEqual(try Data(contentsOf: marker), Data("once".utf8))
                 XCTAssertEqual(try journal.withRequests { try $0.historicalOutcome(requestID: request.requestID) }?.revision, 2)
@@ -10085,12 +10638,8 @@ extension MachCommandCallerReceiverTests {
                     rejected.withLock { $0 = true }
                 })
             defer { resume.signal(); worker.requestStop() }
-            let registration = try GatewayRegistrationIdentity(ownerID: Data(repeating: 3, count: 16),
-                macID: Data(repeating: 1, count: 16), accountID: Data(repeating: 2, count: 16),
-                gatewayID: Data(repeating: 4, count: 16), lifecycleEpoch: Data(repeating: 5, count: 16),
-                rootPublicKey: P256.Signing.PrivateKey().publicKey.x963Representation)
-            var service: AuthorityWakeService? = try .init(makePublisher: { throw GatewayRootChannelError.closed },
-                hints: AuthorityWakeHintSource(registration: registration), interval: 100, startRequests: {}, closeRequests: {
+            var service: AuthorityWakeService? = try .init(accountID: Data(repeating: 2, count: 16),
+                interval: 100, startRequests: {}, closeRequests: {
                     XCTAssertTrue(rejected.withLock { $0 })
                     XCTAssertEqual(try journal.withRequests { try $0.state(requestID: requestID).phase }, .cancelled)
                     XCTAssertEqual(try journal.withRequests { try $0.historicalOutcome(requestID: requestID) }?.revision, 1)
@@ -10431,5 +10980,277 @@ extension MachCommandCallerReceiverTests {
         XCTAssertEqual(after.requests.commandCaptures, 0); XCTAssertEqual(after.requests.liveRequests, 0)
         XCTAssertEqual(try ownerTerminal(terminal, submission: submission,
             admission: admission).outcome, .cancelledBeforeStart)
+    }
+}
+
+// Where a waiting request goes, from the turn that decides it to the original caller.
+extension MachCommandCallerReceiverTests {
+    private final class RouteFixture {
+        private struct Signer: PushRelaySigning {
+            let publicKey = Data(repeating: 4, count: 65)
+            func sign(_ input: Data) throws -> Data { Data(count: 64) }
+        }
+        private let routing = OSAllocatedUnfairLock(initialState: PresenceRouting(destination: .phones, reason: .manualAway, detectionLimited: false))
+        private let push: PushRelayRoot
+        init(_ fixture: CommandRequestFixture) throws {
+            func id(_ value: UInt8) -> Data { Data(repeating: value, count: 16) }
+            let identity = try PushRelayBindingIdentity(ownerID: id(20), macID: id(1), accountID: id(2), relaySenderID: id(23),
+                lifecycleEpoch: id(22))
+            let clock = fixture.clock
+            push = PushRelayRoot(journal: try XCTUnwrap(fixture.authority), signer: Signer(), registration: PushRelayRegistration(identity: identity),
+                clock: { AuthorityMoment(epoch: clock, milliseconds: 110) }, wall: { 1000 },
+                routing: { [routing] _, _, _ in routing.withLock { $0 } })
+            try push.start()
+        }
+        func turn(_ destination: RequestDestination, _ reason: PresenceReason) throws {
+            routing.withLock { $0 = PresenceRouting(destination: destination, reason: reason, detectionLimited: false) }
+            try push.reconcile()
+        }
+        func close() { push.close() }
+    }
+
+    func testAWaitingCallerLearnsWhereItsRequestGoesAndStillGetsItsResult() throws {
+        for (wire, supported): (UInt64, Bool) in [(12, true), (13, true), (10, false), (11, false)] {
+            let fixture = try CommandRequestFixture(checkpointed: true, owned: true, commandSchema: 3, routed: true)
+            // The caller's own port, with the queue that it uses for this version.
+            let version = CommandHandshakeProfile(wireVersion: wire, submissionSchemaVersion: 1, inputCarrierVersion: 5,
+                callerBinding: Data(count: 16), macID: Data(count: 16), accountID: Data(count: 16))
+            let port = try MachCommandPrivateReplyPort(queueLimit: version.terminalQueueLimit); defer { port.close() }
+            let admissionPort = try Endpoint(), terminal = try Endpoint(borrowingSendRight: port.port)
+            let null = Darwin.open("/dev/null", O_RDWR | O_CLOEXEC); defer { _ = Darwin.close(null) }
+            let (command, submission, profile) = try ownerMappedCommand(admission: admissionPort, terminal: terminal,
+                input: null, output: null, error: null, wire: wire, ioMode: wire % 2 == 0 ? .pty : .pipes)
+            let request = try admitOwnedCommand(command, fixture: fixture)
+            let admission = try ownerAdmission(admissionPort, submission: submission, profile: profile)
+            guard case .admitted(let admitted) = admission.outcome else { return XCTFail("The request must be admitted") }
+            let binding = CommandStreamBinding(profile: profile, submission: submission.binding,
+                submissionDigest: admission.submissionDigest, request: admitted)
+            let receive = try receiver(terminal, maximum: 8192)
+            var sequence = CommandStreamReceiveSequence(direction: .toFrontend)
+            func routes() throws -> [CommandStreamFrame.Body] {
+                var result: [CommandStreamFrame.Body] = []
+                while true {
+                    do {
+                        guard case .stream(let reply, let right) = try receive.receiveExecutionEvent(timeoutMilliseconds: 5000, nonblocking: true) else {
+                            XCTFail("Unexpected result"); return result
+                        }
+                        defer { reply.caller.close(); right?.close() }
+                        let frame = try CommandStreamFrame.decode(reply.payload, binding: binding, direction: .toFrontend)
+                        try sequence.accept(frame); result.append(frame.body)
+                    } catch MachCommandCallerError.timeout { return result }
+                }
+            }
+            let root = try RouteFixture(fixture); defer { root.close() }
+            try root.turn(.localMac, .manualPresent)
+            XCTAssertEqual(try routes(), supported ? [.route(2)] : [])
+            // Another reason for the same place is no news.
+            try root.turn(.localMac, .active)
+            XCTAssertEqual(try routes(), [])
+            try root.turn(.phones, .manualAway)
+            try root.turn(.phones, .idle)
+            try root.turn(.localMac, .remoteDesktop)
+            XCTAssertEqual(try routes(), supported ? [.route(1), .route(4)] : [])
+            // A stopped caller reads nothing. Its result must still arrive after all the changes.
+            for _ in 0..<10 { try root.turn(.phones, .manualAway); try root.turn(.localMac, .manualPresent) }
+            let now = fixture.now(120)
+            _ = try XCTUnwrap(fixture.authority).withRequests {
+                try $0.retirePending(requestID: request.requestID, reason: .cancelled, now: now, receiptTimeMs: nil)
+            }
+            var result: VerifiedCommandTerminalResult?
+            while result == nil {
+                switch try receive.receiveExecutionEvent(timeoutMilliseconds: 1000) {
+                case .stream(let reply, let right): reply.caller.close(); right?.close()
+                case .terminal(let reply):
+                    defer { reply.caller.close() }
+                    result = try CommandTerminalResultPayload.decode(reply.payload, profile: profile, original: submission, admission: admission)
+                }
+            }
+            XCTAssertEqual(result?.outcome, .cancelledBeforeStart)
+        }
+    }
+}
+
+/// A command writes to a pipe or a socket of its caller through a helper process (#1439).
+/// The live frontend cases prove what happens when a separate command line goes away.
+extension MachCommandCallerReceiverTests {
+    private struct RelayedCommand {
+        let fixture: CommandRequestFixture, authority: AuthorityJournal, request: IssuedRequestPayload, terminal: Endpoint, control: MachCommandAuthorityPort
+        let submission: CommandSubmission, admission: VerifiedCommandAdmissionResult, profile: CommandHandshakeProfile
+    }
+    /// Closes the caller's writing ends, so that only the command and its helper still hold them.
+    private func startRelayedCommand(_ script: String, output: Int32, error: Int32, argument: String = "") throws -> RelayedCommand {
+        let fixture = try CommandRequestFixture(owned: true), authority = try XCTUnwrap(fixture.authority)
+        let launcher = try dispatchLauncher(fixture), admissionPort = try Endpoint(), terminal = try Endpoint()
+        let (_, command, submission, profile) = try ownerIOCommand(admission: admissionPort, terminal: terminal,
+            outputDescriptor: output, errorDescriptor: error, executablePath: "/bin/sh",
+            arguments: ["sh", "-c", script, "sh", argument].map { Data($0.utf8) }, wire: 5)
+        _ = Darwin.close(output); if error != output { _ = Darwin.close(error) }
+        let request = try admitOwnedCommand(command, fixture: fixture), admission = try ownerAdmission(admissionPort, submission: submission, profile: profile)
+        _ = try ownerDecision(request, fixture: fixture, decline: false)
+        try beginDispatch(fixture, request: request, launcher: launcher)
+        let control = try pipeOpened(terminal, profile: profile, submission: submission, admission: admission)
+        return .init(fixture: fixture, authority: authority, request: request, terminal: terminal, control: control, submission: submission,
+                     admission: admission, profile: profile)
+    }
+    private func outputPipe() throws -> (reader: Int32, writer: Int32) {
+        var ends: [Int32] = [-1, -1]
+        guard pipe(&ends) == 0, fcntl(ends[0], F_SETFD, FD_CLOEXEC) == 0, fcntl(ends[1], F_SETFD, FD_CLOEXEC) == 0 else { throw MachCommandCallerError.unavailable }
+        return (ends[0], ends[1])
+    }
+    /// Reads until `count` bytes arrived or the stream ended.
+    private func readOutput(_ descriptor: Int32, count: Int = .max) throws -> Data {
+        var result = Data(), chunk = [UInt8](repeating: 0, count: 16384)
+        while result.count < count {
+            var item = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+            guard poll(&item, 1, 20000) == 1 else { throw MachCommandCallerError.timeout }
+            let received = Darwin.read(descriptor, &chunk, min(chunk.count, count - result.count))
+            guard received >= 0 else { throw MachCommandCallerError.unavailable }
+            if received == 0 { break }
+            result.append(contentsOf: chunk[..<received])
+        }
+        return result
+    }
+    private func waitForRecordedResult(_ test: RelayedCommand) throws -> RequestPhase? {
+        let deadline = Date().addingTimeInterval(10), id = test.request.requestID
+        while true {
+            let outcome = try test.authority.withRequests { try $0.historicalOutcome(requestID: id) }
+            if let outcome, outcome.revision == 2 { return outcome.phase }
+            guard Date() < deadline else { throw MachCommandCallerError.timeout }; usleep(1000)
+        }
+    }
+    private func result(_ test: RelayedCommand) throws -> CommandTerminalOutcome {
+        try ownerTerminal(test.terminal, submission: test.submission, admission: test.admission).outcome
+    }
+
+    func testRelayedOutputAndErrorsInOnePipeKeepTheirOrder() throws {
+        let (reader, writer) = try outputPipe(); defer { _ = Darwin.close(reader) }
+        let test = try startRelayedCommand("i=0; while [ $i -lt 9000 ]; do echo out$i; echo err$i >&2; i=$((i+1)); done",
+                                           output: writer, error: writer)
+        defer { test.control.close() }
+        let expected = Data((0..<9000).map { "out\($0)\nerr\($0)\n" }.joined().utf8)
+        XCTAssertEqual(try readOutput(reader, count: expected.count), expected)
+        XCTAssertEqual(try result(test), .exited(0))
+        try awaitDispatchCleanup(test.authority)
+        XCTAssertEqual(try readOutput(reader), Data(), "The reader must see the end of the output")
+    }
+    /// macOS gives every TCP socket the same device and inode numbers, so they do not show that two streams are one.
+    func testOutputAndErrorsOnTwoNetworkConnectionsStaySeparate() throws {
+        let output = try connectedSockets(), errors = try connectedSockets()
+        defer { _ = Darwin.close(output.reader); _ = Darwin.close(errors.reader) }
+        let test = try startRelayedCommand("echo out; echo problem >&2", output: output.writer, error: errors.writer)
+        defer { test.control.close() }
+        XCTAssertEqual(try result(test), .exited(0))
+        try awaitDispatchCleanup(test.authority)
+        XCTAssertEqual(try readOutput(output.reader), Data("out\n".utf8))
+        XCTAssertEqual(try readOutput(errors.reader), Data("problem\n".utf8))
+    }
+    private func connectedSockets() throws -> (reader: Int32, writer: Int32) {
+        var address = sockaddr_in(), length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET); address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let listener = socket(AF_INET, SOCK_STREAM, 0), writer = socket(AF_INET, SOCK_STREAM, 0)
+        defer { _ = Darwin.close(listener) }
+        let connected = withUnsafeMutablePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listener, $0, length) == 0 && listen(listener, 1) == 0 && getsockname(listener, $0, &length) == 0
+                    && connect(writer, $0, length) == 0
+            }
+        }
+        let reader = connected ? accept(listener, nil, nil) : -1
+        guard reader >= 0, fcntl(reader, F_SETFD, FD_CLOEXEC) == 0, fcntl(writer, F_SETFD, FD_CLOEXEC) == 0 else { throw MachCommandCallerError.unavailable }
+        return (reader, writer)
+    }
+    func testOneFileThatTheCallerOpenedTwiceKeepsTwoPositions() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("remozio-relay-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let output = Darwin.open(file.path, O_CREAT | O_WRONLY | O_CLOEXEC, 0o600), errors = Darwin.open(file.path, O_WRONLY | O_CLOEXEC)
+        let test = try startRelayedCommand("echo 123456; echo abc >&2", output: output, error: errors)
+        defer { test.control.close() }
+        XCTAssertEqual(try result(test), .exited(0))
+        try awaitDispatchCleanup(test.authority)
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "abc\n56\n", "Files stay direct, as in a shell")
+    }
+    func testRelayedErrorsArriveWhileNobodyReadsTheOutput() throws {
+        let output = try outputPipe(), errors = try outputPipe(); defer { _ = Darwin.close(output.reader); _ = Darwin.close(errors.reader) }
+        // The output is larger than the caller's pipe, the helper's buffer and the private pipe together.
+        let test = try startRelayedCommand("/usr/bin/head -c 400000 /dev/zero & echo problem >&2; wait", output: output.writer, error: errors.writer)
+        defer { test.control.close() }
+        XCTAssertEqual(try readOutput(errors.reader, count: 8), Data("problem\n".utf8))
+        XCTAssertEqual(try readOutput(output.reader, count: 400_000), Data(count: 400_000))
+        XCTAssertEqual(try result(test), .exited(0))
+        try awaitDispatchCleanup(test.authority)
+    }
+    func testResultIsRecordedAtOnceButReachesTheCallerAfterAllOutput() throws {
+        let (reader, writer) = try outputPipe(); defer { _ = Darwin.close(reader) }
+        let test = try startRelayedCommand("/usr/bin/head -c 100000 /dev/zero", output: writer, error: writer)
+        defer { test.control.close() }
+        XCTAssertEqual(try waitForRecordedResult(test), .succeeded)
+        XCTAssertThrowsError(try result(test), "The result must not overtake output that still waits for the reader")
+        XCTAssertEqual(try readOutput(reader, count: 100_000), Data(count: 100_000))
+        XCTAssertEqual(try result(test), .exited(0))
+        try awaitDispatchCleanup(test.authority)
+    }
+    func testInterruptEndsTheWaitForASlowReader() throws {
+        let (reader, writer) = try outputPipe(); defer { _ = Darwin.close(reader) }
+        let test = try startRelayedCommand("/usr/bin/head -c 100000 /dev/zero", output: writer, error: writer)
+        defer { test.control.close() }
+        XCTAssertEqual(try waitForRecordedResult(test), .succeeded)
+        try pipeSend(.signal(UInt32(SIGINT)), control: test.control, profile: test.profile, submission: test.submission, admission: test.admission)
+        XCTAssertEqual(try result(test), .exited(0))
+        try awaitDispatchCleanup(test.authority)
+    }
+    func testClosedReaderEndsTheCommandWhileItsCallerIsThere() throws {
+        let (reader, writer) = try outputPipe()
+        let test = try startRelayedCommand("exec /usr/bin/yes", output: writer, error: writer)
+        defer { test.control.close() }
+        XCTAssertEqual(try readOutput(reader, count: 2), Data("y\n".utf8)); _ = Darwin.close(reader)
+        XCTAssertEqual(try waitForRecordedResult(test), .failed)
+        XCTAssertEqual(try result(test), .signalled(UInt32(SIGPIPE)))
+        try awaitDispatchCleanup(test.authority)
+    }
+    func testProgramLeftBehindStillReachesTheReaderAfterTheResult() throws {
+        let (reader, writer) = try outputPipe(); defer { _ = Darwin.close(reader) }
+        let gate = FileManager.default.temporaryDirectory.appendingPathComponent("remozio-relay-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: gate) }
+        let test = try startRelayedCommand("(while [ ! -e \"$1\" ]; do /bin/sleep 0.05; done; echo late) & echo early",
+                                           output: writer, error: writer, argument: gate.path)
+        defer { test.control.close() }
+        XCTAssertEqual(try result(test), .exited(0))
+        try awaitDispatchCleanup(test.authority)
+        XCTAssertEqual(try readOutput(reader, count: 6), Data("early\n".utf8))
+        try Data().write(to: gate)
+        XCTAssertEqual(try readOutput(reader), Data("late\n".utf8))
+    }
+    /// An agent that crashes leaves its command line behind, with another parent and a pipe that nobody reads.
+    func testOutputIsDroppedOnlyWhenTheParentOfTheCommandLineEnded() throws {
+        let fixture = try CommandRequestFixture(), helper = try dispatchMonitor(fixture)
+        let agent = Process(), agentOutput = Pipe()
+        agent.executableURL = URL(fileURLWithPath: "/bin/sh"); agent.arguments = ["-c", "/bin/sleep 120 & echo $!; wait"]
+        agent.standardOutput = agentOutput; try agent.run()
+        let line = String(decoding: try readOutput(agentOutput.fileHandleForReading.fileDescriptor, count: 1) + agentOutput.fileHandleForReading.availableData, as: UTF8.self)
+        let commandLine = try XCTUnwrap(pid_t(line.trimmingCharacters(in: .whitespacesAndNewlines)))
+        defer { kill(commandLine, SIGKILL) }
+        func observed() throws -> remozio_output_relay_caller_t {
+            var caller = remozio_output_relay_caller_t()
+            XCTAssertEqual(remozio_output_relay_observe(commandLine, &caller), 0)
+            return caller
+        }
+        /// Writes more than all buffers hold, so the last write tells whether somebody still takes the output.
+        func outputContinues(_ caller: remozio_output_relay_caller_t) throws -> Bool {
+            let (reader, writer) = try outputPipe()
+            let relay = try CommandOutputRelay(helperPath: helper, destination: writer, caller: .init(userID: getuid(), groupID: getgid(), process: caller))
+            _ = Darwin.close(writer); _ = Darwin.close(reader)
+            XCTAssertEqual(fcntl(relay.source, F_SETNOSIGPIPE, 1), 0)
+            let bytes = [UInt8](repeating: 1, count: 300_000)
+            return Darwin.write(relay.source, bytes, bytes.count) == bytes.count
+        }
+        let original = try observed()
+        XCTAssertEqual(original.parent, agent.processIdentifier)
+        XCTAssertFalse(try outputContinues(original), "A closed reader must end the command while the agent is there")
+        // `terminate()` would also end the command line, because both are in one process group.
+        kill(agent.processIdentifier, SIGKILL); agent.waitUntilExit()
+        XCTAssertEqual(try observed().parent, 1, "The command line must be left behind")
+        XCTAssertTrue(try outputContinues(original))
+        // The same command line now has launchd as its parent, as one that launchd started has from the beginning.
+        XCTAssertFalse(try outputContinues(observed()), "A command line of launchd has not lost its parent")
     }
 }

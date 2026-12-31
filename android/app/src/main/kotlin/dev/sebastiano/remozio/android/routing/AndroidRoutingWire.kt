@@ -2,10 +2,11 @@ package dev.sebastiano.remozio.android.routing
 
 import android.content.Context
 import android.os.SystemClock
+import dev.sebastiano.remozio.android.relay.relayRoutes
 import dev.sebastiano.remozio.android.transport.AndroidTransportIdentities
 import dev.sebastiano.remozio.android.transport.AndroidTransportIdentity
-import dev.sebastiano.remozio.android.transport.LocalNetworkSettings
 import dev.sebastiano.remozio.android.transport.androidDirectRoutes
+import dev.sebastiano.remozio.android.transport.logRouteFailure
 import dev.remozio.phone.enrollment.EnrollmentPhase
 import dev.remozio.phone.enrollment.StoredPhoneEnrollment
 import dev.remozio.phone.transport.*
@@ -34,10 +35,9 @@ internal suspend fun androidRoutingWire(context: Context, parent: CoroutineScope
         val connector = ApprovalChannelConnector(arrayOf(identity.keyManager), e.transportPublicKey.copyBytes(),
             ChannelScope(e.macID.copyBytes(), e.accountID.copyBytes(), e.phoneID.copyBytes(), e.epoch.copyBytes()),
             emptyList(), emptySet(), PhoneRoutingFrame.MAXIMUM_BYTES,
-            trustedMinimum = record.pairing?.minimumEnvelopeVersion ?: 1u, purpose = EnrolledChannelPurpose.ROUTING)
-        val relay = e.relayCredential?.let { credential -> ApprovalCarrierRoute { owner -> RelayConnector().connect(owner, credential) } }
-        channel = connector.connect(parent, androidDirectRoutes(context, e.macID.copyBytes()), relay,
-            directTimeoutMillis = LocalNetworkSettings(context).timeoutSeconds() * 1000L)
+            trustedMinimum = record.pairing?.minimumEnvelopeVersion ?: 1u, purpose = EnrolledChannelPurpose.ROUTING,
+            onRouteFailure = ::logRouteFailure)
+        channel = context.relayRoutes().connect(parent, e.recordID, EnrolledChannelPurpose.ROUTING, connector, androidDirectRoutes(context, e.macID.copyBytes()))
         return AndroidRoutingWire(PhoneRoutingChannel.bind(record, channel, SystemClock::elapsedRealtimeNanos, timeoutMillis), identity)
     } catch (failure: Throwable) {
         withContext(NonCancellable) { try { channel?.closeAndJoin() } finally { identity?.close() } }

@@ -55,7 +55,7 @@ final class DurableInstallationInventoryTests: XCTestCase {
     private func intent(_ f: Fixture, _ store: PreparationIntentStore) throws -> PreparationIntentRecord {
         let target = try ReleaseDestinationLease(anchor: f.root.path, relativeDirectory: "Target", owner: geteuid())
         defer { target.close() }
-        return try store.begin(parent: target.path, ancestry: target.preparationAncestry())
+        return try store.begin(parent: target.path, ancestry: target.storedAncestry())
     }
 
     func testOpenRetainsSchemaOneWithoutImplicitUpgrade() throws {

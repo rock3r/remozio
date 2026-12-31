@@ -22,9 +22,13 @@ public struct AdministrativeSetupConfiguration: Sendable, CustomStringConvertibl
     public let canonicalBytes: Data
     public var description: String { "AdministrativeSetupConfiguration(redacted)" }
 
+    var installedConnectionTimeoutMilliseconds: UInt64 {
+        max(handshakeTimeoutMilliseconds, SetupConnectionTiming.ordinaryTimeoutMilliseconds)
+    }
+
     public init(machineDirectory: String, macID: Data, installationID: Data, releaseDigest: Data, codePolicy: AuthorityCodePolicy,
                 maximumConnections: Int = 8, handshakeTimeoutMilliseconds: UInt64 = 5000,
-                pairingPolicy: SetupPairingPolicy = .disabled) throws {
+                pairingPolicy: SetupPairingPolicy) throws {
         let parts = machineDirectory.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
         guard machineDirectory.hasPrefix("/"), machineDirectory.utf8.count < Int(PATH_MAX), !parts.isEmpty,
               parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.utf8.contains(0) && $0.utf8.count <= 255 }),
@@ -40,8 +44,8 @@ public struct AdministrativeSetupConfiguration: Sendable, CustomStringConvertibl
         var fields: [UInt64: CBORValue] = [0: .unsigned(1), 1: .text(machineDirectory), 2: .bytes(macID),
             3: .bytes(installationID), 4: .bytes(releaseDigest), 5: .bytes(try codePolicy.bytes),
             6: .unsigned(UInt64(maximumConnections)), 7: .unsigned(handshakeTimeoutMilliseconds)]
-        if let scope = pairingPolicy.enabledScope {
-            fields[0] = .unsigned(2); fields[8] = scope
+        if let usesLAN = pairingPolicy.enabledLAN {
+            fields[0] = .unsigned(2); fields[8] = usesLAN
         }
         canonicalBytes = try DeterministicCBOR.encode(.map(fields), limits: Self.limits)
     }
@@ -61,8 +65,8 @@ public struct AdministrativeSetupConfiguration: Sendable, CustomStringConvertibl
         case .unsigned(1) where Set(f.keys) == Set(UInt64(0)...7):
             pairingPolicy = .disabled
         case .unsigned(2) where Set(f.keys) == Set(UInt64(0)...8):
-            guard let scope = f[8] else { throw AdministrativeSetupServiceError.invalidConfiguration }
-            pairingPolicy = try SetupPairingPolicy.decodeEnabledScope(scope)
+            guard let usesLAN = f[8] else { throw AdministrativeSetupServiceError.invalidConfiguration }
+            pairingPolicy = try SetupPairingPolicy.decodeEnabledLAN(usesLAN)
         default: throw AdministrativeSetupServiceError.invalidConfiguration
         }
         let result = try Self(machineDirectory: directory, macID: mac, installationID: installation, releaseDigest: release,
@@ -144,6 +148,7 @@ public final class AdministrativeSetupService: @unchecked Sendable {
         var processLease: SetupProcessLease { binding.processLease }
         var supportsStatusApplicability: Bool { SetupRetainedStatusV3Wire.supports(host.release) }
         var supportsPhaseStatus: Bool { SetupPhaseStatusWire.supports(host.release) }
+        var supportsServiceStatus: Bool { SetupServiceStatusWire.supports(host.release) }
         var setupRunRelease: SignedReleaseEvidence? { SetupRunWire.supports(host.release) ? host.release : nil }
         var state: AdministrativeSetupLifecycle.State { routing.state }
         func validate() throws { try host.validateStartup(); try binding.validate() }
@@ -164,7 +169,7 @@ public final class AdministrativeSetupService: @unchecked Sendable {
         let activity: ReleaseActivityBarrier, release: SignedReleaseEvidence
         let nativeMode: GatewaySettingsNativeSupport.Mode
         let shutdown: AdministrativeSetupShutdown
-        let executor = SetupAuditUpgradeWorkExecutor(name: "Remozio setup startup")
+        let executor = SetupMaintenanceWorkExecutor(name: "Remozio setup startup")
         private var preparedOwner: SetupAccountOwner?
         init(configurationPath: String, configuration: AdministrativeSetupConfiguration, requirement: String,
             path: String, bundle: URL, placement: ReleaseDestinationLease, processLease: SetupProcessLease,
@@ -174,17 +179,49 @@ public final class AdministrativeSetupService: @unchecked Sendable {
             self.activity = activity; self.release = release; self.nativeMode = nativeMode
             shutdown = .init(placement: placement, processLease: processLease)
         }
-        func validateStartup() throws { _ = try checkedStartup() }
+        func validateStartup(uninstallOperation: SetupUninstallDiagnostics.Operation? = nil) throws {
+            _ = try checkedStartup(uninstallOperation: uninstallOperation)
+        }
+
+        func proveUninstallHost(_ operation: SetupUninstallDiagnostics.Operation, proof: SetupUninstallHostProof,
+                                scope: SetupUninstallHostProof.Scope?) throws -> SetupUninstallHostProof.Snapshot? {
+            var diagnostic = SetupUninstallDiagnostics(operation, stage: .hostConfiguration)
+            defer { diagnostic.finishedStage() }
+            try validateSetupConfiguration()
+            diagnostic.begin(.hostTreeWalk)
+            func snapshot() throws -> SetupUninstallHostProof.Snapshot {
+                try placement.snapshotInstalledApplication(name: bundle.lastPathComponent)
+            }
+            if proof.hasEvidence {
+                try proof.revalidate(scope: scope, snapshot: snapshot, verifyExecutable: {
+                    diagnostic.begin(.hostExecutable)
+                    try validateRunningExecutable()
+                })
+                return nil
+            }
+            let before = try snapshot()
+            diagnostic.begin(.hostSignedRelease)
+            _ = try inspectSignedStartup { diagnostic.begin(.hostExecutable) }
+            diagnostic.begin(.hostConfiguration)
+            try validateSetupConfiguration()
+            diagnostic.begin(.hostTreeWalk)
+            guard try snapshot() == before else { throw JournalLeaseError.identityChanged }
+            return before
+        }
         // Before an owner exists these checks and the first store read have no activity token, as on main.
         // A concurrent release change can refuse startup; the lifecycle then retires for a fresh process.
-        private func checkedStartup() throws -> SignedReleaseEvidence {
-            try validateProtectedPlacement()
-            return try inspectSignedStartup()
+        private func checkedStartup(uninstallOperation: SetupUninstallDiagnostics.Operation? = nil) throws -> SignedReleaseEvidence {
+            var diagnostic = uninstallOperation.map { SetupUninstallDiagnostics($0, stage: .hostConfiguration) }
+            defer { diagnostic?.finishedStage() }
+            try validateProtectedPlacement { diagnostic?.begin(.hostTreeWalk) }
+            diagnostic?.begin(.hostSignedRelease)
+            return try inspectSignedStartup { diagnostic?.begin(.hostExecutable) }
         }
-        private func inspectSignedStartup() throws -> SignedReleaseEvidence {
+        private func inspectSignedStartup(beforeExecutable: () -> Void = {}) throws -> SignedReleaseEvidence {
             let app = configuration.codePolicy.entries.first { $0.role == .app }!
             let current = try SignedReleaseInspection.inspect(bundle, teamID: app.teamID, appIdentifier: app.identifier)
             try configuration.validate(release: current)
+            beforeExecutable()
             try validateRunningExecutable()
             return current
         }
@@ -192,8 +229,9 @@ public final class AdministrativeSetupService: @unchecked Sendable {
             try validateProtectedPlacement()
             try validateRunningExecutable()
         }
-        private func validateProtectedPlacement() throws {
+        private func validateProtectedPlacement(beforeTreeWalk: () -> Void = {}) throws {
             try validateSetupConfiguration()
+            beforeTreeWalk()
             _ = try placement.inspectInstalledApplication(name: bundle.lastPathComponent)
         }
         private func validateSetupConfiguration() throws {
@@ -209,8 +247,10 @@ public final class AdministrativeSetupService: @unchecked Sendable {
             try placement.validate()
         }
         func verifyHost(_ inventory: InstallationInventory) throws {
-            let inspected = try checkedStartup()
-            try verifyInventoryHost(inventory, release: inspected)
+            try SetupRunTimings.measure(.fullHost) {
+                let inspected = try checkedStartup()
+                try verifyInventoryHost(inventory, release: inspected)
+            }
         }
         /// Called with the setup owner and release activity held for one runtime-files operation.
         private func makeRuntimeFileHostCheck() -> (InstallationInventory, RuntimePublicationController.HostCheck.Kind) throws -> Void {
@@ -279,12 +319,12 @@ public final class AdministrativeSetupService: @unchecked Sendable {
                 importedGatewayOperation: nativeMode == .native
                     ? .native(machineDirectory: configuration.machineDirectory, macID: configuration.macID) : nil,
                 makeRuntimeHostCheck: makeRuntimeFileHostCheck,
-                runtimeFilePreparation: .init(prepare: { machine, account, expected, accepted, verify, boundary in
+                runtimeFilePreparation: .init(prepare: { machine, account, expected, accepted, timings, verify, boundary in
                     let enabled = try GatewaySettingsNativeSupport.serviceActivityEnabled(reference: expected.reference, mode: nativeMode)
                     return try RuntimePublicationController.prepare(machine: machine, account: account, expected: expected,
                         fileCustodyAccepted: accepted, serviceActivityEnabled: enabled, selectAuditDelivery: { reference in
                             try RuntimeAuditDeliverySupport.selectedVersion(reference: reference, release: release, policy: configuration.codePolicy)
-                        }, verifyBoundary: boundary, verifyCurrent: verify)
+                        }, timings: timings, verifyBoundary: boundary, verifyCurrent: verify)
                 }))
 
         }
@@ -375,12 +415,15 @@ public final class AdministrativeSetupService: @unchecked Sendable {
             }, makePending: { host in
                 let routing = AdministrativeSetupLifecycle.Routing(validateStartup: { try host.shutdown.validateRecoveryCustody() })
                 let signal = Signal()
-                let uninstall = SetupUninstallServiceOwner(configuration: configuration, verifyHost: { try host.validateStartup() },
-                    admissionReopened: { signal.notify() })
+                let uninstall = SetupUninstallServiceOwner(configuration: configuration, verifyHost: { operation in
+                    try host.validateStartup(uninstallOperation: operation)
+                }, proveHost: { operation, proof, scope in
+                    try host.proveUninstallHost(operation, proof: proof, scope: scope)
+                }, admissionReopened: { signal.notify() })
                 let listener = try AdministrativeSetupXPCListener(serviceName: AdministrativeSetupConfiguration.serviceName,
                     teamID: app.teamID, appIdentifier: app.identifier, appHashes: [app.codeDirectoryHash], routing: routing,
                     validateStartup: { try host.validateStartup() }, maximumConnections: configuration.maximumConnections,
-                    handshakeTimeoutMilliseconds: configuration.handshakeTimeoutMilliseconds,
+                    handshakeTimeoutMilliseconds: configuration.installedConnectionTimeoutMilliseconds,
                     nativeRecoveryContext: NativeRecoveryContext(host: host, routing: routing), uninstallOwner: uninstall)
                 return AdministrativeSetupService(host: host, listener: listener, routing: routing, signal: signal, uninstallOwner: uninstall)
             })

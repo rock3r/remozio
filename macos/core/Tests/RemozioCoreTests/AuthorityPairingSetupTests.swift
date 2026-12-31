@@ -43,7 +43,7 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         let environment = Environment()
         let access: AuthorityPairingSetupAccess
         let pairingConfiguration: AuthorityPairingSetupConfiguration
-        let gatewayRevocations: AuthorityGatewayRevocationState?
+        let gatewayRegistration: GatewayRegistrationIdentity?
         let policy: XPCPeerPolicy
         let writer: AuditEpochWriter
         let limits = try! CBORLimits(maxBytes: 16384, maxDepth: 12, maxItems: 1024)
@@ -51,9 +51,11 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         let account: Data
         init(auditVersions: Set<UInt64> = [1], activity: ReleaseActivityBarrier? = nil, configureGateway: Bool = false,
              accountByte: UInt8 = 2, configureTransport: Bool = false, pairingLifetime: UInt64 = 1000,
-             v2ActivationEnabled: Bool? = nil, lanScope: PairingLANScope? = nil, transportIdentity: P256.Signing.PrivateKey? = nil,
+             v2ActivationEnabled: Bool? = nil, usesLAN: Bool = false,
+             chooseLANScope: @escaping @Sendable () -> PairingLANScope? = { nil }, transportIdentity: P256.Signing.PrivateKey? = nil,
              decisionProofRequired: Bool = false, observePairingContention: @escaping @Sendable () -> Void = {},
-             readColdDisableIntent: @escaping @Sendable () throws -> Data? = { nil }) throws {
+             readColdDisableIntent: @escaping @Sendable () throws -> Data? = { nil },
+             allowedUsers: AllowedTargetUserStore? = nil) throws {
             transport = transportIdentity ?? P256.Signing.PrivateKey()
             self.account = Data(repeating: accountByte, count: 16)
             root = URL(fileURLWithPath: "/private/tmp/remozio-local-pairing-" + UUID().uuidString)
@@ -82,8 +84,8 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
                     gatewayID: Data(repeating: 41, count: 16), lifecycleEpoch: Data(repeating: 42, count: 16),
                     rootPublicKey: authority.publicKey.x963Representation)
                 try db.write { try $0.configureGatewayAuthority(registration) }
-                gatewayRevocations = AuthorityGatewayRevocationState(registration: registration)
-            } else { gatewayRevocations = nil }
+                gatewayRegistration = registration
+            } else { gatewayRegistration = nil }
             let contract = try RequestContract(requestKind: .command, wireVersion: 1, schemaVersion: 1)
             _ = try db.write { try $0.configureApprovalAuthority(capabilities: .init(contracts: [contract: []]), allowedContracts: [contract]) }
             let descriptor = try AuditEpochDescriptor.decode(DeterministicCBOR.encode(.map([0: .unsigned(1), 1: .bytes(mac),
@@ -106,13 +108,13 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
                 approvedCodeDirectoryHashes: [app.codeDirectoryHash], expectedUserID: getuid())
             let journal = journal, environment = environment, authority = authority
             pairingConfiguration = try .init(transportPublicKey: transport.publicKey.x963Representation,
-                lifetimeMilliseconds: pairingLifetime, v2ActivationEnabled: v2ActivationEnabled, lanScope: lanScope,
+                lifetimeMilliseconds: pairingLifetime, v2ActivationEnabled: v2ActivationEnabled, usesLAN: usesLAN,
                 decisionProofRequired: decisionProofRequired)
             access = try .init(journal: journal, macID: mac, accountID: account, authorityPublicKey: authority.publicKey.x963Representation,
                 appPolicy: policy, configuration: pairingConfiguration,
                 minimumEnvelopeVersion: 1, auditVersions: auditVersions, now: { environment.now() }, unixMilliseconds: { 1000 }, validateSelf: { _ in
                     if environment.selfDenied.value { throw Failure.denied }
-                }, gatewayRevocations: gatewayRevocations, readColdDisableIntent: readColdDisableIntent,
+                }, readColdDisableIntent: readColdDisableIntent, chooseLANScope: chooseLANScope, allowedUsers: allowedUsers,
                 commit: { attempt, proof, event, authorize, validate in
                     environment.commitEntries.value += 1
                     return try journal.commitPairingFixture(attempt, biometricProof: proof, authorityPublicKey: authority.publicKey.x963Representation,
@@ -145,7 +147,7 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         }
         func proposal(phone: UInt8 = 8, epoch: UInt8 = 9, keyBase: UInt8 = 32,
                       biometric: P256.Signing.PrivateKey? = nil, keyNamespace: UInt8? = nil,
-                      decision: P256.Signing.PrivateKey? = nil) throws -> PairingTranscript {
+                      decision: P256.Signing.PrivateKey? = nil, name: String? = nil) throws -> PairingTranscript {
             func keyID(_ offset: UInt8) -> Data {
                 var id = Data(repeating: keyBase + offset, count: 16)
                 if let keyNamespace { id[0] = keyNamespace }
@@ -166,7 +168,8 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
                     publicKey: (decision ?? P256.Signing.PrivateKey()).publicKey.x963Representation),
                 biometricKey: .init(keyID: keyID(2), publicKey: (biometric ?? self.biometric).publicKey.x963Representation),
                 enrollmentTag: Data(repeating: 35, count: 32), replacement: nil,
-                expectedTrustRevision: withUnsafeBytes(of: &revision) { Data($0) }, issuedAtUnixMillis: 1, expiresAtUnixMillis: 2)
+                expectedTrustRevision: withUnsafeBytes(of: &revision) { Data($0) }, issuedAtUnixMillis: 1, expiresAtUnixMillis: 2,
+                phoneName: name)
         }
         func activationRevision() -> AuthorityPairingSetupAccess.V2ActivationRevision {
             .init(authorityEpoch: environment.epoch,
@@ -275,6 +278,8 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
                 if operation == .revoke { revocationSends.value += 1 }
                 if operation == .discardExpiredRePair { discardSends.value += 1 }
                 endpoint.managePairedPhone(operation.rawValue, selection: selection, authorization: authorization) { complete(.bytes($0)) }
+            case .allowedUsers(let change, let authorization):
+                endpoint.allowedTargetUsers(change, authorization: authorization) { complete(.bytes($0)) }
             }
         }
         func close() { endpoint.close() }
@@ -432,6 +437,8 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
             case .managePhone(let operation, let selection, let authorization):
                 if operation == .listExpiredRePairs, let trace { trace.expiredLists.value += 1 }
                 proxy.managePairedPhone(operation.rawValue, selection: selection, authorization: authorization) { complete(.bytes($0)) }
+            case .allowedUsers(let change, let authorization):
+                proxy.allowedTargetUsers(change, authorization: authorization) { complete(.bytes($0)) }
             }
         }
         func close() { connection.invalidate() }
@@ -468,7 +475,7 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
                 as? any AuthorityPresenceXPCProtocol else { delivery.complete(.failure(Failure.denied)); return }
             proxy.hello { delivery.complete(.success($0)) }
         }
-        XCTAssertEqual(hello, 1); XCTAssertEqual(try f.policy.verifyCredentials(legacy).processID, getpid())
+        XCTAssertEqual(hello, 2); XCTAssertEqual(try f.policy.verifyCredentials(legacy).processID, getpid())
         let driver = NativeDriver(endpoint: server.listener.endpoint, policy: f.policy, requirement: requirement)
         let channel = AuthorityPairingChannel(driver: driver, macID: f.mac, accountID: f.account, timeoutMilliseconds: 3000)
         _ = try await channel.start()
@@ -502,18 +509,20 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(driver.commitSends.value, 1); XCTAssertEqual(try f.records(), 1); try f.assertCheckpoint()
         await channel.close()
     }
-    private func pairForRevocation(_ fixture: Fixture, decision: P256.Signing.PrivateKey? = nil) async throws -> (AuthorityPairingChannel, ClientDriver) {
+    private func pairForRevocation(_ fixture: Fixture, decision: P256.Signing.PrivateKey? = nil,
+                                   name: String? = nil) async throws -> (AuthorityPairingChannel, ClientDriver) {
         let driver = try ClientDriver(fixture), channel = client(fixture, driver: driver)
         _ = try await channel.start()
-        let transcript = try await channel.stage(fixture.proposal(decision: decision), authorization: authorization)
+        let transcript = try await channel.stage(fixture.proposal(decision: decision, name: name), authorization: authorization)
         _ = try await channel.commit(confirmedDigest: transcript.digest(), biometricProof: proof(transcript, fixture),
             authorization: authorization)
         return (channel, driver)
     }
 
-    private func pairForRepairNotices(_ fixture: Fixture, decision: P256.Signing.PrivateKey) async throws
+    private func pairForRepairNotices(_ fixture: Fixture, decision: P256.Signing.PrivateKey? = nil,
+                                      name: String? = nil) async throws
         -> (AuthorityPairingChannel, AuthorityMaintenancePairingOwners) {
-        let (channel, driver) = try await pairForRevocation(fixture, decision: decision)
+        let (channel, driver) = try await pairForRevocation(fixture, decision: decision, name: name)
         let owners = AuthorityMaintenancePairingOwners(admission: fixture.access.maintenanceAdmission)
         driver.endpoint.attachInstalledPairing(to: owners)
         try owners.retain(driver.endpoint, id: UUID())
@@ -523,7 +532,7 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
     private func rePairProposal(_ fixture: Fixture, predecessor: PairingReplacement,
                                 biometric: P256.Signing.PrivateKey, transportPoint: Data? = nil,
                                 epoch: UInt8 = 50, keyBase: UInt8 = 52,
-                                decision: P256.Signing.PrivateKey? = nil) throws -> PairingPhoneProposal {
+                                decision: P256.Signing.PrivateKey? = nil, name: String? = nil) throws -> PairingPhoneProposal {
         let scope = try ChannelScope(macID: fixture.mac, accountID: fixture.account,
             phoneID: predecessor.phoneID, enrollmentEpoch: Data(repeating: epoch, count: 16))
         let offer = try ChannelOffer(role: .phone, scope: scope, nonce: Data(repeating: 51, count: 32),
@@ -534,7 +543,43 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
             decisionKey: .init(keyID: Data(repeating: keyBase + 1, count: 16),
                 publicKey: (decision ?? P256.Signing.PrivateKey()).publicKey.x963Representation),
             biometricKey: .init(keyID: Data(repeating: keyBase + 2, count: 16), publicKey: biometric.publicKey.x963Representation),
-            replacement: predecessor)
+            replacement: predecessor, phoneName: name)
+    }
+
+    func testTheAppReadsAndChangesTheAllowedUsersWithAnAuthorization() async throws {
+        let list = try AllowedTargetUserFixture(targets: [0]), f = try Fixture(allowedUsers: list.store)
+        let channel = client(f, driver: try ClientDriver(f))
+        _ = try await channel.start()
+        let shown = try await channel.allowedTargetUsers()
+        XCTAssertEqual(shown, .init(status: .current, uids: [0]))
+        XCTAssertEqual(f.environment.authorized.value, 0, "Reading needs no password"); XCTAssertEqual(try f.records(), 0)
+        let changed = try await channel.changeAllowedTargetUsers(.init(shown: [0], new: [502]), authorization: authorization)
+        XCTAssertEqual(changed, .init(status: .changed, uids: [502]))
+        XCTAssertEqual(f.environment.authorized.value, 2, "Root checks again inside the change")
+        XCTAssertEqual(list.targets, [502]); XCTAssertEqual(try f.records(), 1); try f.assertCheckpoint()
+        let stale = try await channel.changeAllowedTargetUsers(.init(shown: [0], new: [0, 501]), authorization: authorization)
+        XCTAssertEqual(stale, .init(status: .stale, uids: [502]))
+        XCTAssertEqual(try f.records(), 1)
+    }
+
+    func testAnUnauthorizedOrMalformedChangeOfTheAllowedUsersIsRefused() throws {
+        let change = try AllowedTargetUsersChange(shown: [0], new: [502]).encode()
+        func refused(_ message: String, change: Data, authorization: Data, prepare: (Environment) -> Void = { _ in }) throws {
+            let list = try AllowedTargetUserFixture(targets: [0]), f = try Fixture(allowedUsers: list.store), endpoint = try f.endpoint()
+            try hello(endpoint); prepare(f.environment)
+            let reply = Box<Data?>(Data([1])); endpoint.allowedTargetUsers(change, authorization: authorization) { reply.value = $0 }
+            XCTAssertNil(reply.value, message); XCTAssertEqual(list.targets, [0], message); XCTAssertEqual(try f.records(), 0, message)
+        }
+        try refused("no authorization", change: change, authorization: Data())
+        try refused("short authorization", change: change, authorization: Data([0]))
+        try refused("denied authorization", change: change, authorization: authorization) { $0.denied.value = true }
+        try refused("another app", change: change, authorization: authorization) { $0.peerDenied.value = true }
+        try refused("changed Root code", change: change, authorization: authorization) { $0.selfDenied.value = true }
+        try refused("damaged change", change: change + Data([0]), authorization: authorization)
+        try refused("authorization on a read", change: Data(), authorization: authorization)
+        let f = try Fixture(), endpoint = try f.endpoint(); try hello(endpoint)
+        let reply = Box<Data?>(Data([1])); endpoint.allowedTargetUsers(Data(), authorization: Data()) { reply.value = $0 }
+        XCTAssertNil(reply.value, "Root without a command policy has no list")
     }
 
     func testRePairStagesAndCommitsOnlyAfterRevocation() async throws {
@@ -723,9 +768,9 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         let beforeRestriction = try await channel.canRePair(eligible)
         XCTAssertTrue(beforeRestriction)
 
-        let registration = try XCTUnwrap(f.gatewayRevocations?.registration)
+        let registration = try XCTUnwrap(f.gatewayRegistration)
         let binding = try GatewayTokenBinding(ownerID: registration.ownerID, macID: registration.macID,
-            accountID: registration.accountID, gatewayID: registration.gatewayID, lifecycleEpoch: registration.lifecycleEpoch,
+            accountID: registration.accountID, relaySenderID: registration.gatewayID, lifecycleEpoch: registration.lifecycleEpoch,
             phoneID: phone.phoneID, enrollmentEpoch: Data(repeating: 97, count: 16), candidateID: Data(repeating: 98, count: 16),
             tokenDigest: Data(repeating: 95, count: 32), challenge: Data(repeating: 96, count: 32),
             enrollmentTag: Data(repeating: 97, count: 32))
@@ -768,9 +813,9 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         defer { withExtendedLifetime(owners) {} }
         let listed = try await channel.pairedPhonesForManagement()
         let phone = try XCTUnwrap(listed.phones.first)
-        let registration = try XCTUnwrap(f.gatewayRevocations?.registration)
+        let registration = try XCTUnwrap(f.gatewayRegistration)
         let binding = try GatewayTokenBinding(ownerID: registration.ownerID, macID: registration.macID,
-            accountID: registration.accountID, gatewayID: registration.gatewayID, lifecycleEpoch: registration.lifecycleEpoch,
+            accountID: registration.accountID, relaySenderID: registration.gatewayID, lifecycleEpoch: registration.lifecycleEpoch,
             phoneID: phone.phoneID, enrollmentEpoch: Data(repeating: 97, count: 16), candidateID: Data(repeating: 98, count: 16),
             tokenDigest: Data(repeating: 95, count: 32), challenge: Data(repeating: 96, count: 32),
             enrollmentTag: Data(repeating: 97, count: 32))
@@ -813,6 +858,80 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testPairedPhonesKeepTheNameFromTheirLatestPairing() async throws {
+        let f = try Fixture(), (channel, owners) = try await pairForRepairNotices(f, name: "Pixel 11 Pro")
+        defer { withExtendedLifetime(owners) {} }
+        let paired = try await channel.pairedPhonesForManagement()
+        let phone = try XCTUnwrap(paired.phones.first)
+        XCTAssertEqual(paired.phoneNames, [phone.phoneID: "Pixel 11 Pro"])
+        XCTAssertTrue(paired.connectedPhones.isEmpty)
+        f.journal.recordConnection(of: phone)
+        let connected = try await channel.pairedPhonesForManagement()
+        XCTAssertEqual(connected.connectedPhones, [phone])
+
+        let predecessor = try PairingReplacement(phoneID: phone.phoneID, epoch: phone.enrollmentEpoch)
+        _ = try await channel.revokePhone(XCTUnwrap(paired.selection(for: phone)), authorization: authorization)
+        let revoked = try await channel.pairedPhonesForManagement()
+        XCTAssertEqual(revoked.rePairablePhones, [phone])
+        XCTAssertEqual(revoked.phoneNames, [phone.phoneID: "Pixel 11 Pro"])
+
+        let biometric = P256.Signing.PrivateKey()
+        let proposal = try rePairProposal(f, predecessor: predecessor, biometric: biometric, name: "Ada’s phone")
+        let staged = try await channel.stage(proposal, authorization: authorization)
+        XCTAssertEqual(staged.phoneName, "Ada’s phone")
+        let proof = try biometric.signature(for: staged.signingInput(purpose: .phoneBiometric)).rawRepresentation
+        _ = try await channel.commit(confirmedDigest: staged.digest(), biometricProof: proof, authorization: authorization)
+        let renamed = try await channel.pairedPhonesForManagement()
+        XCTAssertEqual(renamed.phones.map(\.phoneID), [phone.phoneID])
+        XCTAssertEqual(renamed.phoneNames, [phone.phoneID: "Ada’s phone"])
+        XCTAssertTrue(renamed.connectedPhones.isEmpty, "The new enrollment did not connect yet")
+        await channel.close()
+    }
+
+    func testOnlyAPhoneThatProvedItsPushTokenCountsAsWakeable() async throws {
+        let f = try Fixture(), (channel, owners) = try await pairForRepairNotices(f)
+        defer { withExtendedLifetime(owners) {} }
+        let unset = try await channel.pairedPhonesForManagement()
+        let phone = try XCTUnwrap(unset.phones.first)
+        XCTAssertNil(unset.wakeablePhones, "This Mac has no push relay")
+
+        func relay(_ body: @escaping @Sendable (PushRelayJournal) throws -> Void) async throws -> Set<DeliveryRecipient>? {
+            try f.journal.write { try $0.updatePushRelay(body) }
+            return try await channel.pairedPhonesForManagement().wakeablePhones
+        }
+        let candidate = Data([1])
+        var wakeable = try await relay { _ = try $0.setEndpoint(PushRelayEndpoint("https://relay.example.com")) }
+        XCTAssertEqual(wakeable, [], "The phone did not register")
+        wakeable = try await relay { try $0.offer(phoneID: phone.phoneID, enrollmentEpoch: phone.enrollmentEpoch, token: "token", candidate: candidate) }
+        XCTAssertEqual(wakeable, [], "The phone did not prove its token")
+        wakeable = try await relay { _ = try $0.advance(phoneID: phone.phoneID, candidate: candidate, from: .register, to: .active) }
+        XCTAssertEqual(wakeable, [phone])
+        wakeable = try await relay { try $0.forget(phoneID: phone.phoneID, candidate: candidate) }
+        XCTAssertEqual(wakeable, [], "Firebase refused the token")
+        await channel.close()
+    }
+
+    func testAPhoneWithoutANameIsStillListed() async throws {
+        let f = try Fixture(), (channel, owners) = try await pairForRepairNotices(f)
+        defer { withExtendedLifetime(owners) {} }
+        let paired = try await channel.pairedPhonesForManagement()
+        XCTAssertEqual(paired.phones.count, 1)
+        XCTAssertTrue(paired.phoneNames.isEmpty)
+        await channel.close()
+    }
+
+    func testManagementRejectsUnreadablePhoneNames() throws {
+        let mac = Data(repeating: 1, count: 16), account = Data(repeating: 2, count: 16)
+        for name in ["", "  ", "Pixel\n11", String(repeating: "a", count: 65)] {
+            let encoded = try PairedPhoneSnapshot(macID: mac, accountID: account, revision: UUID(), phones: [], rePairablePhones: [],
+                revocationAvailability: .available, gatewayRevocationHealth: .clear, gatewayInconclusiveSinceUnixMillis: nil,
+                phoneNames: [Data(repeating: 3, count: 16): name])
+                .encode(includeRePair: true, includeRepairNotices: true, includeRePairRestrictions: true)
+            XCTAssertThrowsError(try PairedPhoneSnapshot.decode(encoded, macID: mac, accountID: account, includeRePair: true,
+                includeRepairNotices: true, includeRePairRestrictions: true), name)
+        }
+    }
+
     func testManagementV5FitsMixedAndLargestSnapshotsAtTheEnrollmentLimit() throws {
         let mac = Data(repeating: 1, count: 16)
         let account = Data(repeating: 2, count: 16)
@@ -830,13 +949,15 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
             let revoked = Array(rows.dropFirst(activeCount).prefix(revokedCount))
             let restricted = rows.dropFirst(activeCount + revokedCount).map(\.phoneID)
             let notices = Dictionary(uniqueKeysWithValues: active.map { ($0, PhoneRepairNoticeFrame.Reason.biometricChanged) })
+            let names = Dictionary(uniqueKeysWithValues: rows.map { ($0.phoneID, String(repeating: "n", count: 64)) })
             let snapshot = PairedPhoneSnapshot(macID: mac, accountID: account, revision: revision, phones: active,
                 rePairablePhones: revoked, revocationAvailability: .available, gatewayRevocationHealth: .grantAbandonmentInconclusive,
-                gatewayInconclusiveSinceUnixMillis: UInt64.max, repairNotices: notices, phonesRequiringNewPairing: restricted)
+                gatewayInconclusiveSinceUnixMillis: UInt64.max, repairNotices: notices, phonesRequiringNewPairing: restricted,
+                phoneNames: names, connectedPhones: Set(active), wakeablePhones: Set(active))
 
             let bytes = try snapshot.encode(includeRePair: true, includeRepairNotices: true, includeRePairRestrictions: true)
-            XCTAssertLessThanOrEqual(bytes.count, 38_000)
-            if activeCount == 1024 { XCTAssertEqual(bytes.count, 36_935) }
+            XCTAssertLessThanOrEqual(bytes.count, 126_000)
+            if activeCount == 1024 { XCTAssertEqual(bytes.count, 125_008) }
             let decoded = try PairedPhoneSnapshot.decode(bytes, macID: mac, accountID: account, includeRePair: true,
                 includeRepairNotices: true, includeRePairRestrictions: true)
             XCTAssertEqual(decoded.revision, revision)
@@ -844,6 +965,9 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(decoded.rePairablePhones, revoked)
             XCTAssertEqual(decoded.phonesRequiringNewPairing, restricted)
             XCTAssertEqual(decoded.repairNotices, notices)
+            XCTAssertEqual(decoded.phoneNames, names)
+            XCTAssertEqual(decoded.connectedPhones, Set(active))
+            XCTAssertEqual(decoded.wakeablePhones, Set(active))
             XCTAssertEqual(decoded.gatewayInconclusiveSinceUnixMillis, UInt64.max)
         }
     }
@@ -1154,9 +1278,10 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         return (TransportPairingChannel(configuration: pairing.configuration, driver: driver), driver, owner, server)
     }
 
-    func testInstalledLANProofCarriesTheProtectedScopeAndWindowRevision() async throws {
+    func testInstalledLANProofKeepsTheScopeChosenForItsWindowAfterTheNetworkChanges() async throws {
         let scope = try PairingLANScope(interfaceName: "en0", family: .ipv6)
-        let f = try Fixture(v2ActivationEnabled: true, lanScope: scope), requirement = try testRequirement()
+        let network = Box<PairingLANScope?>(scope)
+        let f = try Fixture(v2ActivationEnabled: true, usesLAN: true, chooseLANScope: { network.value }), requirement = try testRequirement()
         let app = NativeServer(f, requirement: requirement, installedPairing: true)
         defer { app.close() }
         let owners = try XCTUnwrap(app.pairingOwners)
@@ -1169,6 +1294,7 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         let offered = try await root.negotiateInstalledPairing()
         let negotiation = try XCTUnwrap(offered)
         XCTAssertTrue(negotiation.requiresLAN)
+        network.value = try PairingLANScope(interfaceName: "en7", family: .ipv4)
         let configuration = try TransportPairingFixture().transportConfiguration()
         let prepared = try await AuthorityPairingProofClient.prepare(configuration: configuration,
             rendezvousID: negotiation.rendezvousID, onClose: {}) { _, ended in
@@ -1193,7 +1319,7 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(if_nametoindex(name), 0)
         let scope = try PairingLANScope(interfaceName: name, family: .ipv4)
         let pairing = try TransportPairingFixture()
-        let f = try Fixture(v2ActivationEnabled: true, lanScope: scope, transportIdentity: pairing.macTransport)
+        let f = try Fixture(v2ActivationEnabled: true, usesLAN: true, chooseLANScope: { scope }, transportIdentity: pairing.macTransport)
         let requirement = try testRequirement(), server = NativeServer(f, requirement: requirement, installedPairing: true)
         defer { server.close() }
         let (transport, driver, owner, proofServer) = try installedTransportFixture(pairing: pairing, owners: XCTUnwrap(server.pairingOwners))
@@ -1213,6 +1339,56 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(snapshot.invitationV2)
         XCTAssertEqual(driver.calls, ["hello", "v2Hello", "prepareV2", "beginV2LAN"])
         XCTAssertEqual(proofServer.events.acceptedProofLinks.withLock { $0 }, 1)
+        let endpoint = await owner.listenerLocalEndpoint
+        XCTAssertNil(endpoint)
+    }
+
+    func testEachWindowGetsTheInterfaceOfItsOwnOpening() throws {
+        let first = try PairingLANScope(interfaceName: "en0", family: .ipv4)
+        let second = try PairingLANScope(interfaceName: "en7", family: .ipv6)
+        let network = Box<PairingLANScope?>(first)
+        let f = try Fixture(v2ActivationEnabled: true, usesLAN: true, chooseLANScope: { network.value }, decisionProofRequired: true)
+        let owners = AuthorityMaintenancePairingOwners(admission: f.access.maintenanceAdmission)
+        var offered: [AuthorityPairingRendezvous] = []
+        func negotiate() throws -> UInt64 {
+            let endpoint = try f.endpoint(), version = Box<UInt64>(0), id = Box<Data?>(nil)
+            endpoint.attachInstalledPairing(to: owners)
+            try hello(endpoint)
+            endpoint.pairingSetupHello(maximumVersion: 5) { version.value = $0; id.value = $1 }
+            if let id = id.value { offered.append(try XCTUnwrap(owners.lookupRendezvous(id))) }
+            endpoint.close()
+            return version.value
+        }
+        XCTAssertEqual(try negotiate(), 5)
+        network.value = second
+        XCTAssertEqual(try negotiate(), 5)
+        XCTAssertEqual(offered.map(\.lanScope), [first, second])
+        network.value = nil
+        XCTAssertEqual(try negotiate(), AuthorityPairingSetupHelloReply.unavailableInterface)
+        XCTAssertEqual(offered.count, 2)
+    }
+
+    func testInstalledSessionWithoutALocalNetworkReportsItBeforeTransportStarts() async throws {
+        let pairing = try TransportPairingFixture()
+        let f = try Fixture(v2ActivationEnabled: true, usesLAN: true, transportIdentity: pairing.macTransport)
+        let requirement = try testRequirement(), server = NativeServer(f, requirement: requirement, installedPairing: true)
+        defer { server.close() }
+        let (transport, driver, owner, _) = try installedTransportFixture(pairing: pairing, owners: XCTUnwrap(server.pairingOwners))
+        let session = try MacPairingSession(openInstalledRoot: {
+            AuthorityPairingChannel(driver: NativeDriver(endpoint: server.listener.endpoint, policy: f.policy, requirement: requirement),
+                macID: f.mac, accountID: f.account)
+        }, installedTransport: transport, administrator: V2AdministratorFixture(), unixMilliseconds: { 1000 }, elapsedMilliseconds: { 100 })
+        defer { session.abort() }
+
+        do {
+            _ = try await session.start(label: "Fixture")
+            XCTFail("Pairing must not open without a local network")
+        } catch TransportPairingControlError.unavailableInterface {}
+        let snapshot = await session.snapshot()
+        XCTAssertEqual(snapshot.phase, .unavailableInterface)
+        XCTAssertNil(snapshot.invitation)
+        XCTAssertNil(snapshot.invitationV2)
+        XCTAssertEqual(driver.calls, [])
         let endpoint = await owner.listenerLocalEndpoint
         XCTAssertNil(endpoint)
     }
@@ -1718,28 +1894,6 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         await channel.close()
     }
 
-    func testPairedPhoneReaderReportsGatewayHealthWithoutAnEnrollmentOrAWrite() async throws {
-        let f = try Fixture(configureGateway: true), gateway = try XCTUnwrap(f.gatewayRevocations)
-        let channel = client(f, driver: try ClientDriver(f))
-        _ = try await channel.start()
-        let previous = try f.continuity.read(), owner = UUID()
-        let clear = try await channel.gatewayRevocationStatus()
-        XCTAssertEqual(clear.health, .clear)
-        gateway.begin(owner)
-        gateway.recordGrantHealth(.gatewayUpdateNeeded, owner: owner)
-        let overview = try await channel.gatewayRevocationStatus()
-        let sheet = try await channel.pairedPhones()
-        XCTAssertTrue(sheet.phones.isEmpty)
-        XCTAssertEqual(overview.health, .gatewayUpdateNeeded)
-        XCTAssertEqual(overview, sheet.gatewayRevocationStatus)
-        gateway.recordGrantHealth(.grantAbandonmentInconclusive, owner: owner)
-        let inconclusive = try await channel.gatewayRevocationStatus()
-        XCTAssertEqual(inconclusive.health, .grantAbandonmentInconclusive)
-        XCTAssertEqual(try f.continuity.read(), previous)
-        XCTAssertEqual(f.environment.authorized.value, 0)
-        await channel.close()
-    }
-
     func testLostRevocationReplyReadsTheExactEpochWithoutReplayingTheWrite() async throws {
         let f = try Fixture(), (paired, _) = try await pairForRevocation(f)
         let list = try await paired.pairedPhones()
@@ -2015,6 +2169,48 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(driver.resultSends.value, 1)
         XCTAssertEqual(try f.records(), 1)
         try f.assertCheckpoint()
+    }
+
+    func testRePairKeepsTheCommitResultAgreementAcrossTheEligibilityCheck() async throws {
+        let f = try Fixture(v2ActivationEnabled: false), pending = try await revokeSelectionForV2(f)
+        let driver = try ClientDriver(f), root = client(f, driver: driver)
+        let owners = AuthorityMaintenancePairingOwners(admission: f.access.maintenanceAdmission)
+        driver.endpoint.attachInstalledPairing(to: owners)
+        defer { root.abort(); withExtendedLifetime(owners) {} }
+        let records = try f.records(), biometric = P256.Signing.PrivateKey()
+        _ = try await root.start()
+        _ = try await root.negotiateInstalledPairing()
+        // The pairing session repeats this check just before it stages a re-pair.
+        let eligible = try await root.canRePair(pending)
+        XCTAssertTrue(eligible)
+        let transcript = try await root.stage(rePairProposal(f, predecessor: pending.predecessor, biometric: biometric),
+                                              authorization: authorization)
+        let proof = try biometric.signature(for: transcript.signingInput(purpose: .phoneBiometric)).rawRepresentation
+        let receipt = try await root.commit(confirmedDigest: transcript.digest(), biometricProof: proof, authorization: authorization)
+        XCTAssertTrue(try transcript.verify(signature: receipt, publicKey: f.authority.publicKey.x963Representation, purpose: .macCommit))
+        XCTAssertEqual(driver.resultSends.value, 1)
+        XCTAssertEqual(try f.records(), records + 1)
+        try f.assertCheckpoint()
+    }
+
+    func testPhoneListAfterNegotiationFallsBackToThePlainCommitReply() async throws {
+        let f = try Fixture(v2ActivationEnabled: false), driver = try ClientDriver(f), root = client(f, driver: driver)
+        let owners = AuthorityMaintenancePairingOwners(admission: f.access.maintenanceAdmission)
+        driver.endpoint.attachInstalledPairing(to: owners)
+        defer { root.abort(); withExtendedLifetime(owners) {} }
+        _ = try await root.start()
+        _ = try await root.negotiateInstalledPairing()
+        _ = try await root.pairedPhonesForManagement()
+        let transcript = try await root.stage(f.proposal(), authorization: authorization)
+        _ = try await root.commit(confirmedDigest: transcript.digest(), biometricProof: proof(transcript, f), authorization: authorization)
+        XCTAssertEqual(driver.resultSends.value, 0)
+        XCTAssertEqual(driver.commitSends.value, 1)
+        XCTAssertEqual(try f.records(), 1)
+    }
+
+    func testRefusalReasonNamesTheCaseWithoutItsValues() {
+        XCTAssertEqual(AuthorityPairingXPCEndpoint.reason(AuthorityPairingSetupError.unavailable), "AuthorityPairingSetupError.unavailable")
+        XCTAssertEqual(AuthorityPairingXPCEndpoint.reason(JournalDatabaseError.storage(11)), "JournalDatabaseError.storage")
     }
 
     func testClientAcceptsOnlyTheBoundPreWriteExpiry() async throws {
@@ -2933,12 +3129,11 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         let fixture = try Fixture(decisionProofRequired: true)
         XCTAssertNil(fixture.pairingConfiguration.v2ActivationEnabled)
         XCTAssertTrue(try AuthorityPairingSetupConfiguration.decode(fixture.pairingConfiguration.canonicalBytes).decisionProofRequired)
-        let scope = try PairingLANScope(interfaceName: "en0", family: .ipv6)
         let installed = try AuthorityPairingSetupConfiguration(transportPublicKey: fixture.transport.publicKey.x963Representation,
-            v2ActivationEnabled: true, lanScope: scope, decisionProofRequired: true)
+            v2ActivationEnabled: true, usesLAN: true, decisionProofRequired: true)
         let roundTrip = try AuthorityPairingSetupConfiguration.decode(installed.canonicalBytes)
         XCTAssertTrue(roundTrip.decisionProofRequired)
-        XCTAssertEqual(roundTrip.lanScope, scope)
+        XCTAssertTrue(roundTrip.usesLAN)
         let legacy = try fixture.endpoint()
         try hello(legacy)
         let staged = Box<Data?>(nil)
@@ -3068,7 +3263,7 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
             let binding = try bindingV2(invitation, proposal: proposal)
             try endpoint.reservePairingV2(binding)
             if mode == 0 { endpoint.disconnectPairingV2(binding.connection) }
-            if mode == 1 { f.environment.time.value = 1_100 }
+            if mode == 1 { f.environment.time.value += 150_000 }
             let changed = try f.proposal(phone: 10)
             let payload = try mode == 2 ? PairingPhoneProposal(phone: changed.phone, transportKey: changed.transportKey,
                 decisionKey: changed.decisionKey, biometricKey: changed.biometricKey).encode() : proposal.encode()
@@ -3077,6 +3272,87 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
             XCTAssertNil(result.value)
             XCTAssertEqual(try f.records(), 0)
         }
+    }
+
+    private func stageV2(_ endpoint: AuthorityPairingXPCEndpoint, _ binding: PairingSetupV2Proof) throws -> PairingTranscript? {
+        let result = Box<Data?>(nil)
+        endpoint.stagePairingV2(try binding.proposal.encode(), connection: binding.connection, authorization: authorization) {
+            result.value = $0
+        }
+        return try result.value.map { try PairingTranscript.decode($0) }
+    }
+
+    private func phoneProposal(_ f: Fixture) throws -> PairingPhoneProposal {
+        let draft = try f.proposal()
+        return try PairingPhoneProposal(phone: draft.phone, transportKey: draft.transportKey,
+            decisionKey: draft.decisionKey, biometricKey: draft.biometricKey)
+    }
+
+    func testV2StepsHaveTheirOwnTimeUntilTheTimeThePhoneShows() throws {
+        for late in [false, true] {
+            let f = try Fixture(pairingLifetime: 120_000), endpoint = try f.endpoint()
+            let binding = try bindingV2(openV2(endpoint), proposal: phoneProposal(f))
+            f.environment.time.value += 110_000
+            try endpoint.reservePairingV2(binding)
+            f.environment.time.value += 149_999
+            endpoint.expireStagedIfNeeded()
+            let transcript = try XCTUnwrap(stageV2(endpoint, binding), "The password used up the time of the code")
+            let shown = transcript.expiresAtUnixMillis - transcript.issuedAtUnixMillis
+            XCTAssertEqual(shown, 120_000)
+            f.environment.time.value += late ? shown : shown - 1
+            if !late { endpoint.expireStagedIfNeeded() }
+            XCTAssertEqual(try commit(endpoint, transcript: transcript, fixture: f) == nil, late)
+        }
+    }
+
+    func testV2WindowRefusesAProofAfterTheTimeOfTheCode() throws {
+        let f = try Fixture(pairingLifetime: 120_000), endpoint = try f.endpoint()
+        let binding = try bindingV2(openV2(endpoint), proposal: phoneProposal(f))
+        f.environment.time.value += 120_000
+        XCTAssertThrowsError(try endpoint.reservePairingV2(binding)) {
+            XCTAssertEqual($0 as? PairingEnrollmentError, .expired)
+        }
+    }
+
+    func testV2StepsFitInTheTimeThatThePhoneKeepsItsConnection() throws {
+        // Up to 10 seconds to find a route and 3 for the proof come before the choice.
+        let configuration = try AuthorityPairingSetupConfiguration(
+            transportPublicKey: P256.Signing.PrivateKey().publicKey.x963Representation)
+        XCTAssertLessThan(13_000 + AuthorityPairingV2Window.choiceMilliseconds + configuration.lifetimeMilliseconds, 290_000)
+    }
+
+    func testAnUpdateStartsWhileTheUserChoosesThePhoneAndRootThenRefusesTheStage() throws {
+        let f = try Fixture(pairingLifetime: 120_000), endpoint = try f.endpoint()
+        let binding = try bindingV2(openV2(endpoint), proposal: phoneProposal(f))
+        try endpoint.reservePairingV2(binding)
+        let update = try f.access.maintenanceAdmission.openConnection(attemptID: Data(repeating: 6, count: 16),
+                                                                      revision: Data(repeating: 7, count: 16))
+        XCTAssertEqual(try update.blockNewStages(matching: update.binding), 0)
+        XCTAssertNil(try stageV2(endpoint, binding))
+        update.close()
+    }
+
+    func testV2ReplacementWithASavedStageClosesItsWindowAtTheSavedDeadline() async throws {
+        let f = try Fixture(pairingLifetime: 120_000), pending = try await revokeSelectionForV2(f)
+        let proposal = try rePairProposal(f, predecessor: pending.predecessor, biometric: .init())
+        let first = try f.endpoint()
+        let lost = try bindingV2(openV2(first, predecessor: pending), proposal: proposal)
+        try first.reservePairingV2(lost)
+        let saved = try XCTUnwrap(stageV2(first, lost))
+        first.close()
+
+        f.environment.time.value += 60_000
+        let second = try f.endpoint(), invitation = try openV2(second, predecessor: pending)
+        let binding = try bindingV2(invitation, proposal: proposal)
+        try second.reservePairingV2(binding)
+        XCTAssertEqual(try stageV2(second, binding)?.setupID, saved.setupID)
+        f.environment.time.value += 59_999
+        second.expireStagedIfNeeded()
+        XCTAssertTrue(second.ownsProofWindow(invitation.windowID))
+        f.environment.time.value += 1
+        second.expireStagedIfNeeded()
+        XCTAssertFalse(second.ownsProofWindow(invitation.windowID))
+        XCTAssertEqual(try f.journal.read { try $0.recoveryStage(setupID: saved.setupID)?.state }, .deadlineElapsed)
     }
 
     private func revokeSelectionForV2(_ f: Fixture) async throws -> PairedPhoneSelection {
@@ -5046,7 +5322,7 @@ final class AuthorityJournalSchema19MigrationTests: XCTestCase, @unchecked Senda
         try maintenance.start()
         XCTAssertEqual(tick.wait(timeout: .now() + 3), .success)
         XCTAssertEqual(try f.journal.read { try $0.recoveryStage(setupID: setupID)?.state }, .pending)
-        XCTAssertEqual(try f.continuity.read().committed.authorityDigest, before.authorityDigest)
+        XCTAssertEqual(try f.continuity.read().committed, before)
         f.environment.time.value = stage.deadline
         let timeout = DispatchTime.now() + 3
         while try f.journal.read({ try $0.recoveryStage(setupID: setupID)?.state }) == .pending {
@@ -5056,6 +5332,7 @@ final class AuthorityJournalSchema19MigrationTests: XCTestCase, @unchecked Senda
         }
         maintenance.close()
         XCTAssertNil(error.value)
+        XCTAssertEqual(try f.continuity.read().committed.generation, before.generation + 1)
         XCTAssertEqual(try f.journal.read { try $0.recoveryStage(setupID: setupID)?.state }, .deadlineElapsed)
         try f.assertCheckpoint()
         try close(f)
@@ -5186,7 +5463,7 @@ final class AuthorityJournalSchema19MigrationTests: XCTestCase, @unchecked Senda
         let stage = try self.stage(f, proposal(f).0)
         let predecessor = try XCTUnwrap(stage.transcript.replacement)
         let other = try ordinary(f, phone: 12).phone.scope
-        let registration = try XCTUnwrap(f.gatewayRevocations?.registration)
+        let registration = try XCTUnwrap(f.gatewayRegistration)
         func receipt(phone: Data, epoch: Data, revision: UInt64) throws -> GatewayControlReceipt {
             let binding = try GatewayPhoneEpochBinding(ownerID: registration.ownerID, macID: registration.macID,
                 accountID: registration.accountID, gatewayID: registration.gatewayID, lifecycleEpoch: registration.lifecycleEpoch,
@@ -5247,10 +5524,10 @@ final class AuthorityJournalSchema19MigrationTests: XCTestCase, @unchecked Senda
         let f = try Fixture(configureGateway: true)
         let (proposal, key) = try proposal(f)
         let attempt = try stage(f, proposal)
-        let registration = try XCTUnwrap(f.gatewayRevocations?.registration)
+        let registration = try XCTUnwrap(f.gatewayRegistration)
         let phone = proposal.phone.scope.phoneID
         let binding = try GatewayTokenBinding(ownerID: registration.ownerID, macID: registration.macID,
-            accountID: registration.accountID, gatewayID: registration.gatewayID, lifecycleEpoch: registration.lifecycleEpoch,
+            accountID: registration.accountID, relaySenderID: registration.gatewayID, lifecycleEpoch: registration.lifecycleEpoch,
             phoneID: phone, enrollmentEpoch: Data(repeating: 97, count: 16), candidateID: Data(repeating: 98, count: 16),
             tokenDigest: Data(repeating: 95, count: 32), challenge: Data(repeating: 96, count: 32),
             enrollmentTag: Data(repeating: 97, count: 32))
@@ -5484,7 +5761,7 @@ final class AuthorityJournalSchema19MigrationTests: XCTestCase, @unchecked Senda
 
     private func eligibleGrant(_ f: Fixture) throws -> GatewayControlTombstone {
         let transcript = try ordinary(f, phone: 90), scope = transcript.phone.scope
-        let registration = try XCTUnwrap(f.gatewayRevocations?.registration)
+        let registration = try XCTUnwrap(f.gatewayRegistration)
         let enrollment = try GatewayPhoneEnrollment(phoneID: scope.phoneID, epoch: scope.enrollmentEpoch,
             tag: transcript.enrollmentTag, active: true)
         let trust = GatewayAuthorityTrust(registration: registration, enrollment: enrollment, active: true)
@@ -5525,7 +5802,7 @@ final class AuthorityJournalSchema19MigrationTests: XCTestCase, @unchecked Senda
             if tier == 14 { try installHistory(f) }
             if tier >= 15 { try writes(f) { try $0.installCommandSubmissionReplay() } }
             if tier == 16 {
-                let registration = try XCTUnwrap(f.gatewayRevocations?.registration)
+                let registration = try XCTUnwrap(f.gatewayRegistration)
                 try writes(f) { try $0.installGatewaySubmissionHistory(registration) }
             }
             if tier >= 17 { try writes(f) { try $0.installUpdateSchedulingStorage() } }
@@ -5557,7 +5834,7 @@ final class AuthorityJournalSchema19MigrationTests: XCTestCase, @unchecked Senda
         XCTAssertEqual(try f.journal.read { try $0.featureTier }, 14)
         try writes(f) { try $0.installCommandSubmissionReplay() }
         XCTAssertEqual(try f.journal.read { try $0.featureTier }, 15)
-        let registration = try XCTUnwrap(f.gatewayRevocations?.registration)
+        let registration = try XCTUnwrap(f.gatewayRegistration)
         try writes(f) { try $0.installGatewaySubmissionHistory(registration) }
         XCTAssertEqual(try f.journal.read { try $0.featureTier }, 16)
         try writes(f) { try $0.installUpdateSchedulingStorage() }

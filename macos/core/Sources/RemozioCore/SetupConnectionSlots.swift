@@ -1,5 +1,11 @@
 import Foundation
 
+enum SetupConnectionTiming {
+    static let ordinaryTimeoutMilliseconds: UInt64 = 30_000
+    static let uninstallReplyTimeoutMilliseconds: UInt64 = 150_000
+    static let uninstallIdleTimeoutMilliseconds = uninstallReplyTimeoutMilliseconds + 5_000
+}
+
 /// Setup listener connection accounting. Below a total of 3 it behaves exactly like the shared registry: every slot is
 /// normal and there is no status lane. From 3 up, one slot is the status lane and the rest are normal.
 /// A new connection holds a normal slot provisionally while undecided, so connections opened together are all accepted,
@@ -54,8 +60,11 @@ final class SetupConnectionSlots: @unchecked Sendable {
         guard var entry = entries[id] else { return }
         entry.cancelDeadline?(); entry.generation += 1
         let generation = entry.generation
-        let deadline = entry.mode == .uninstallOnly ? max(timeoutMilliseconds, 125_000) : timeoutMilliseconds
-        entry.cancelDeadline = timer(deadline) { [weak self] in self?.expire(id, generation: generation) }
+        let deadline = entry.mode == .uninstallOnly ? SetupConnectionTiming.uninstallIdleTimeoutMilliseconds
+            : timeoutMilliseconds
+        entry.cancelDeadline = timer(deadline) { [weak self] in
+            self?.expire(id, armedDeadline: (generation, deadline))
+        }
         entries[id] = entry
     }
     /// A new connection is undecided with the unchanged handshake deadline, on a normal slot when one is free.
@@ -130,11 +139,15 @@ final class SetupConnectionSlots: @unchecked Sendable {
         let entry = lock.withLock { entries.removeValue(forKey: id) }
         entry?.cancelDeadline?(); entry?.connection?.close()
     }
-    func expire(_ id: UUID) { expire(id, generation: nil) }
-    private func expire(_ id: UUID, generation: Int?) {
+    func expire(_ id: UUID) { expire(id, armedDeadline: nil) }
+    private func expire(_ id: UUID, armedDeadline: (generation: Int, milliseconds: UInt64)?) {
+        let generation = armedDeadline?.generation
         let entry = lock.withLock { () -> Entry? in
             guard let entry = entries[id], !entry.ready, generation == nil || entry.generation == generation else { return nil }
             return entries.removeValue(forKey: id)
+        }
+        if let entry, let armedDeadline {
+            SetupProgressDiagnostics.slotExpired(entry.mode, timeoutMilliseconds: armedDeadline.milliseconds)
         }
         entry?.cancelDeadline?(); entry?.connection?.close()
     }

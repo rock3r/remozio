@@ -175,35 +175,21 @@ final class SetupOrphanRecoveryAnonymousXPCTests: XCTestCase, @unchecked Sendabl
         let expectedMain: Set<String> = [
             "accountEnrollmentProgressWithReply:",
             "accountStorageProgress:reply:",
-            "activateGateway:settings:authorization:reply:",
             "activateRuntime:authorization:reply:",
             "activationHelloWithReply:",
             "activationProgressWithReply:",
-            "auditUpgradeHelloWithReply:",
-            "auditUpgradeProgressWithReply:",
             "beginAccountEnrollment:authorization:reply:",
             "enrollmentHelloWithReply:",
-            "gatewayActivationHelloWithReply:",
-            "gatewayActivationProgressWithReply:",
-            "gatewayHelloWithReply:",
-            "gatewayProgressWithReply:",
-            "gatewaySettingsHelloWithReply:",
-            "gatewaySettingsProgressWithReply:",
             "helloWithReply:",
-            "performAuditUpgrade:authorization:reply:",
             "performPortableImport:authorization:reply:",
             "portableImportHelloWithReply:",
             "portableImportProgressWithReply:",
             "portableImportRecoveryHelloWithReply:",
             "portableImportRecoveryWithReply:",
-            "prepareGateway:choices:authorization:reply:",
             "prepareRuntime:fileCustodyAccepted:authorization:reply:",
             "prepareServiceAccounts:authorization:reply:",
             "resumeAccountEnrollment:expectedRevision:authorization:reply:",
             "resumeAccountStorage:setupID:expectedRevision:authorization:reply:",
-            "resumeGatewayJournal:authorization:reply:",
-            "resumeGatewaySettings:authorization:reply:",
-            "retainGatewaySettings:selection:authorization:reply:",
             "retainedInvocationStatus:reply:",
             "runtimeHelloWithReply:",
             "runtimeProgressWithReply:",
@@ -217,15 +203,13 @@ final class SetupOrphanRecoveryAnonymousXPCTests: XCTestCase, @unchecked Sendabl
         XCTAssertEqual(Self.selectors(SetupRunAdmissionXPCProtocol.self), admission)
         let execution = admission.union(["setupRunResultWithReply:"])
         XCTAssertEqual(Self.selectors(SetupRunExecutionXPCProtocol.self), execution)
-        let uninstall: Set<String> = ["uninstallOfferWithReply:", "uninstallBegin:authorization:reply:",
-            "uninstallStatusWithReply:", "uninstallRemovalScopeWithReply:", "uninstallCancel:reply:",
-            "uninstallPrepareFinalizer:authorization:reply:"]
+        let uninstall: Set<String> = ["uninstallBegin:reply:", "uninstallStatusWithReply:", "uninstallAdvanceWithReply:"]
         XCTAssertEqual(Self.selectors(SetupUninstallXPCProtocol.self), uninstall)
         XCTAssertEqual(Self.selectors(AdministrativeSetupServiceXPCProtocol.self),
             expectedMain.union(recovery).union(activation).union(execution).union(uninstall))
         XCTAssertEqual(Self.selectors(RetainedActivationSetupXPCProtocol.self), activation)
         XCTAssertEqual(Self.selectors(RetainedSetupRecoveryXPCProtocol.self), recovery)
-        let normal = Self.selectors(AdministrativeSetupMaintenanceXPCProtocol.self)
+        let normal = Self.selectors(AdministrativeSetupXPCProtocol.self)
         XCTAssertEqual(normal, expectedMain.subtracting(["retainedInvocationStatus:reply:"]))
         XCTAssertTrue(normal.isDisjoint(with: recovery))
     }

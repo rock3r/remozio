@@ -7,8 +7,8 @@ public enum AuthorityCodePolicyError: Error, Equatable {
 
 /// Stable storage identifiers. Extending this catalog requires a new policy format.
 public enum AuthorityCodeRole: UInt64, CaseIterable, Sendable {
-    case app = 1, authority, guiAgent, transport, commandFrontend, notificationGateway
-    case tunnelClient, setupController, bridgeEndpoint, bridgeCommand, commandChild, commandMonitor
+    case app = 1, authority = 2, guiAgent = 3, transport = 4, commandFrontend = 5, notificationGateway = 6
+    case tunnelClient = 7, setupController = 8, bridgeEndpoint = 9, bridgeCommand = 10, commandChild = 11, commandMonitor = 12
 }
 
 /// Retained installation metadata. Construction does not verify a binary or authorize its activation.

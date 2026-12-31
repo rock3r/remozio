@@ -38,7 +38,8 @@ final class AccountPreparationTests: XCTestCase {
         let f = try fixture(), machine = try f.open(initialize: true); defer { try? machine.close() }
         let intent = try f.begin(machine), inventory = try XCTUnwrap(machine.inventory())
         let repeated = try machine.beginAccountPreparation(owner: f.identity, allowedTargetUIDs: [0], disclosureAccepted: true,
-            expectedInventoryRevision: inventory.revision, makeInitial: { _, _ in XCTFail("No new epoch on retry"); throw Interrupted() })
+            expectedInventoryRevision: inventory.revision,
+            pairingPolicy: .disabled, makeInitial: { _, _ in XCTFail("No new epoch on retry"); throw Interrupted() })
         XCTAssertEqual(repeated, intent)
         for targets: Set<UInt32> in [[], [0, 123]] { XCTAssertThrowsError(try f.begin(machine, targets: targets)) }
         XCTAssertThrowsError(try f.begin(machine, accepted: false))
@@ -172,7 +173,7 @@ final class AccountPreparationTests: XCTestCase {
         var current = f.identity, preparations = 0
         let owner = try SetupAccountOwner(machine: machine, expectedReleaseDigest: f.release,
             resume: { _, _ in throw Interrupted() }, accountCodePolicy: f.policy, lookupAccount: { _ in current },
-            prepareAccount: { _, _, _ in preparations += 1; throw Interrupted() })
+            prepareAccount: { _, _, _, _ in preparations += 1; throw Interrupted() })
         defer { try? owner.close() }
         XCTAssertNil(try owner.enrollment(callerUID: getuid()))
         let intent = try owner.beginEnrollment(callerUID: getuid(), allowedTargetUIDs: [0], disclosureAccepted: true)
@@ -187,8 +188,8 @@ final class AccountPreparationTests: XCTestCase {
         let f = try fixture(), first = try f.open(initialize: true)
         try first.close()
         let owner = try SetupAccountOwner(openMachine: { try f.open() }, expectedReleaseDigest: f.release,
-            resume: { _, _ in throw Interrupted() }, accountCodePolicy: f.policy, lookupAccount: { _ in f.identity },
-            prepareAccount: { machine, expected, verify in try f.resume(machine, expected, verify: verify) })
+            resume: { _, _ in throw Interrupted() }, accountCodePolicy: f.policy, pairingPolicy: .disabled, lookupAccount: { _ in f.identity },
+            prepareAccount: { machine, expected, verify, _ in try f.resume(machine, expected, verify: verify) })
         defer { try? owner.close() }
         func writerIsFree() throws { let machine = try f.open(); try machine.close() }
         try writerIsFree()
@@ -204,7 +205,7 @@ final class AccountPreparationTests: XCTestCase {
     func testStaleInventoryCannotReserveAnAccountOrUpgradeTheSchema() throws {
         let f = try fixture(), machine = try f.open(initialize: true); defer { try? machine.close() }
         XCTAssertThrowsError(try machine.beginAccountPreparation(owner: f.identity, allowedTargetUIDs: [0], disclosureAccepted: true,
-            expectedInventoryRevision: Data(repeating: 0, count: 16), makeInitial: { _, _ in XCTFail(); throw Interrupted() })) {
+            expectedInventoryRevision: Data(repeating: 0, count: 16), pairingPolicy: .disabled, makeInitial: { _, _ in XCTFail(); throw Interrupted() })) {
             XCTAssertEqual($0 as? AccountPreparationError, .staleRevision)
         }
         XCTAssertEqual(try f.sql("PRAGMA user_version"), 2)
@@ -256,7 +257,7 @@ final class AccountPreparationTests: XCTestCase {
         try .init(machine: machine, expectedReleaseDigest: f.release,
             resume: { _, _ in throw Interrupted() }, accountCodePolicy: f.policy, lookupAccount: { uid in
                 guard uid == f.identity.uid else { throw AdministrativeSetupError.wrongAccount }; return f.identity
-            }, prepareAccount: { machine, expected, verify in try f.resume(machine, expected, verify: verify) })
+            }, prepareAccount: { machine, expected, verify, _ in try f.resume(machine, expected, verify: verify) })
     }
     func testVersionTwoClientAndEndpointPrepareActualScopedStoresWithoutClaimingRuntimeReadiness() async throws {
         let f = try fixture(), machine = try f.open(initialize: true), owner = try setupOwner(f, machine: machine)
@@ -327,7 +328,7 @@ final class AccountPreparationTests: XCTestCase {
     func testNativeControllerRefusesOrdinaryUserBeforeProtectedOperations() throws {
         let f = try fixture(), machine = try f.open(initialize: true); defer { try? machine.close() }
         let intent = try f.begin(machine)
-        XCTAssertThrowsError(try AccountPreparationController.resume(machine: machine, expected: intent, verifyCurrent: { XCTFail() })) {
+        XCTAssertThrowsError(try AccountPreparationController.resume(machine: machine, expected: intent, verifyCurrent: { XCTFail() }, verifyBoundary: { XCTFail() })) {
             XCTAssertEqual($0 as? JournalLeaseError, .rootRequired)
         }
         XCTAssertEqual(try machine.accountPreparation(ownerUID: getuid()), intent)

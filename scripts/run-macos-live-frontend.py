@@ -19,6 +19,15 @@ PACKAGE = ROOT / "experiments/command-frontend"
 NATIVE = ROOT / "macos/core/Sources/RemozioMach"
 BUILD = ROOT / ".build/live-command-frontend"
 TRIALS = 3
+# How the caller of a started command goes away, what it asked for that case, and if the command finishes.
+LOST_CALLERS = {"lost-closed-continue": True, "lost-paused-continue": True, "lost-killed-continue": True,
+                "lost-interrupt-continue": False,
+                "lost-stopped-continue": False, "lost-closed-key-terminal": True,
+                "lost-closed-shell-prompt": False, "lost-closed-shell-working": True,
+                "lost-closed-full-screen": False, "lost-closed-terminate": False, "lost-killed-terminate": False,
+                # The same callers, with the output in a pipe or a socket that nobody reads after they are gone.
+                "lost-closed-continue-pipe": True, "lost-paused-continue-pipe": True, "lost-killed-continue-pipe": True,
+                "lost-killed-continue-socket": True, "lost-killed-terminate-pipe": False}
 
 
 def build():
@@ -34,7 +43,8 @@ def build():
     binary = Path(location.stdout.strip()) / "LiveCommandFixture"
     sources = {
         "monitor": [PACKAGE / "live-monitor.c", NATIVE / "CommandProcess.c",
-                    NATIVE / "CommandChildSpecification.c", NATIVE / "CommandMonitorProtocol.c"],
+                    NATIVE / "CommandChildSpecification.c", NATIVE / "CommandMonitorProtocol.c",
+                    NATIVE / "CommandOutputRelay.c"],
         "child": [PACKAGE / "live-child.c", NATIVE / "CommandChildSpecification.c"],
         "target": [PACKAGE / "live-target.c"],
         "supervisor": [PACKAGE / "job-supervisor.c"],
@@ -60,7 +70,7 @@ def invoke(binary, helpers, mode, *, stop_barrier=None, timeouts=None, on_forced
         raise ValueError("The continuation-order regression requires stale mode")
     if timeouts is None:
         timeouts = (180, 20) if mode in {"stale", "nested"} else (60, 20)
-    target = "/bin/bash" if mode == "nested" else str(helpers["target"])
+    target = "/bin/bash" if mode in {"nested", "lost-closed-shell-prompt", "lost-closed-shell-working", "lost-closed-full-screen"} else str(helpers["target"])
     environment = {"PATH": "/usr/bin:/bin"}
     if force_unknown_order:
         environment["REMOZIO_FIXTURE_STALE_UNKNOWN_ORDER"] = "1"
@@ -132,6 +142,10 @@ def validate_observations(output, mode, *, force_unknown_order=False):
     for field in ["separateAuthorityAndFrontend", "actualMonitorAndTargetReaped", "durableVerifiedOutcome"]:
         if observations.get(field) is not True:
             raise RuntimeError(f"Missing live ownership evidence: {field}")
+    if mode in LOST_CALLERS:
+        if observations.get("targetFinished") is not LOST_CALLERS[mode]:
+            raise RuntimeError(f"Wrong result after the caller went away: {observations!r}")
+        return observations
     frontend = observations["frontend"]
     if frontend.get("frontendCleanupCompleted") is not True:
         raise RuntimeError("Frontend cleanup was not verified")
@@ -211,6 +225,8 @@ def main():
         cases[mode] = {"trials": TRIALS, "allTrialsMatch": True, "observations": observations[0]}
         if query_counts:
             cases[mode]["queryCountsPerTrial"] = query_counts
+    for mode in LOST_CALLERS:
+        invoke(binary, helpers, mode)  # Fails unless the target finished or ended early as LOST_CALLERS says.
     stale_unknown_recovery = invoke(binary, helpers, "stale", force_unknown_order=True)
     forced_cleanup = measure_forced_cleanup(binary, helpers)
     if files != source_files():
@@ -223,6 +239,7 @@ def main():
                 "privilegedExecution": False, "biometricsTested": False, "bootstrapDiscoveryTested": False,
                 "credentialOperations": "same-user fixture seams",
                 "cases": cases, "sourceHashes": hashes}
+    evidence["targetFinishedAfterLostCaller"] = LOST_CALLERS
     evidence["staleUnknownRecovery"] = stale_unknown_recovery
     evidence["forcedCleanup"] = forced_cleanup
     evidence_path.write_text(json.dumps(evidence, indent=2) + "\n")

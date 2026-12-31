@@ -2,13 +2,13 @@ package dev.sebastiano.remozio.android.updates
 
 import android.content.Context
 import android.os.SystemClock
+import dev.sebastiano.remozio.android.relay.relayRoutes
 import dev.sebastiano.remozio.android.transport.AndroidTransportIdentities
 import dev.sebastiano.remozio.android.transport.AndroidTransportIdentity
-import dev.sebastiano.remozio.android.transport.LocalNetworkSettings
 import dev.sebastiano.remozio.android.transport.androidDirectRoutes
+import dev.sebastiano.remozio.android.transport.logRouteFailure
 import dev.remozio.phone.enrollment.EnrollmentPhase
 import dev.remozio.phone.enrollment.StoredPhoneEnrollment
-import dev.remozio.phone.transport.ApprovalCarrierRoute
 import dev.remozio.phone.transport.ApprovalChannelConnector
 import dev.remozio.phone.transport.EnrolledChannelPurpose
 import dev.remozio.phone.transport.NegotiatedTLSChannel
@@ -16,7 +16,6 @@ import dev.remozio.phone.transport.PhoneUpdateSchedulingChannel
 import dev.remozio.phone.transport.PhoneUpdateSchedulingStatus
 import dev.remozio.phone.transport.PhoneUpdateSchedulingChallengeResult
 import dev.remozio.phone.transport.PhoneUpdateSchedulingApplyResult
-import dev.remozio.phone.transport.RelayConnector
 import dev.remozio.phone.updates.PhoneUpdateSchedulingChallenge
 import dev.remozio.phone.updates.PhoneUpdateSchedulingQuery
 import dev.remozio.protocol.ChannelScope
@@ -59,12 +58,9 @@ internal suspend fun androidMacUpdateSchedulingWire(
         val connector = ApprovalChannelConnector(arrayOf(identity.keyManager), enrollment.transportPublicKey.copyBytes(),
             ChannelScope(enrollment.macID.copyBytes(), enrollment.accountID.copyBytes(), enrollment.phoneID.copyBytes(),
                 enrollment.epoch.copyBytes()), emptyList(), emptySet(), PhoneUpdateSchedulingFrame.MAXIMUM_BYTES,
-            trustedMinimum = record.pairing?.minimumEnvelopeVersion ?: 1u, purpose = EnrolledChannelPurpose.UPDATE_SCHEDULING)
-        val relay = enrollment.relayCredential?.let { credential ->
-            ApprovalCarrierRoute { owner -> RelayConnector().connect(owner, credential) }
-        }
-        channel = connector.connect(parent, androidDirectRoutes(context, enrollment.macID.copyBytes()), relay,
-            directTimeoutMillis = LocalNetworkSettings(context).timeoutSeconds() * 1000L)
+            trustedMinimum = record.pairing?.minimumEnvelopeVersion ?: 1u, purpose = EnrolledChannelPurpose.UPDATE_SCHEDULING,
+            onRouteFailure = ::logRouteFailure)
+        channel = context.relayRoutes().connect(parent, enrollment.recordID, EnrolledChannelPurpose.UPDATE_SCHEDULING, connector, androidDirectRoutes(context, enrollment.macID.copyBytes()))
         val scheduling = PhoneUpdateSchedulingChannel.bind(record, channel, SystemClock::elapsedRealtimeNanos,
             currentEnrollment, timeoutMillis)
         return AndroidMacUpdateSchedulingWire(scheduling, identity)

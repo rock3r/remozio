@@ -16,31 +16,32 @@ public struct AuthorityPairingSetupConfiguration: Sendable, CustomStringConverti
     public let lifetimeMilliseconds: UInt64
     public let v2ActivationEnabled: Bool?
     public let decisionProofRequired: Bool
-    public let lanScope: PairingLANScope?
+    /// Root chooses the interface for each window. The configuration never names one.
+    public let usesLAN: Bool
     public let canonicalBytes: Data
     public var description: String { "AuthorityPairingSetupConfiguration(redacted)" }
     public init(transportPublicKey: Data, lifetimeMilliseconds: UInt64 = 120_000,
-                v2ActivationEnabled: Bool? = nil, lanScope: PairingLANScope? = nil,
+                v2ActivationEnabled: Bool? = nil, usesLAN: Bool = false,
                 decisionProofRequired: Bool = false) throws {
         guard transportPublicKey.count == 65, transportPublicKey.first == 4,
               (try? P256.Signing.PublicKey(x963Representation: transportPublicKey)) != nil,
               (1...Self.maximumLifetimeMilliseconds).contains(lifetimeMilliseconds),
-              lanScope == nil || v2ActivationEnabled == true else { throw AuthorityPairingSetupError.invalidConfiguration }
+              !usesLAN || v2ActivationEnabled == true else { throw AuthorityPairingSetupError.invalidConfiguration }
         self.transportPublicKey = transportPublicKey; self.lifetimeMilliseconds = lifetimeMilliseconds
-        self.v2ActivationEnabled = v2ActivationEnabled; self.lanScope = lanScope
+        self.v2ActivationEnabled = v2ActivationEnabled; self.usesLAN = usesLAN
         self.decisionProofRequired = decisionProofRequired
         let version: UInt64 = if decisionProofRequired { 4 }
-            else if lanScope != nil { 3 }
+            else if usesLAN { 3 }
             else if v2ActivationEnabled != nil { 2 }
             else { 1 }
         var fields: [UInt64: CBORValue] = [0: .unsigned(version), 1: .bytes(transportPublicKey), 2: .unsigned(lifetimeMilliseconds)]
         if decisionProofRequired {
             fields[3] = v2ActivationEnabled.map(CBORValue.boolean) ?? .null
-            fields[4] = lanScope?.cborValue ?? .null
+            fields[4] = .boolean(usesLAN)
             fields[5] = .boolean(true)
         } else {
             if let v2ActivationEnabled { fields[3] = .boolean(v2ActivationEnabled) }
-            if let lanScope { fields[4] = lanScope.cborValue }
+            if usesLAN { fields[4] = .boolean(true) }
         }
         canonicalBytes = try DeterministicCBOR.encode(.map(fields), limits: Self.limits)
     }
@@ -50,19 +51,19 @@ public struct AuthorityPairingSetupConfiguration: Sendable, CustomStringConverti
             throw AuthorityPairingSetupError.invalidConfiguration
         }
         let activation: Bool?
-        let lanScope: PairingLANScope?
+        let usesLAN: Bool
         let decisionProofRequired = fields[0] == .unsigned(4)
         switch fields[0] {
         case .unsigned(1) where Set(fields.keys) == Set(UInt64(0)...2):
-            activation = nil; lanScope = nil
+            activation = nil; usesLAN = false
         case .unsigned(2) where Set(fields.keys) == Set(UInt64(0)...3):
             guard case .boolean(let flag) = fields[3] else { throw AuthorityPairingSetupError.invalidConfiguration }
-            activation = flag; lanScope = nil
+            activation = flag; usesLAN = false
         case .unsigned(3) where Set(fields.keys) == Set(UInt64(0)...4):
-            guard fields[3] == .boolean(true), let scope = fields[4] else { throw AuthorityPairingSetupError.invalidConfiguration }
-            activation = true; lanScope = try PairingLANScope.decode(scope)
+            guard fields[3] == .boolean(true), fields[4] == .boolean(true) else { throw AuthorityPairingSetupError.invalidConfiguration }
+            activation = true; usesLAN = true
         case .unsigned(4) where Set(fields.keys) == Set(UInt64(0)...5):
-            guard fields[5] == .boolean(true), let scope = fields[4] else {
+            guard fields[5] == .boolean(true), case .boolean(let lan) = fields[4] else {
                 throw AuthorityPairingSetupError.invalidConfiguration
             }
             switch fields[3] {
@@ -70,12 +71,12 @@ public struct AuthorityPairingSetupConfiguration: Sendable, CustomStringConverti
             case .boolean(let flag): activation = flag
             default: throw AuthorityPairingSetupError.invalidConfiguration
             }
-            lanScope = scope == .null ? nil : try PairingLANScope.decode(scope)
+            usesLAN = lan
         default:
             throw AuthorityPairingSetupError.invalidConfiguration
         }
         let result = try Self(transportPublicKey: key, lifetimeMilliseconds: lifetime,
-            v2ActivationEnabled: activation, lanScope: lanScope, decisionProofRequired: decisionProofRequired)
+            v2ActivationEnabled: activation, usesLAN: usesLAN, decisionProofRequired: decisionProofRequired)
         guard result.canonicalBytes == bytes else { throw AuthorityPairingSetupError.invalidConfiguration }; return result
     }
     private static var limits: CBORLimits { get throws { try .init(maxBytes: 512, maxDepth: 2, maxItems: 15) } }
@@ -128,13 +129,13 @@ final class AuthorityPairingSetupAccess: Sendable {
     private let random: @Sendable (Int) throws -> Data
     private let validateSelf: @Sendable (JournalTransaction) throws -> Void
     private let commitPairing: Commit
-    private let gatewayRevocations: AuthorityGatewayRevocationState?
     private let readColdDisableIntent: @Sendable () throws -> Data?
+    let chooseLANScope: @Sendable () -> PairingLANScope?
+    private let allowedUsers: AllowedTargetUserStore?
 
     convenience init(journal: AuthorityJournal, signer: EnclaveAuthorityRequestSigner, appPolicy: XPCPeerPolicy,
                      configuration: AuthorityPairingSetupConfiguration, minimumEnvelopeVersion: UInt64, auditVersions: Set<UInt64>,
-                     now: @escaping @Sendable () throws -> AuthorityMoment,
-                     gatewayRevocations: AuthorityGatewayRevocationState? = nil) throws {
+                     allowedUsers: AllowedTargetUserStore? = nil, now: @escaping @Sendable () throws -> AuthorityMoment) throws {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         try self.init(journal: journal, macID: signer.macID, accountID: signer.accountID, authorityPublicKey: signer.publicKey,
             appPolicy: appPolicy, configuration: configuration, minimumEnvelopeVersion: minimumEnvelopeVersion, auditVersions: auditVersions, now: now,
@@ -143,8 +144,7 @@ final class AuthorityPairingSetupAccess: Sendable {
                 guard value.isFinite, value >= 0, value < Double(UInt64.max) else { throw AuthorityPairingSetupError.unavailable }
                 return UInt64(value)
             }, random: Self.secureRandom, validateSelf: AuthoritySelfValidation.validate,
-            gatewayRevocations: gatewayRevocations,
-            readColdDisableIntent: { try PairingColdDisableIntent.read(accountID: signer.accountID) }, commit: { attempt, proof, event, authorize, validate in
+            readColdDisableIntent: { try PairingColdDisableIntent.read(accountID: signer.accountID) }, allowedUsers: allowedUsers, commit: { attempt, proof, event, authorize, validate in
                 try journal.commitPairing(attempt, biometricProof: proof, signer: signer, addEventID: event,
                     receiptTimeMs: nil, recheckAdministrator: authorize, now: now, validateSetupCode: validate).receipt
             })
@@ -156,8 +156,9 @@ final class AuthorityPairingSetupAccess: Sendable {
          now: @escaping @Sendable () throws -> AuthorityMoment, unixMilliseconds: @escaping @Sendable () throws -> UInt64,
          random: @escaping @Sendable (Int) throws -> Data = AuthorityPairingSetupAccess.secureRandom,
          validateSelf: @escaping @Sendable (JournalTransaction) throws -> Void,
-         gatewayRevocations: AuthorityGatewayRevocationState? = nil,
          readColdDisableIntent: @escaping @Sendable () throws -> Data? = { nil },
+         chooseLANScope: @escaping @Sendable () -> PairingLANScope? = PairingLANChoice.current,
+         allowedUsers: AllowedTargetUserStore? = nil,
          commit: @escaping Commit) throws {
         guard macID.count == 16, accountID.count == 16, appPolicy.expectedUserID > 0, appPolicy.expectedUserID < UInt32.max,
               minimumEnvelopeVersion == 1, auditVersions.count <= 16, !auditVersions.contains(0), authorityPublicKey.count == 65,
@@ -185,13 +186,13 @@ final class AuthorityPairingSetupAccess: Sendable {
         self.configuration = configuration; self.minimumEnvelopeVersion = minimumEnvelopeVersion; self.auditVersions = auditVersions
         appEntry = retained.0; appRevision = retained.1
         self.now = now; self.unixMilliseconds = unixMilliseconds; self.random = random; self.validateSelf = validateSelf; self.commitPairing = commit
-        self.gatewayRevocations = gatewayRevocations
-        self.readColdDisableIntent = readColdDisableIntent
+        self.readColdDisableIntent = readColdDisableIntent; self.chooseLANScope = chooseLANScope
+        self.allowedUsers = allowedUsers
     }
 
     var requiresInstalledV2: Bool { configuration.v2ActivationEnabled == true }
     var requiresDecisionProof: Bool { configuration.decisionProofRequired }
-    var lanScope: PairingLANScope? { configuration.lanScope }
+    var usesLAN: Bool { configuration.usesLAN }
 
     func requirePairingOpen() throws {
         try PairingColdDisableIntent.requirePairingOpen(read: readColdDisableIntent)
@@ -303,7 +304,9 @@ final class AuthorityPairingSetupAccess: Sendable {
     func stageV2(_ window: AuthorityPairingV2Window, connection: UUID, proposalBytes: Data,
                  authorize: () throws -> Void) throws -> PairingEnrollmentAttempt {
         let proposal = try window.takeProposal(connection: connection, matching: proposalBytes, at: now())
-        return try stage(proposal, proposalBytes: proposalBytes, window: window, authorize: authorize)
+        let attempt = try stage(proposal, proposalBytes: proposalBytes, window: window, authorize: authorize)
+        try window.staged(attempt)
+        return attempt
     }
 
     /// The proposal supplies phone claims only. Root chooses fresh setup identity, challenge, tag, nonce and expiry.
@@ -317,7 +320,7 @@ final class AuthorityPairingSetupAccess: Sendable {
         if let legacy = try? PairingTranscript.decode(proposalBytes) {
             guard legacy.replacement == nil else { throw AuthorityPairingSetupError.unsupportedReplacement }
             return try PairingPhoneProposal(phone: legacy.phone, transportKey: legacy.transportKey,
-                decisionKey: legacy.decisionKey, biometricKey: legacy.biometricKey)
+                decisionKey: legacy.decisionKey, biometricKey: legacy.biometricKey, phoneName: legacy.phoneName)
         }
         let proposal = try PairingPhoneProposal.decode(proposalBytes)
         guard proposal.replacement != nil else { throw AuthorityPairingSetupError.unsupportedReplacement }
@@ -380,7 +383,7 @@ final class AuthorityPairingSetupAccess: Sendable {
                 macAuthorityKey: self.authorityPublicKey, macTransportKey: self.configuration.transportPublicKey,
                 transportKey: proposal.transportKey, decisionKey: proposal.decisionKey, biometricKey: proposal.biometricKey,
                 enrollmentTag: self.random(32), replacement: proposal.replacement, expectedTrustRevision: withUnsafeBytes(of: &revision) { Data($0) },
-                issuedAtUnixMillis: wall, expiresAtUnixMillis: expiry.partialValue)
+                issuedAtUnixMillis: wall, expiresAtUnixMillis: expiry.partialValue, phoneName: proposal.phoneName)
             if let window {
                 try proposal.validate(transcript)
                 try window.publicInvitation.validateMacClaims(in: transcript)
@@ -447,13 +450,10 @@ final class AuthorityPairingSetupAccess: Sendable {
         try journal.read { tx in
             try self.requireCurrent(tx)
             let trust = try tx.requestDeliveryTrust()
-            let now = try self.now()
             let gateway = try tx.hasApprovalGateway()
-            let availability: PairedPhoneRevocationAvailability = gateway
-                ? self.gatewayRevocations?.availability(now: now) ?? .gatewayUnavailable : .available
+            let availability: PairedPhoneRevocationAvailability = gateway ? .gatewayUnavailable : .available
             let inconclusiveSince = try tx.firstUnconfirmedGrantAbandonment()
-            let liveHealth = self.gatewayRevocations?.health(trust.enrollments, now: now)
-                ?? GatewayRevocationHealth.read(trust.enrollments, availability: availability)
+            let liveHealth = GatewayRevocationHealth.read(trust.enrollments, availability: availability)
             let health = inconclusiveSince != nil && (liveHealth == .clear || liveHealth == .pending)
                 ? .grantAbandonmentInconclusive : liveHealth
             let rePairable = try includeRePair ? tx.rePairPredecessors(in: trust.enrollments) : []
@@ -472,12 +472,20 @@ final class AuthorityPairingSetupAccess: Sendable {
                     }
                 }
             }
-            return PairedPhoneSnapshot(macID: self.macID, accountID: self.accountID, revision: trust.approval.revision,
+            let wakeable = try includeRePairRestrictions ? tx.withPushRelay { relay -> Set<DeliveryRecipient>? in
+                guard let relay, try relay.settings() != nil else { return nil }
+                return Set(try relay.phones().filter { $0.state == .active }
+                    .map { DeliveryRecipient(phoneID: $0.phoneID, enrollmentEpoch: $0.enrollmentEpoch) })
+            } : nil
+            return try PairedPhoneSnapshot(macID: self.macID, accountID: self.accountID, revision: trust.approval.revision,
                 phones: active.map(DeliveryRecipient.init),
                 rePairablePhones: rePairable,
                 revocationAvailability: availability, gatewayRevocationHealth: health,
                 gatewayInconclusiveSinceUnixMillis: health == .grantAbandonmentInconclusive ? inconclusiveSince : nil,
-                repairNotices: notices, phonesRequiringNewPairing: restricted.sorted { $0.lexicographicallyPrecedes($1) })
+                repairNotices: notices, phonesRequiringNewPairing: restricted.sorted { $0.lexicographicallyPrecedes($1) },
+                phoneNames: includeRePairRestrictions ? tx.phoneNames(in: trust.enrollments) : [:],
+                connectedPhones: self.journal.connectedPhones.intersection(active.map(DeliveryRecipient.init)),
+                wakeablePhones: wakeable?.intersection(active.map(DeliveryRecipient.init)))
         }
     }
 
@@ -503,18 +511,10 @@ final class AuthorityPairingSetupAccess: Sendable {
                     switch intent.progress {
                     case .applied: return .gatewayApplied
                     case .blocked: return .gatewayBlocked
-                    case .pending:
-                        if try self.gatewayRevocations?.availability(now: self.now()) == .gatewayUnsupported { return .gatewayUnsupported }
-                        if let gateway = self.gatewayRevocations,
-                           let receipt = try? tx.gatewayLocalRevocation(for: selection.phone, registration: intent.registration),
-                           gateway.deliveryStatus(receipt.operationID) == .gatewayInconclusive { return .gatewayInconclusive }
-                        return .gatewayPending
+                    case .pending: return .gatewayPending
                     }
                 }
-                guard try tx.hasApprovalGateway() else { return .revokedOnMac }
-                guard let gateway = self.gatewayRevocations,
-                      let control = try tx.gatewayLocalRevocation(for: selection.phone, registration: gateway.registration) else { return .gatewayNotRequired }
-                return gateway.deliveryStatus(control.operationID)
+                return try tx.hasApprovalGateway() ? .gatewayNotRequired : .revokedOnMac
             }
         } catch GatewayAuthorityError.wrongScope { return .gatewayBlocked }
         catch GatewayAuthorityError.unconfigured { return .gatewayBlocked }
@@ -524,6 +524,20 @@ final class AuthorityPairingSetupAccess: Sendable {
         try requireSameScope(selection)
         return try journal.revokePairedPhone(selection, eventID: random(16), recheckAdministrator: authorize,
             validateSetupCode: requireCurrent)
+    }
+
+    func allowedTargetUsers() throws -> AllowedTargetUsers {
+        guard let allowedUsers else { throw AuthorityPairingSetupError.unavailable }
+        try verifyCurrent()
+        let policy = try allowedUsers.read()
+        guard policy.macID == macID, policy.accountID == accountID else { throw AuthorityPairingSetupError.wrongScope }
+        return .init(status: .current, uids: policy.allowedTargetUIDs)
+    }
+
+    func changeAllowedTargetUsers(_ change: AllowedTargetUsersChange, authorize: () throws -> Void) throws -> AllowedTargetUsers {
+        guard let allowedUsers else { throw AuthorityPairingSetupError.unavailable }
+        return try journal.changeAllowedTargetUsers(change, store: allowedUsers, now: now, receiptTimeMs: unixMilliseconds(),
+            recheckAdministrator: authorize, validateSetupCode: requireCurrent)
     }
 
     func expiredRePairs() throws -> ExpiredRePairSnapshot {

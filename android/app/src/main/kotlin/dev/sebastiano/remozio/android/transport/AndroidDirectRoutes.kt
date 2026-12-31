@@ -7,8 +7,11 @@ import android.net.nsd.DiscoveryRequest
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.PatternMatcher
+import android.util.Log
 import dev.remozio.phone.transport.ApprovalCarrierRoute
+import dev.remozio.phone.transport.ChannelConnectFailure
 import dev.remozio.phone.transport.DirectTCPConnector
+import dev.remozio.phone.transport.openHedgedTransport
 import dev.remozio.protocol.PairingInvitation
 import dev.remozio.protocol.PairingInvitationV2
 import java.net.InetSocketAddress
@@ -37,6 +40,9 @@ internal fun pairingServiceName(invitation: PairingInvitation, v2: PairingInvita
     val encoder = Base64.UrlSafe.withPadding(Base64.PaddingOption.ABSENT)
     return "R-${encoder.encode(invitation.macID.copyBytes())}-${encoder.encode(invitation.accountID.copyBytes())}"
 }
+
+/** Every enrolled connection uses this, so the phone log shows each attempt that did not reach the Mac. */
+internal fun logRouteFailure(failure: ChannelConnectFailure) { Log.w("RemozioRequests", "Mac connection: $failure") }
 
 private fun androidNamedRoutes(context: Context, type: String, name: String): Flow<ApprovalCarrierRoute> {
     val app = context.applicationContext
@@ -74,7 +80,9 @@ private fun androidNamedRoutes(context: Context, type: String, name: String): Fl
                             val endpoint = InetSocketAddress(address, info.port)
                             if (!emitted.add(network to endpoint)) continue
                             trySend(ApprovalCarrierRoute { parent ->
-                                DirectTCPConnector { network.socketFactory.createSocket() }.connect(parent, endpoint)
+                                openHedgedTransport(parent) { owner ->
+                                    DirectTCPConnector { network.socketFactory.createSocket() }.connect(owner, endpoint)
+                                }
                             })
                         }
                     }

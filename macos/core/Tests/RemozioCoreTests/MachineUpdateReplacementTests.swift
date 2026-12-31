@@ -28,8 +28,8 @@ private final class MachineReplacementFixture {
     let readinessAlreadyEnabled: Bool
     let enableSecondReadiness: Bool
     var quiet: UpdateQuiescenceLease
-    let oldIdentity: PreparationFileIdentity
-    let newIdentity: PreparationFileIdentity
+    let oldIdentity: UpdateAdmissionLockIdentity
+    let newIdentity: UpdateAdmissionLockIdentity
     var oldURL: URL { URL(fileURLWithPath: installed.path).appendingPathComponent("Remozio.app") }
     var preparedURL: URL { URL(fileURLWithPath: machine.destination.path).appendingPathComponent(candidate.preparation.bundleName) }
     init(configurationEpoch: Bool = false, backendEpoch: Bool = false, installedReadiness: Bool = false,
@@ -173,7 +173,7 @@ private final class MachineReplacementFixture {
                 codeDirectoryHash: c.codeDirectoryHash, build: c.build, teamID: c.teamID, formats: formats, requests: c.requests)
         }
         candidate = try files.machine.select(files.machine.copy(release: newRelease))
-        oldIdentity = try installed.preparationCopyIdentity(name: "Remozio.app")
+        oldIdentity = try installed.storedCopyIdentity(name: "Remozio.app")
         newIdentity = try XCTUnwrap(candidate.preparation.copyIdentity)
         let drain = try UpdateActivationAdmission(anchor: files.root.path, relativeDirectory: "machine",
             owner: getuid(), expected: registration.machine).beginDrain()
@@ -208,12 +208,12 @@ private final class MachineReplacementFixture {
         quiet = try XCTUnwrap(drain.acquireQuiescence())
     }
     func assertBefore(file: StaticString = #filePath, line: UInt = #line) throws {
-        XCTAssertEqual(try installed.preparationCopyIdentity(name: "Remozio.app"), oldIdentity, file: file, line: line)
-        XCTAssertEqual(try machine.destination.preparationCopyIdentity(name: candidate.preparation.bundleName), newIdentity, file: file, line: line)
+        XCTAssertEqual(try installed.storedCopyIdentity(name: "Remozio.app"), oldIdentity, file: file, line: line)
+        XCTAssertEqual(try machine.destination.storedCopyIdentity(name: candidate.preparation.bundleName), newIdentity, file: file, line: line)
     }
     func assertAfter(file: StaticString = #filePath, line: UInt = #line) throws {
-        XCTAssertEqual(try installed.preparationCopyIdentity(name: "Remozio.app"), newIdentity, file: file, line: line)
-        XCTAssertEqual(try machine.destination.preparationCopyIdentity(name: candidate.preparation.bundleName), oldIdentity, file: file, line: line)
+        XCTAssertEqual(try installed.storedCopyIdentity(name: "Remozio.app"), newIdentity, file: file, line: line)
+        XCTAssertEqual(try machine.destination.storedCopyIdentity(name: candidate.preparation.bundleName), oldIdentity, file: file, line: line)
     }
 }
 
@@ -620,7 +620,7 @@ final class MachineUpdateReplacementTests: XCTestCase {
         XCTAssertEqual(chmod(f.preparedURL.path, 0o755), 0)
         try Data("synthetic inactive copy".utf8).write(to: f.preparedURL.appendingPathComponent("fixture"))
         XCTAssertThrowsError(try f.run()) { XCTAssertEqual($0 as? MachineUpdateReplacementError, .unknownOutcome) }
-        XCTAssertEqual(try f.installed.preparationCopyIdentity(name: "Remozio.app"), f.oldIdentity)
+        XCTAssertEqual(try f.installed.storedCopyIdentity(name: "Remozio.app"), f.oldIdentity)
         XCTAssertEqual(try f.machine.store.machineUpdateReplacement()?.phase, .prepared)
     }
 
@@ -947,9 +947,8 @@ final class MachineUpdateReplacementTests: XCTestCase {
     }
 
     func testSignedReleaseRenewalKeepsEnabledAndColdDisabledPairingBytes() throws {
-        let scope = try PairingLANScope(interfaceName: "en0", family: .ipv6)
         for coldDisable in [false, true] {
-            let f = try Fixture(configurationEpoch: true, pairingPolicy: .v2WithDecisionProof(lanScope: scope),
+            let f = try Fixture(configurationEpoch: true, pairingPolicy: .v2WithDecisionProof(usesLAN: true),
                 consumerHealthFormats: coldDisable, beforeActivation: { files in
                     guard coldDisable else { return }
                     let source = files.machine.f.plan, store = files.machine.store
@@ -963,7 +962,7 @@ final class MachineUpdateReplacementTests: XCTestCase {
             let pairing = try XCTUnwrap(foreground.host.command.presence.pairing)
             XCTAssertEqual(pairing.v2ActivationEnabled, !coldDisable)
             XCTAssertTrue(pairing.decisionProofRequired)
-            XCTAssertEqual(pairing.lanScope, coldDisable ? nil : scope)
+            XCTAssertEqual(pairing.usesLAN, !coldDisable)
             XCTAssertEqual(archive.startup.host.command.presence.pairing?.canonicalBytes, pairing.canonicalBytes)
             XCTAssertEqual(archive.completion.host.command.presence.pairing?.canonicalBytes, pairing.canonicalBytes)
         }
@@ -1957,7 +1956,7 @@ final class MachineUpdateReplacementTests: XCTestCase {
         try store.retainServiceAccountPlan(services)
         try store.completeServiceAccountPlan(services)
         let activity = try ServiceReleaseActivityReference(services: services,
-            identities: [.transport: .init(device: 1, inode: 102), .gateway: .init(device: 1, inode: 103)])
+            identities: [.transport: .init(testVolume: 1, fileID: 102), .gateway: .init(testVolume: 1, fileID: 103)])
         let now = Date()
         let material = try RuntimePreparationMaterial.create(services: services, notValidBefore: now.addingTimeInterval(-60),
             notValidAfter: now.addingTimeInterval(600), serviceActivity: activity, auditDeliveryVersion: 1)
@@ -2645,7 +2644,7 @@ final class MachineUpdateReplacementTests: XCTestCase {
             }
             try restart.validate()
             XCTAssertThrowsError(try fixture.machine.begin(parent: fixture.files.destination.path,
-                ancestry: fixture.files.destination.preparationAncestry())) {
+                ancestry: fixture.files.destination.storedAncestry())) {
                 XCTAssertEqual($0 as? PreparationStoreError, .invalidTransition)
             }
 
@@ -2821,7 +2820,7 @@ final class MachineUpdateReplacementTests: XCTestCase {
             let flip = "UPDATE runtime_activation_v1 SET registered=1-registered"
             try reject(flip, undo: flip)
             let extra = try PreparationIntentRecord(id: UUID(), revision: UUID(), parent: fixture.files.destination.path,
-                ancestry: fixture.files.destination.preparationAncestry(), phase: .abandoned)
+                ancestry: fixture.files.destination.storedAncestry(), phase: .abandoned)
             let id = extra.id.uuidString.replacingOccurrences(of: "-", with: "")
             let revision = extra.revision.uuidString.replacingOccurrences(of: "-", with: "")
             let bytes = try extra.encoded.map { String(format: "%02x", $0) }.joined()
@@ -4921,6 +4920,34 @@ final class MachineUpdateReplacementTests: XCTestCase {
                 XCTAssertEqual(reads, beforeRead ? 0 : 1)
             }
             try selected.validate(readPolicyBoundary: f.boundary, verifyCurrent: f.verifyMarker, read: f.read)
+        }
+    }
+
+    func testStablePublishedSelectionAcceptsChangedGrantsForTheSameScopeOnly() throws {
+        try withStablePublishedSelectionFixture { f, snapshot, view in
+            let setup = f.bundle.elevationPolicy
+            func policy(account: Data, caller: UInt32) throws -> Data {
+                try CommandElevationPolicy(macID: setup.macID, accountID: account, callerUID: caller,
+                    allowedTargetUIDs: setup.allowedTargetUIDs.symmetricDifference([12_345]),
+                    independentPolicyDisclosureAccepted: true).canonicalBytes
+            }
+            func validate(_ installed: Data) throws {
+                func read(_ artifact: RuntimePublishedArtifactValidation.Artifact) throws -> Data {
+                    let bytes = try f.read(artifact)
+                    return bytes == setup.canonicalBytes ? installed : bytes
+                }
+                try MachineUpdateStableRuntimePublishedSelection.capture(snapshot: snapshot, view: view,
+                    material: f.material, candidate: f.fixture.candidate, currentCodePolicy: f.current.policy.policy,
+                    retained: f.snapshot, readPolicyBoundary: f.boundary, verifyCurrent: f.verifyMarker, read: read)
+                    .validate(readPolicyBoundary: f.boundary, verifyCurrent: f.verifyMarker, read: read)
+            }
+            try validate(policy(account: setup.accountID, caller: setup.callerUID))
+            for bytes in try [policy(account: Data(repeating: 9, count: 16), caller: setup.callerUID),
+                              policy(account: setup.accountID, caller: setup.callerUID + 1)] {
+                XCTAssertThrowsError(try validate(bytes)) {
+                    XCTAssertEqual($0 as? AdministrativeSetupPublicationError, .conflictingConfiguration)
+                }
+            }
         }
     }
 
@@ -10204,7 +10231,7 @@ final class MachineUpdateReplacementTests: XCTestCase {
             try receipt.requireCurrent(machine: machine, candidate: candidate)
             XCTAssertEqual(try receipt.read().activation.phase, .completed)
             XCTAssertThrowsError(try machine.begin(parent: fixture.files.destination.path,
-                ancestry: fixture.files.destination.preparationAncestry())) {
+                ancestry: fixture.files.destination.storedAncestry())) {
                     XCTAssertEqual($0 as? PreparationStoreError, .invalidTransition)
                 }
             loan.close()

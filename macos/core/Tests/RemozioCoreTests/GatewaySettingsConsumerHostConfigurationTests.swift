@@ -10,7 +10,7 @@ struct ConsumerHostMetadataFixture {
     func reference(services: ServiceAccountPlan? = nil) throws -> RuntimeMaterialReference {
         let services = services ?? f.services
         let activity = try ServiceReleaseActivityReference(services: services, identities: [
-            .transport: .init(device: 1, inode: 100), .gateway: .init(device: 1, inode: 101)])
+            .transport: .init(testVolume: 1, fileID: 100), .gateway: .init(testVolume: 1, fileID: 101)])
         return try RuntimePreparationMaterial(materialID: f.material.materialID, services: services,
             transportIdentity: f.material.transportIdentity, transportPublicKeyInfo: f.material.transportPublicKeyInfo,
             gateway: f.material.gateway, serviceActivity: activity).reference

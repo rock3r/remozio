@@ -1,7 +1,8 @@
 # Mac account preparation
 
 The installed app prepares command approval storage for its authenticated local Mac account.
-The user selects target user IDs (UIDs) and accepts the separate Remozio command policy before administrator authorization.
+The user selects target users by name and accepts the separate Remozio command policy before administrator authorization.
+The list shows root and the local users of this Mac. Remozio does not offer users that exist only on a directory server.
 This policy does not inherit sudoers restrictions.
 
 ```mermaid
@@ -39,7 +40,11 @@ Each local account receives a separate random Remozio account ID and separate st
 The reservation freezes the installation, release, command grants, initial epoch and current code policy.
 It commits before key or journal creation.
 Repeated preparation restores those inputs. It cannot replace the grants or create another epoch.
-Different grants require a separate future policy-change operation.
+
+The reserved grants are the ones that the user chose during setup. The protected policy file holds the current grants.
+Setup, activation and update checks accept a policy file with other target users.
+They refuse a file for another Mac, account or caller. Repeated publication keeps the existing file.
+Only [a change of the allowed users](macos-command-elevation-policy.md#changing-the-allowed-users-after-setup) replaces the file after setup.
 
 The controller pins the key before it starts journal initialization.
 Retained initialization checkpoints preserve the journal and continuity boundary across crashes.
@@ -109,6 +114,7 @@ This database belongs to one Mac. It does not introduce a shared registry or a s
 
 An explicit reservation upgrades the machine database to schema 5.
 The saved plan binds the account, release, installation, authority pin and directory UUIDs.
+The plan also holds a random 16-byte relay sender ID. Setup creates it once with the plan. Root puts it in every phone token binding for the push relay.
 A restart keeps the plan, including partial group or user creation.
 The helper reconciles exact records after an unknown write result. It never adopts an unclaimed record or deletes a conflicting record.
 Completed setup does not recreate missing accounts or groups.

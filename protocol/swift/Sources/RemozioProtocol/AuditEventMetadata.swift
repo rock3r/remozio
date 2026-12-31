@@ -7,6 +7,7 @@ public enum AuditEventKind: UInt64, CaseIterable, Sendable {
     case enrollmentRevoked = 12, recovery = 13, updateScheduled = 14, updateActivated = 15
     case updateInterrupted = 16, bridgeStarted = 17, bridgeStopped = 18, dismissed = 19
     case biometricCancelled = 20, aggregatedRejections = 21, routingChanged = 22
+    case targetUsersChanged = 23
 }
 
 public enum AuditCategory: UInt64, CaseIterable, Sendable {
@@ -46,7 +47,7 @@ public enum AuditReason: UInt64, CaseIterable, Sendable {
     case authorizationExpired = 4, targetTimedOut = 5, targetDisappeared = 6, revoked = 7
     case bindingMismatch = 8, replay = 9, incompatible = 10, authorityRestarted = 11
     case storageUnavailable = 12, outcomeUnavailable = 13, updateInterrupted = 14, peerDisconnected = 15
-    case manualStop = 16
+    case manualStop = 16, requesterExited = 17
 }
 
 /// Privacy projection only. It does not validate a decision or retain duration or target values.

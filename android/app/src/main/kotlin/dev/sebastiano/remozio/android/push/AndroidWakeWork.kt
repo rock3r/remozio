@@ -1,6 +1,7 @@
 package dev.sebastiano.remozio.android.push
 
 import android.content.Context
+import android.os.SystemClock
 import androidx.work.*
 import dev.remozio.phone.push.WakeDemandTicket
 import dev.remozio.protocol.PushData
@@ -8,39 +9,56 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.combine
 
 internal const val WAKE_GENERATION = "provider_generation"
 internal const val WAKE_IDENTIFIER = "wake"
 internal const val WAKE_ENROLLMENT = "enrollment"
+/** Elapsed realtime when the message arrived. The alert deadline must survive the process. */
+internal const val WAKE_RECEIVED_AT = "received_at"
+
+internal const val WAKE_MAXIMUM_ATTEMPTS = 5
+internal const val WAKE_SNAPSHOT_MILLIS = 30_000L
+private const val WAKE_BACKOFF_SECONDS = 10L
+private const val WAKE_RECONCILE_MINUTES = 15L
+
+/**
+ * On an idle phone, a push opens the network for a few seconds only. An expedited job that needs a network keeps it open
+ * for the whole fetch. Android gives nothing to an expedited job that does not name the network.
+ */
+internal fun wakeFetchRequest(generation: UUID, enrollment: String, vararg tags: String): OneTimeWorkRequest =
+    OneTimeWorkRequestBuilder<WakeSnapshotWorker>()
+        .setInputData(workDataOf(WAKE_GENERATION to generation.toString(), WAKE_ENROLLMENT to enrollment))
+        .apply { tags.forEach(::addTag) }
+        .setConstraints(Constraints(requiredNetworkType = NetworkType.CONNECTED))
+        .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, WAKE_BACKOFF_SECONDS, TimeUnit.SECONDS)
+        .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST).build()
 
 /** Independent revision guards have no prerequisite that an older worker can cancel. */
 internal class AndroidWakeWork(
     context: Context,
     private val provider: PushClientOwner,
-    private val settings: WakeWorkSettings,
     private val fetches: StoredWakeFetches,
+    queueLimit: Int = 256,
     private val report: (UUID, PushDeliveryStatus) -> Unit,
 ) {
     private val app = context.applicationContext
     private val manager by lazy { WorkManager.getInstance(app) }
-    private val ingress = BoundedWakeWorkAdmission<OneTimeWorkRequest>(256,
+    private val ingress = BoundedWakeWorkAdmission<OneTimeWorkRequest>(queueLimit,
         { count(INGRESS_TAG, LEGACY_INGRESS_TAG) }, { manager.enqueue(it).result })
-    private val guards = BoundedWakeWorkAdmission<Pair<String, OneTimeWorkRequest>>(256,
+    private val guards = BoundedWakeWorkAdmission<Pair<String, OneTimeWorkRequest>>(queueLimit,
         { count(FETCH_TAG) }, { (name, request) -> manager.enqueueUniqueWork(name, ExistingWorkPolicy.KEEP, request).result })
 
     /** Firebase calls this on its callback thread. No network or enrollment storage is accessed. */
     fun accept(generation: UUID, wake: PushData.Wake) {
         try {
             provider.withCurrent(generation) {
-                val policy = settings.read()
-                ingress.setMaximumQueued(policy.ingressLimit)
                 val fields = wake.encode()
                 val request = OneTimeWorkRequestBuilder<FCMWakeWorker>()
                     .setInputData(workDataOf(WAKE_GENERATION to generation.toString(),
-                        WAKE_IDENTIFIER to fields["wake_v1"], WAKE_ENROLLMENT to fields["enrollment_v1"]))
+                        WAKE_IDENTIFIER to fields["wake_v1"], WAKE_ENROLLMENT to fields["enrollment_v1"],
+                        WAKE_RECEIVED_AT to SystemClock.elapsedRealtime()))
                     .addTag(INGRESS_TAG).addTag(generationTag(generation))
-                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, policy.backoffSeconds.toLong(), TimeUnit.SECONDS)
+                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, WAKE_BACKOFF_SECONDS, TimeUnit.SECONDS)
                     .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST).build()
                 reportAdmission(generation, ingress.admit(request))
             }
@@ -57,12 +75,8 @@ internal class AndroidWakeWork(
         var complete = true
         for (ticket in this) {
             val admitted = provider.withCurrent(generation) {
-                val policy = settings.read(); guards.setMaximumQueued(policy.fetchLimit)
                 val fields = PushData.Wake(ByteArray(32), ticket.tag.copyBytes()).encode()
-                val request = OneTimeWorkRequestBuilder<WakeSnapshotWorker>()
-                    .setInputData(workDataOf(WAKE_GENERATION to generation.toString(), WAKE_ENROLLMENT to fields["enrollment_v1"]))
-                    .addTag(FETCH_TAG).addTag(generationTag(generation))
-                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, policy.backoffSeconds.toLong(), TimeUnit.SECONDS).build()
+                val request = wakeFetchRequest(generation, checkNotNull(fields["enrollment_v1"]), FETCH_TAG, generationTag(generation))
                 val name = "remozio.wake." + generation + "." + ticket.tag.hex() + "." + ticket.revision.hex()
                 guards.admit(name to request)
             } ?: return true
@@ -73,8 +87,7 @@ internal class AndroidWakeWork(
 
     /** Durable periodic recovery covers journal commit followed by a process or enqueue failure. */
     fun start(scope: CoroutineScope) = scope.launch(Dispatchers.IO) {
-        combine(provider.generationState, settings.state) { generation, policy -> generation to policy }
-            .collectLatest { (generation, _) ->
+        provider.generationState.collectLatest { generation ->
             while (isActive) {
                 try {
                     // Cancellation by a stale collector must not race installing a newer generation.
@@ -83,10 +96,9 @@ internal class AndroidWakeWork(
                         if (generation == null) {
                             manager.cancelUniqueWork(RECONCILE_NAME).result.get(1, TimeUnit.SECONDS)
                         } else {
-                            val policy = settings.read()
-                            val request = PeriodicWorkRequestBuilder<WakeReconcileWorker>(policy.reconcileMinutes.toLong(), TimeUnit.MINUTES)
+                            val request = PeriodicWorkRequestBuilder<WakeReconcileWorker>(WAKE_RECONCILE_MINUTES, TimeUnit.MINUTES)
                                 .setInputData(workDataOf(WAKE_GENERATION to generation.toString()))
-                                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, policy.backoffSeconds.toLong(), TimeUnit.SECONDS)
+                                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, WAKE_BACKOFF_SECONDS, TimeUnit.SECONDS)
                                 .addTag(generationTag(generation)).build()
                             manager.enqueueUniquePeriodicWork(RECONCILE_NAME, ExistingPeriodicWorkPolicy.UPDATE, request)
                                 .result.get(1, TimeUnit.SECONDS)

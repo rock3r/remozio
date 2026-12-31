@@ -2,18 +2,17 @@ package dev.sebastiano.remozio.android.updates
 
 import android.content.Context
 import android.os.SystemClock
+import dev.sebastiano.remozio.android.relay.relayRoutes
 import dev.sebastiano.remozio.android.transport.AndroidTransportIdentities
 import dev.sebastiano.remozio.android.transport.AndroidTransportIdentity
-import dev.sebastiano.remozio.android.transport.LocalNetworkSettings
 import dev.sebastiano.remozio.android.transport.androidDirectRoutes
+import dev.sebastiano.remozio.android.transport.logRouteFailure
 import dev.remozio.phone.enrollment.EnrollmentPhase
 import dev.remozio.phone.enrollment.StoredPhoneEnrollment
-import dev.remozio.phone.transport.ApprovalCarrierRoute
 import dev.remozio.phone.transport.ApprovalChannelConnector
 import dev.remozio.phone.transport.EnrolledChannelPurpose
 import dev.remozio.phone.transport.NegotiatedTLSChannel
 import dev.remozio.phone.transport.PhoneUpdateProgressChannel
-import dev.remozio.phone.transport.RelayConnector
 import dev.remozio.protocol.ChannelScope
 import dev.remozio.protocol.PhoneUpdateProgressFrame
 import java.util.concurrent.atomic.AtomicBoolean
@@ -44,12 +43,9 @@ internal suspend fun androidMacUpdateProgressWire(
         val connector = ApprovalChannelConnector(arrayOf(identity.keyManager), enrollment.transportPublicKey.copyBytes(),
             ChannelScope(enrollment.macID.copyBytes(), enrollment.accountID.copyBytes(), enrollment.phoneID.copyBytes(),
                 enrollment.epoch.copyBytes()), emptyList(), emptySet(), PhoneUpdateProgressFrame.MAXIMUM_BYTES,
-            trustedMinimum = record.pairing?.minimumEnvelopeVersion ?: 1u, purpose = EnrolledChannelPurpose.UPDATE_PROGRESS)
-        val relay = enrollment.relayCredential?.let { credential ->
-            ApprovalCarrierRoute { owner -> RelayConnector().connect(owner, credential) }
-        }
-        channel = connector.connect(parent, androidDirectRoutes(context, enrollment.macID.copyBytes()), relay,
-            directTimeoutMillis = LocalNetworkSettings(context).timeoutSeconds() * 1000L)
+            trustedMinimum = record.pairing?.minimumEnvelopeVersion ?: 1u, purpose = EnrolledChannelPurpose.UPDATE_PROGRESS,
+            onRouteFailure = ::logRouteFailure)
+        channel = context.relayRoutes().connect(parent, enrollment.recordID, EnrolledChannelPurpose.UPDATE_PROGRESS, connector, androidDirectRoutes(context, enrollment.macID.copyBytes()))
         val progress = PhoneUpdateProgressChannel.bind(record, channel, SystemClock::elapsedRealtimeNanos,
             currentEnrollment, timeoutMillis)
         return AndroidMacUpdateProgressWire(progress, identity)

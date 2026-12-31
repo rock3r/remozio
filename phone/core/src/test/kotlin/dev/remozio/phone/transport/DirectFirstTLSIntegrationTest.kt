@@ -11,6 +11,7 @@ import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
 import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
@@ -30,6 +31,8 @@ class DirectFirstTLSIntegrationTest {
                 Peer(mac, phone).use { relay ->
                     val owner = SupervisorJob()
                     var relayOpened = false
+                    val connected = mutableListOf<Boolean>()
+                    val failures = mutableListOf<ChannelConnectFailure>()
                     val allowCleanup = CompletableDeferred<Unit>()
                     val directClosed = CompletableDeferred<Unit>()
                     val stalled = object : EncryptedRecordTransport {
@@ -40,7 +43,7 @@ class DirectFirstTLSIntegrationTest {
                         override suspend fun awaitClosed() { allowCleanup.await() }
                     }
                     val connector = ApprovalChannelConnector(arrayOf(phoneKeys.keyManager), mac.certificate.publicKey.encoded,
-                        scope, emptyList(), emptySet(), 1024)
+                        scope, emptyList(), emptySet(), 1024, onRouteFailure = { failures += it })
                     var channel: NegotiatedTLSChannel? = null
                     try {
                         channel = withTimeout(10_000) {
@@ -53,10 +56,19 @@ class DirectFirstTLSIntegrationTest {
                                     assertFalse(allowCleanup.isCompleted)
                                 } else direct.finished.await()
                                 relay.open(it)
-                            }, directTimeoutMillis = if (mode == 3) 100 else 5_000)
+                            }, directTimeoutMillis = if (mode == 3) 100 else 5_000, onConnected = { connected += it })
                         }
                         assertNotNull(channel.negotiated)
                         assertEquals(mode != 0, relayOpened)
+                        assertEquals(listOf(mode != 0), connected)
+                        assertEquals(if (mode == 0) emptyList() else listOf(false to ChannelConnectStage.AUTHENTICATION),
+                            failures.map { it.relay to it.stage })
+                        if (mode == 3) {
+                            val failure = failures.single()
+                            assertTrue(failure.elapsedMillis in 90..5_000, "${failure.elapsedMillis}")
+                            assertEquals("APPROVALS direct route failed at AUTHENTICATION after ${failure.elapsedMillis} ms: Timeout",
+                                failure.toString())
+                        }
                     } finally {
                         allowCleanup.complete(Unit)
                         try { withTimeout(5_000) { channel?.closeAndJoin() } }
@@ -65,6 +77,52 @@ class DirectFirstTLSIntegrationTest {
                     withTimeout(5_000) { if (mode == 0) direct.finished.await() else relay.finished.await() }
                 }
             }
+        }
+    }
+
+    @Test fun theRelayCanComeFirstWithTheSamePin(): Unit = runBlocking {
+        val phone = HeldCertificate.Builder().commonName("synthetic-phone").ecdsa256().build()
+        val mac = HeldCertificate.Builder().commonName("synthetic-mac").ecdsa256().build()
+        val other = HeldCertificate.Builder().commonName("synthetic-other").ecdsa256().build()
+        val phoneKeys = HandshakeCertificates.Builder().heldCertificate(phone).build()
+        for (works in listOf(true, false)) Peer(if (works) mac else other, phone).use { relay -> Peer(mac, phone).use { direct ->
+            val owner = SupervisorJob(); val connected = mutableListOf<Boolean>(); val failures = mutableListOf<ChannelConnectFailure>()
+            val connector = ApprovalChannelConnector(arrayOf(phoneKeys.keyManager), mac.certificate.publicKey.encoded,
+                scope, emptyList(), emptySet(), 1024, onRouteFailure = { failures += it })
+            val channel = withTimeout(10_000) { connector.connect(CoroutineScope(owner), flowOf(ApprovalCarrierRoute { direct.open(it) }),
+                ApprovalCarrierRoute { relay.open(it) }, 5_000, relayFirst = true, onConnected = { connected += it }) }
+            assertEquals(listOf(works), connected); assertEquals(if (works) emptyList() else listOf(true), failures.map { it.relay })
+            withTimeout(5_000) { channel.closeAndJoin(); owner.cancelAndJoin() }
+        } }
+    }
+
+    @Test fun reportsARouteThatTheCallerCancels(): Unit = runBlocking {
+        val phone = HeldCertificate.Builder().commonName("synthetic-phone").ecdsa256().build()
+        val mac = HeldCertificate.Builder().commonName("synthetic-mac").ecdsa256().build()
+        val phoneKeys = HandshakeCertificates.Builder().heldCertificate(phone).build()
+        for (relayed in listOf(false, true)) {
+            val waiting = CompletableDeferred<Unit>()
+            fun silent() = ApprovalCarrierRoute {
+                object : EncryptedRecordTransport {
+                    override val maximumMessageBytes = 32_768
+                    override suspend fun send(ciphertext: ByteArray) { }
+                    override suspend fun receive(): ByteArray? { waiting.complete(Unit); awaitCancellation() }
+                    override fun close() { }
+                    override suspend fun awaitClosed() { }
+                }
+            }
+            val failures = mutableListOf<ChannelConnectFailure>()
+            val connector = ApprovalChannelConnector(arrayOf(phoneKeys.keyManager), mac.certificate.publicKey.encoded,
+                scope, emptyList(), emptySet(), 1024, purpose = EnrolledChannelPurpose.PUSH_REGISTRATION,
+                onRouteFailure = { failures += it })
+            val owner = SupervisorJob()
+            val attempt = launch {
+                connector.connect(CoroutineScope(owner), if (relayed) emptyFlow() else flowOf(silent()), silent(), directTimeoutMillis = 10_000)
+            }
+            withTimeout(5_000) { waiting.await(); attempt.cancelAndJoin(); owner.cancelAndJoin() }
+            assertEquals(listOf(relayed, ChannelConnectStage.AUTHENTICATION, "Cancelled"),
+                failures.lastOrNull()?.let { listOf(it.relay, it.stage, it.error) })
+            assertEquals(1, failures.count { it.error == "Cancelled" })
         }
     }
 

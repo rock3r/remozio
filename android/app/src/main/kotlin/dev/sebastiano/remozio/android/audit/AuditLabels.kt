@@ -28,6 +28,7 @@ import dev.remozio.protocol.*
     AuditEventKind.BIOMETRIC_CANCELLED -> R.string.audit_event_kind_biometric_cancelled
     AuditEventKind.AGGREGATED_REJECTIONS -> R.string.audit_event_kind_aggregated_rejections
     AuditEventKind.ROUTING_CHANGED -> R.string.audit_event_kind_routing_changed
+    AuditEventKind.TARGET_USERS_CHANGED -> R.string.audit_event_kind_target_users_changed
 }
 
 @StringRes internal fun auditLabel(value: AuditCategory): Int = when (value) {
@@ -111,6 +112,7 @@ import dev.remozio.protocol.*
     AuditReason.UPDATE_INTERRUPTED -> R.string.audit_reason_update_interrupted
     AuditReason.PEER_DISCONNECTED -> R.string.audit_reason_peer_disconnected
     AuditReason.MANUAL_STOP -> R.string.audit_reason_manual_stop
+    AuditReason.REQUESTER_EXITED -> R.string.result_requester_exited
 }
 
 @StringRes internal fun auditLabel(value: AuditEpochCause): Int = when (value) {

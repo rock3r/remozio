@@ -44,7 +44,7 @@ final class TransportSettingsHostConfigurationTests: XCTestCase {
     func testWakeProposalsKeepTheImmutableHostAndForegroundRoutes() throws {
         let ready = try GatewaySettingsConsumerControlFixture(), runtime = ready.ready.fixture.runtime
         let activity = try ServiceReleaseActivityReference(services: runtime.services, identities: [
-            .transport: .init(device: 1, inode: 100), .gateway: .init(device: 1, inode: 101)])
+            .transport: .init(testVolume: 1, fileID: 100), .gateway: .init(testVolume: 1, fileID: 101)])
         let material = try RuntimePreparationMaterial(materialID: runtime.material.materialID, services: runtime.services,
             transportIdentity: runtime.material.transportIdentity, transportPublicKeyInfo: runtime.material.transportPublicKeyInfo,
             gateway: runtime.material.gateway, serviceActivity: activity)

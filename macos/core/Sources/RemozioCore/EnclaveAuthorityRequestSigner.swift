@@ -84,6 +84,11 @@ public final class EnclaveAuthorityRequestSigner: @unchecked Sendable, CustomStr
         let record = try AuthoritySigningKeyRecord.decode(bytes)
         guard record.macID == configuration.macID, record.accountID == configuration.accountID,
               record.publicKey == expectedPublicKey else { throw AuthorityRequestSignerError.wrongIdentity }
+        return try restore(record, expectedPublicKey: expectedPublicKey)
+    }
+
+    /// Restores a record that the caller has already scoped. Hardware only.
+    static func restore(_ record: AuthoritySigningKeyRecord, expectedPublicKey: Data) throws -> EnclaveAuthorityRequestSigner {
         guard SecureEnclave.isAvailable else { throw AuthorityRequestSignerError.unavailable }
         let context = LAContext()
         context.interactionNotAllowed = true

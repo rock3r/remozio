@@ -8,7 +8,7 @@ final class UninstallFinalizerChannelTests: XCTestCase {
         let pair = try UninstallFinalizerChannel.pair()
         let deadline = ContinuousClock.now + .seconds(2)
         let binding = UninstallFinalizerBinding(attempt: UUID(), planDigest: Data(repeating: 3, count: 32),
-            protectedRoot: .init(.init(device: 4, inode: 50)), daemonPID: 456)
+            protectedRoot: .init(testVolume: 4, fileID: 50), daemonPID: 456)
         let initial = UninstallFinalizerChannel.Message.prepare(installation: Data(repeating: 7, count: 16), binding: binding)
         try pair.driver.send(initial, until: deadline)
         XCTAssertEqual(try pair.child.receive(until: deadline), initial)
@@ -40,6 +40,8 @@ final class UninstallFinalizerChannelTests: XCTestCase {
             Data([0xa3, 0x00, 0x03, 0x01, 0x50]) + id + Data([0x02, 0x00]),
             Data([0xa1, 0x00, 0x03]),
             Data([0xa2, 0x00, 0x18, 0x03, 0x01, 0x50]) + id,
+            Data([0xa2, 0x00, 0x04, 0x01, 0x50]) + id,
+            Data([0xa3, 0x00, 0x04, 0x01, 0x50]) + id + Data([0x02, 0x00]),
         ]
         for (index, frame) in fields.enumerated() {
             XCTAssertThrowsError(try UninstallFinalizerChannel.Message.decode(frame), "Accepted invalid frame \(index)")
@@ -57,11 +59,14 @@ final class UninstallFinalizerChannelTests: XCTestCase {
     }
 
     @MainActor func testCompletionMustNameTheAuthenticatedAttempt() async throws {
-        let pair = try UninstallFinalizerChannel.pair()
-        let attempt = UUID(), deadline = ContinuousClock.now + .seconds(2)
-        try pair.child.send(.completed(attempt: attempt), until: deadline)
-        try await pair.driver.waitForCompletion(attempt: attempt, until: deadline)
-        XCTAssertEqual(try pair.child.receive(until: deadline), .serviceManagementCleared(attempt: attempt))
+        for expectedReset in [true, false] {
+            let pair = try UninstallFinalizerChannel.pair()
+            let attempt = UUID(), deadline = ContinuousClock.now + .seconds(2)
+            try pair.child.send(.completed(attempt: attempt, fullDiskAccessReset: expectedReset), until: deadline)
+            let reset = try await pair.driver.waitForCompletion(attempt: attempt, until: deadline)
+            XCTAssertEqual(reset, expectedReset)
+            XCTAssertEqual(try pair.child.receive(until: deadline), .serviceManagementCleared(attempt: attempt))
+        }
     }
 
     @MainActor func testWrongAttemptAndClosedChannelCannotConfirmRemoval() async throws {
@@ -69,12 +74,12 @@ final class UninstallFinalizerChannelTests: XCTestCase {
             let pair = try UninstallFinalizerChannel.pair()
             let deadline = ContinuousClock.now + .seconds(2)
             if sendsWrongAttempt {
-                try pair.child.send(.completed(attempt: UUID()), until: deadline)
+                try pair.child.send(.completed(attempt: UUID(), fullDiskAccessReset: false), until: deadline)
             } else {
                 try pair.child.handle.close()
             }
             do {
-                try await pair.driver.waitForCompletion(attempt: UUID(), until: deadline)
+                _ = try await pair.driver.waitForCompletion(attempt: UUID(), until: deadline)
                 XCTFail("Accepted completion without the matching frame")
             } catch {
                 if sendsWrongAttempt { XCTAssertEqual(error as? UninstallFinalizerExecution.Failure, .wrongAttempt) }

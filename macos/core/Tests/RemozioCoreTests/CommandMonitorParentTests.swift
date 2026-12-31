@@ -28,7 +28,7 @@ final class CommandMonitorParentTests: XCTestCase {
         }
         let specification = native.appendingPathComponent("CommandChildSpecification.c")
         let protocolSource = native.appendingPathComponent("CommandMonitorProtocol.c")
-        try compile([wrapper, native.appendingPathComponent("CommandProcess.c"), specification, protocolSource], native: native, output: monitor)
+        try compile([wrapper, native.appendingPathComponent("CommandProcess.c"), native.appendingPathComponent("CommandOutputRelay.c"), specification, protocolSource], native: native, output: monitor)
         try compile([fixture("child"), specification], native: native, output: child)
         try compile([native.appendingPathComponent("CommandMonitor.c"), fixture("monitor-parent-driver"), specification,
                      protocolSource, native.appendingPathComponent("CommandPTY.c")], native: native, output: driver)
@@ -47,7 +47,7 @@ final class CommandMonitorParentTests: XCTestCase {
         guard compiler.terminationStatus == 0 else { throw CocoaError(.executableNotLoadable) }
     }
     private func run(_ mode: String, fault: Int32? = nil, malformed: Bool = false, launcherName: String? = nil,
-                     queryNegativeControl: Bool = false) throws {
+                     queryNegativeControl: Bool = false, monitor: URL? = nil) throws {
         let arguments = [Data([0xff]), Data(), Data([0xfe]), Data((mode.contains("current_job") ? "sigwait" : mode == "late_observation" ? "wait" : mode.contains("stop_resume") ? "plain_stop" : "output").utf8)]
         let environment = [Data("CWD=\(directory.path)".utf8), Data("EMPTY=".utf8), Data([0x52,0x41,0x57,0x3d,0xfd])]
         var body = Data()
@@ -66,7 +66,7 @@ final class CommandMonitorParentTests: XCTestCase {
         process.currentDirectoryURL = directory
         var launcher = child!
         if let launcherName { launcher = directory.appendingPathComponent(launcherName); try FileManager.default.copyItem(at: child, to: launcher) }
-        process.arguments = [(malformed ? malformedMonitor : monitor).path,
+        process.arguments = [(malformed ? malformedMonitor : monitor ?? self.monitor).path,
                              malformed ? directory.appendingPathComponent(mode).path : launcher.path, file.path, mode]
         if let fault { process.arguments?.append(String(fault)); process.environment = ["PARENT_FAULT": mode] }
         let output = Pipe(); process.standardOutput = output
@@ -107,6 +107,27 @@ final class CommandMonitorParentTests: XCTestCase {
     func testOwnedTerminalCancellationRetainsItsMasterUntilCleanup() throws { try run("pty_cancel") }
     func testReleasedObservationFailureKeepsRunningAndAcceptsOwnedSignal() throws { try run("late_observation", launcherName: "late-fault-child") }
     func testExecFailureHasNoFalseKernelExec() throws { try run("exec_failure") }
+    func testExecFailureIsReportedWhenTheTargetExitsBeforeTheMonitorPollsAgain() throws {
+        let core = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let native = core.appendingPathComponent("Sources/RemozioMach")
+        let wrapper = directory.appendingPathComponent("late-monitor.c"), late = directory.appendingPathComponent("late-monitor")
+        // The release returns only after the target has exited. A busy Mac gives the same order.
+        try """
+        #include "RemozioCommandProcess.h"
+        #include <sys/wait.h>
+        static int release_and_wait(remozio_command_process_t *process) {
+            int error = remozio_command_process_release(process);
+            siginfo_t info;
+            (void)waitid(P_ALL, 0, &info, WEXITED | WNOWAIT);
+            return error;
+        }
+        #define remozio_command_process_release release_and_wait
+        #include "fixture-monitor.c"
+        """.write(to: wrapper, atomically: false, encoding: .utf8)
+        try compile([wrapper] + ["CommandProcess.c", "CommandOutputRelay.c", "CommandChildSpecification.c", "CommandMonitorProtocol.c"].map(native.appendingPathComponent),
+                    native: native, output: late)
+        try run("exec_failure", monitor: late)
+    }
     func testRejectedPreflightCreatesNoOwnerAndPreservesInput() throws { try run("preflight") }
     func testMonitorRegistrationFailureRetainsAndRetiresTheSuspendedOwner() throws { try run("register_monitor", fault: EPERM) }
     func testFirstResumeFailureRetiresTheSuspendedOwner() throws { try run("resume_monitor", fault: EPERM) }

@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import OSLog
 import RemozioProtocol
 import Security
 import Synchronization
@@ -27,6 +28,11 @@ import Synchronization
     func openInstalledPairingV2(_ label: String, rendezvousID: Data, predecessor: Data?, reply: @escaping @Sendable (Data?) -> Void)
     @objc(stagePairingV2:connectionID:authorization:reply:)
     func stageInstalledPairingV2(_ proposal: Data, connectionID: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void)
+}
+
+/// The list of users that approved commands may run as. An empty change reads it and needs no authorization.
+@objc public protocol AuthorityAllowedUsersXPCProtocol {
+    func allowedTargetUsers(_ change: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void)
 }
 
 /// Optional management on the same authenticated app channel.
@@ -78,6 +84,16 @@ final class AuthorityPairingXPCEndpoint: NSObject, AuthorityPairingXPCProtocol, 
         }
         deinit { close() }
     }
+    private static let logger = Logger(subsystem: "dev.sebastiano.remozio.macos.authority", category: "pairing")
+
+    /// The error's type and case only. Associated values can hold data that must not reach the log.
+    static func reason(_ error: any Error) -> String {
+        let mirror = Mirror(reflecting: error)
+        let type = String(describing: Swift.type(of: error))
+        guard mirror.displayStyle == .enum else { return type }
+        return type + "." + (mirror.children.first?.label ?? String(describing: error))
+    }
+
     private var expiryTimer: DispatchSourceTimer?
     private weak var owners: AuthorityMaintenancePairingOwners?
     private var rendezvous: AuthorityPairingRendezvous?
@@ -224,6 +240,22 @@ final class AuthorityPairingXPCEndpoint: NSObject, AuthorityPairingXPCProtocol, 
             }
         }
     }
+    func allowedTargetUsers(_ change: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
+        respond(reply) {
+            if change.isEmpty {
+                guard authorization.isEmpty else { throw AuthorityPairingSetupError.unavailable }
+                return try access.allowedTargetUsers().encode()
+            }
+            guard attempt == nil, authorization.count == MemoryLayout<AuthorizationExternalForm>.size else {
+                throw AuthorityPairingSetupError.unavailable
+            }
+            let change = try AllowedTargetUsersChange.decode(change)
+            try authorize(authorization)
+            return try withPhoneMutationAdmission {
+                try access.changeAllowedTargetUsers(change, authorize: { [authorize] in try authorize(authorization) }).encode()
+            }
+        }
+    }
     private func withPhoneMutationAdmission(_ body: () throws -> Data) throws -> Data {
         let stage = try access.maintenanceAdmission.reserveStage()
         defer { stage.close() }
@@ -234,7 +266,7 @@ final class AuthorityPairingXPCEndpoint: NSObject, AuthorityPairingXPCProtocol, 
         return try body()
     }
 
-    // Exercise v2 through the logical owner. The installed XPC protocol still negotiates v1.
+    // The protected configuration decides the version. The app cannot ask for an older one.
     func pairingSetupHello(maximumVersion: UInt64, reply: @escaping @Sendable (UInt64, Data?) -> Void) {
         do {
             let completed = try work { () -> (UInt64, Data?) in
@@ -243,15 +275,26 @@ final class AuthorityPairingXPCEndpoint: NSObject, AuthorityPairingXPCProtocol, 
                 guard access.requiresInstalledV2 else {
                     guard !access.requiresDecisionProof else { return (0, nil) }
                     negotiateCommitResult()
+                    Self.logger.notice("pairing_negotiated version=1")
                     return (1, nil)
                 }
-                let version: UInt64 = if access.requiresDecisionProof { access.lanScope == nil ? 4 : 5 }
-                    else { access.lanScope == nil ? 2 : 3 }
-                guard maximumVersion >= version, rendezvous == nil, v2Window == nil, attempt == nil else { return (0, nil) }
-                let pending = AuthorityPairingRendezvous(revision: access.activationRevision, lanScope: access.lanScope)
+                let version: UInt64 = if access.requiresDecisionProof { access.usesLAN ? 5 : 4 }
+                    else { access.usesLAN ? 3 : 2 }
+                guard maximumVersion >= version else {
+                    Self.logger.notice("pairing_refused operation=hello reason=app_too_old required=\(version, privacy: .public)")
+                    return (0, nil)
+                }
+                guard rendezvous == nil, v2Window == nil, attempt == nil else { return (0, nil) }
+                let scope = access.usesLAN ? access.chooseLANScope() : nil
+                guard !access.usesLAN || scope != nil else {
+                    Self.logger.notice("pairing_refused operation=hello reason=no_local_network")
+                    return (AuthorityPairingSetupHelloReply.unavailableInterface, nil)
+                }
+                let pending = AuthorityPairingRendezvous(revision: access.activationRevision, lanScope: scope)
                 owners.register(pending)
                 rendezvous = pending
                 negotiateCommitResult()
+                Self.logger.notice("pairing_negotiated version=2 setup=\(version, privacy: .public)")
                 return (version, pending.id)
             }
             defer { completed.completion.close() }
@@ -439,13 +482,18 @@ final class AuthorityPairingXPCEndpoint: NSObject, AuthorityPairingXPCProtocol, 
         }
         catch { close(); reply(false) }
     }
-    private func respond(_ reply: @escaping @Sendable (Data?) -> Void, _ body: () throws -> Data?) {
+    private func respond(_ reply: @escaping @Sendable (Data?) -> Void, operation: StaticString = #function,
+                         _ body: () throws -> Data?) {
         do {
             let completed = try work(body)
             defer { completed.completion.close() }
             send { reply(completed.value) }
         }
-        catch { close(); reply(nil) }
+        catch {
+            // The reply carries no reason, so this line is the only record of why Root refused.
+            Self.logger.error("pairing_refused operation=\(String(describing: operation), privacy: .public) reason=\(Self.reason(error), privacy: .public)")
+            close(); reply(nil)
+        }
     }
     private func work<T>(handshake: Bool = false, _ body: () throws -> T) throws -> (value: T, completion: Completion) {
         // Native checks stay on the original exported invocation stack.
@@ -524,9 +572,11 @@ final class AuthorityPairingXPCEndpoint: NSObject, AuthorityPairingXPCProtocol, 
         lock.withLock {
             guard !closed, !busy else { return }
             do {
+                // The attempt goes first: a replacement must record its expiry, and its window ends with it.
+                if let attempt, try access.isExpired(attempt) { closeV2Window(); clearAttempt(); return }
                 if let v2Window { try access.expireV2WindowIfDue(v2Window) }
-                if let attempt, try access.isExpired(attempt) { clearAttempt() }
             } catch {
+                Self.logger.notice("pairing_attempt_dropped reason=\(Self.reason(error), privacy: .public)")
                 closeV2Window()
                 clearAttempt()
             }
@@ -537,16 +587,28 @@ final class AuthorityPairingXPCEndpoint: NSObject, AuthorityPairingXPCProtocol, 
 }
 
 /// Existing presence selectors keep version 1. Pairing has an independent version handshake on the signed app channel.
-@objc public protocol AuthorityAppXPCProtocol: AuthorityPresenceXPCProtocol, AuthorityPairingXPCProtocol, AuthorityVersionedPairedPhoneXPCProtocol, AuthorityInstalledPairingXPCProtocol {}
+@objc public protocol AuthorityAppXPCProtocol: AuthorityPresenceXPCProtocol, AuthorityPairingXPCProtocol, AuthorityVersionedPairedPhoneXPCProtocol, AuthorityInstalledPairingXPCProtocol, AuthorityPushRelayXPCProtocol, AuthorityAllowedUsersXPCProtocol {}
 
 final class AuthorityAppXPCEndpoint: NSObject, AuthorityAppXPCProtocol, @unchecked Sendable {
     let presence: AuthorityPresenceXPCEndpoint
     let pairing: AuthorityPairingXPCEndpoint
-    init(presence: AuthorityPresenceXPCEndpoint, pairing: AuthorityPairingXPCEndpoint) { self.presence = presence; self.pairing = pairing }
+    let pushRelay: PushRelayControlEndpoint?
+    init(presence: AuthorityPresenceXPCEndpoint, pairing: AuthorityPairingXPCEndpoint, pushRelay: PushRelayControlEndpoint? = nil) {
+        self.presence = presence; self.pairing = pairing; self.pushRelay = pushRelay
+    }
+    func pushRelayControl(_ payload: Data, reply: @escaping @Sendable (Data?) -> Void) {
+        guard let pushRelay else {
+            PushRelaySettingsDiagnostic.authorityEndpointUnavailable.record()
+            reply(nil)
+            return
+        }
+        pushRelay.pushRelayControl(payload, reply: reply)
+    }
     func hello(reply: @escaping @Sendable (UInt64) -> Void) { presence.hello(reply: reply) }
     func current(reply: @escaping @Sendable (Data?) -> Void) { presence.current(reply: reply) }
     func publish(_ payload: Data, reply: @escaping @Sendable (Data?) -> Void) { presence.publish(payload, reply: reply) }
     func setMode(_ payload: Data, reply: @escaping @Sendable (Data?) -> Void) { presence.setMode(payload, reply: reply) }
+    func cancelRequest(_ payload: Data, reply: @escaping @Sendable (Data?) -> Void) { presence.cancelRequest(payload, reply: reply) }
     func pairingHello(reply: @escaping @Sendable (UInt64) -> Void) { pairing.pairingHello(reply: reply) }
     func pairingContext(reply: @escaping @Sendable (Data?) -> Void) { pairing.pairingContext(reply: reply) }
     func pairedPhoneHello(reply: @escaping @Sendable (UInt64) -> Void) { pairing.pairedPhoneHello(reply: reply) }
@@ -556,6 +618,9 @@ final class AuthorityAppXPCEndpoint: NSObject, AuthorityAppXPCProtocol, @uncheck
     func managePairedPhone(_ operation: UInt64, selection: Data, authorization: Data,
                            reply: @escaping @Sendable (Data?) -> Void) {
         pairing.managePairedPhone(operation, selection: selection, authorization: authorization, reply: reply)
+    }
+    func allowedTargetUsers(_ change: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
+        pairing.allowedTargetUsers(change, authorization: authorization, reply: reply)
     }
     func stagePairing(_ proposal: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
         pairing.stagePairing(proposal, authorization: authorization, reply: reply)

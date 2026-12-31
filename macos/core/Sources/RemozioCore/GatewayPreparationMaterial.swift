@@ -27,7 +27,7 @@ struct GatewayMaterialReference: Equatable, Sendable, CustomStringConvertible, C
               ![transport, runtime.services.authorityPublicKey, phonePush.gatewayReceiptPublicKey].contains(wakePublicKey) else {
             throw GatewayPreparationError.invalidRecord
         }
-        _ = try phonePush.registrationPolicy(runtime.gateway)
+        try phonePush.requireDistinctReceiptKey(runtime.gateway)
         self.materialID = materialID; self.runtime = runtime; self.phonePush = phonePush; self.materialDigest = materialDigest
         self.wakeCredentialID = wakeCredentialID; self.wakePublicKey = wakePublicKey
     }
@@ -84,13 +84,6 @@ struct GatewayPreparationMaterial: CustomStringConvertible, CustomDebugStringCon
         self.materialID = materialID; self.runtime = runtime; self.phonePush = phonePush
         self.providerJSON = providerJSON; self.receiptKeyRecord = receiptKeyRecord
         self.wakeCredentialID = wakeCredentialID; self.wakePrivateKey = wakePrivateKey
-    }
-    /// Preserve all private material. The preparation owner must revalidate current scope before any publication.
-    func preparingAuditUpgrade(_ preparation: RuntimeAuditUpgradePreparation, expected: GatewayMaterialReference) throws -> Self {
-        guard runtime == preparation.intent.source, try reference == expected else { throw GatewayPreparationError.changedScope }
-        return try .init(materialID: materialID, runtime: preparation.intent.target, phonePush: phonePush,
-            providerJSON: providerJSON, receiptKeyRecord: receiptKeyRecord,
-            wakeCredentialID: wakeCredentialID, wakePrivateKey: wakePrivateKey)
     }
     static func create(runtime: RuntimeMaterialReference, provider: SetupFCMConfiguration, senderID: String,
                        packageName: String, fileWakeCustodyAccepted: Bool, maximumControls: Int = 4096,

@@ -42,8 +42,8 @@ struct MachineUpdatePolicyPreflight {
         }
         func candidate() throws -> SignedReleaseEvidence {
             try owner()
-            guard try prepared.preparationAncestry() == context.candidate.preparation.ancestry,
-                  try prepared.preparationCopyIdentity(name: context.candidate.preparation.bundleName) == context.candidate.preparation.copyIdentity else {
+            guard try prepared.storedAncestry() == context.candidate.preparation.ancestry,
+                  try prepared.storedCopyIdentity(name: context.candidate.preparation.bundleName) == context.candidate.preparation.copyIdentity else {
                 throw MachineUpdateActivationError.changedScope
             }
             _ = try prepared.inspectCopiedTree(name: context.candidate.preparation.bundleName)

@@ -3,14 +3,15 @@
 The Xcode target builds `Remozio.app` for macOS 26 and Apple Silicon.
 The product app is separate from the disposable packaging experiment.
 
-The SwiftUI app has a main window, a menu bar entry, and a native Settings window. The menu can reopen the main window and quit the app. Settings can hide the menu entry; the Dock and Applications remain available. That preference uses the current user's defaults. It carries no enrollment or approval authority.
+The SwiftUI app has a main window, a menu bar entry, and a native Settings window. The main window shows one status sentence and, when the user must act, one main action. When the services of a completed setup do not work, the window says why. It offers **Start again…** only when macOS does not hold a service, because a start cannot fix the other causes. The start asks for an administrator and loads only the missing services. The other actions are in the Phones and Setup menus and in the More menu of the window. The window fits its content and has no full-screen mode. The menu bar entry can reopen the main window and quit the app. Settings can hide the menu entry; the Dock and Applications remain available. That preference uses the current user's defaults. It carries no enrollment or approval authority.
 
-Settings also define defaults for the command caller: I/O mode, disconnect behavior, readiness wait, connection backoff, control timeout, and retry intervals.
-The form reports invalid durations and contradictory backoff values.
-These preferences apply to new CLI invocations and carry no authority pins or installation identity.
-CLI integration is still in progress. These settings do not activate a command service or change approval expiry.
+When macOS needs a permission that only the user can give, the app opens System Settings and shows a small guide beside its window. The guide shows the next steps, follows the window, and closes by itself after the permission is given.
+It covers the background permission in Login Items & Extensions, and Full Disk Access for an uninstall. It reads only the position of the System Settings window. It never presses a control there.
 
-The app shows an unconfigured state until protected metadata is available.
+Settings has no scrolling and no timing fields. It shows the menu bar entry, Open at login, where new requests go, the push relay, and Uninstall. The relay address and its setup steps are in a sheet.
+The command caller values and the audit maintenance waits are fixed in the code.
+
+The app asks the user to set it up until protected metadata is available.
 With protected service metadata, the Pair a phone sheet connects the local pairing channels.
 The sheet does not provision services or complete approval UI integration.
 
@@ -69,7 +70,6 @@ Unknown provider writes, rejected changes and pending cleanup stop the sequence.
 Refreshing reads local setup metadata. It does not resolve an unknown provider outcome.
 Completed local setup does not prove DNS propagation, provider access, service health or phone connectivity.
 Only the listed app preference keys apply after matching, authenticated local completion.
-Sparse command caller settings validate against the current destination values before any preference writes.
 
 The UI-facing Core boundaries passed 34 focused tests on their committed source.
 The native Debug app passed the ATC build and inert bundle checks for this UI change.
@@ -176,9 +176,11 @@ Native installation, hardware custody, target credentials and Mac–Pixel pairin
 `RemozioTransport` is embedded at `Contents/Library/LaunchServices/RemozioTransport`.
 Debug and Release have separate signing identifiers and retain security generation 1.
 It accepts `--configuration /absolute/protected/transport.cbor` for direct approvals.
-It also accepts `--wake-configuration /absolute/protected/wake.cbor` for the optional [wake recovery runner](../../docs/experiments/transport-wake-recovery.md).
+Transport forwards the push relay requests that Root signs. It has its own Root connection, so a forwarding failure never stops direct approvals.
+
+When the relay's `info` answer says `ready`, Transport also keeps a connection to the relay, so that a phone on another network can reach this Mac. The format is in [the relay protocol](../../push-relay/RELAY-PROTOCOL.md). Root signs each of these connections. Transport only copies encrypted bytes between the relay and a listener on loopback, and the phone's TLS connection ends there. This listener has the same enrolled phones and checks as the one on the local network, its own connection limit, and no pairing recovery. When the relay fails or refuses, only this route stops, and Transport tries again after 1 second to 5 minutes.
 The optional `--remote-configuration PATH` adds the [native approval relay](../../docs/experiments/native-approval-relay.md).
-It includes the same transport metadata, an optional wake worker, and a fixed loopback WebSocket port.
+It includes the same transport metadata and a fixed loopback WebSocket port.
 The relay forwards opaque TLS bytes only to the current approval listener. Cloudflare provisioning remains pending.
 The process loads Root-owned public metadata and requires the configured service UID as both its real and effective UID.
 It rejects Root and the recorded interactive owner account.
@@ -271,9 +273,9 @@ The gateway target does not activate push or register its service.
 
 ## Open at login
 
-Settings now controls `SMAppService.mainApp`. Turning on **Open Remozio at login** registers the current app for future logins. Turning it off unregisters the main app and leaves the current app running. No separate login helper is required.
+Settings now controls `SMAppService.mainApp`. Turning on **Open at login** registers the current app for future logins. Turning it off unregisters the main app and leaves the current app running. No separate login helper is required.
 
-The form reads macOS status when it appears, when its scene becomes active, after a change, and on explicit refresh. It distinguishes registration awaiting approval from an eligible login item. Pending approval exposes an explicit **Open Login Items settings** button. Registration does not automatically reopen settings or override revoked consent. Errors retain the measured system status; UserDefaults supplies no successful-registration claim.
+The form reads macOS status when it appears, when its scene becomes active, and after a change. It distinguishes registration awaiting approval from an eligible login item. Pending approval exposes an explicit **Open System Settings** button. Registration does not automatically reopen settings or override revoked consent. Errors retain the measured system status; UserDefaults supplies no successful-registration claim.
 
 This setting controls the GUI app only. Protected daemon installation and authenticated authority readiness remain separate. The eight controller tests use fake drivers. Builds and tests perform no actual login registration. Actual registration, Login Items approval/revocation, logout/restart and native accessibility remain interactive checks. See [controller ownership](../core/mac-login-item-controls.md).
 

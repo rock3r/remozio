@@ -15,9 +15,8 @@ final class AuthorityCommandStartupConfigurationTests: XCTestCase {
         let request = try AuthorityRequestStartupConfiguration(service: service, keyRecordPath: "/Library/Remozio/key.cbor", authorityPublicKey: key)
         let registration = try GatewayRegistrationIdentity(ownerID: id(3), macID: id(1), accountID: id(2), gatewayID: id(4),
             lifecycleEpoch: id(5), rootPublicKey: key)
-        let wake = try AuthorityWakeStartupConfiguration(request: request, registration: registration,
-            gatewayServiceName: "dev.remozio.gateway.root", gatewayUID: 402, teamID: "TEAMID1234",
-            gatewayIdentifier: "dev.sebastiano.remozio.macos.gateway", gatewayHashes: [id(4, 20)])
+        let wake = try AuthorityWakeStartupConfiguration(request: request, ownerID: registration.ownerID,
+            lifecycleEpoch: registration.lifecycleEpoch, relaySenderID: Data(repeating: 0x5a, count: 16))
         return try .init(wake: wake, ownerUID: 501, appServiceName: "dev.sebastiano.remozio.macos.presence", teamID: "TEAMID1234",
             appIdentifier: "dev.sebastiano.remozio.macos", appHashes: [id(6, 20)], policy: .init(observationLifetimeMilliseconds: 5000, unavailableGraceMilliseconds: 1000), pairing: pairing)
     }
@@ -76,12 +75,20 @@ final class AuthorityCommandStartupConfigurationTests: XCTestCase {
         }
     }
 
+    func testAPersonHasFiveMinutesToDecideByDefault() throws {
+        let base = try config()
+        let value = try AuthorityCommandStartupConfiguration(presence: base.presence, serviceName: base.serviceName,
+            policyPath: base.policyPath, environment: [], submissionLimits: base.submissionLimits, captureLimits: base.captureLimits)
+        XCTAssertEqual(value.approvalLifetimeMilliseconds, 300_000)
+        XCTAssertEqual(try AuthorityCommandStartupConfiguration.decode(value.canonicalBytes).approvalLifetimeMilliseconds, 300_000)
+    }
+
     func testCanonicalCompositionKeepsOriginalScopeAndExplicitModernProtocolSupport() throws {
         let value = try config(environment: [entry("Z"), entry("A")]), decoded = try AuthorityCommandStartupConfiguration.decode(value.canonicalBytes)
         XCTAssertEqual(decoded.canonicalBytes, value.canonicalBytes)
         XCTAssertEqual(decoded.environment.map(\.name), [Data("A".utf8), Data("Z".utf8)])
         XCTAssertEqual(decoded.macID, id(1)); XCTAssertEqual(decoded.accountID, id(2)); XCTAssertEqual(decoded.callerUID, 501)
-        XCTAssertEqual(try decoded.capabilities.wireVersions, [10, 11])
+        XCTAssertEqual(try decoded.capabilities.wireVersions, [10, 11, 12, 13])
         XCTAssertEqual(try decoded.capabilities.submissionSchemaVersions, CommandSubmission.supportedSchemaVersions)
         XCTAssertEqual(AuthorityCommandStartupConfiguration.captureSchemaVersion, 3)
         XCTAssertEqual(decoded.approvalLifetimeMilliseconds, 60_000)
@@ -110,7 +117,7 @@ final class AuthorityCommandStartupConfigurationTests: XCTestCase {
         }
     }
     func testDistinctServiceAndPolicyPathsAreRequired() throws {
-        for service in ["dev.sebastiano.remozio.macos.authority", "dev.sebastiano.remozio.macos.presence", "dev.remozio.gateway.root", "dev.remozio." + String(repeating: "x", count: 255)] {
+        for service in ["dev.sebastiano.remozio.macos.authority", "dev.sebastiano.remozio.macos.presence", "dev.remozio." + String(repeating: "x", count: 255)] {
             XCTAssertThrowsError(try config(service: service))
         }
         for path in ["", "/", "/Library//elevation.cbor", "/Library/../elevation.cbor", "/Library/Remozio/./elevation.cbor",

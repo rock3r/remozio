@@ -5,9 +5,9 @@ import XCTest
 @testable import RemozioCore
 
 final class UninstallRemovalJournalTests: XCTestCase {
-    private enum Fault: Error { case interrupted }
+    private enum Fault: Error, Equatable { case interrupted }
 
-    private func fixture(shortcut: UninstallPreview.FileIdentity? = nil)
+    private func fixture(shortcut: UninstallPreview.FileIdentity? = nil, jobs: [UninstallPreview.Job] = [])
         throws -> (UpdateAdmissionTestFixture, UninstallRemovalJournal, UninstallRemovalPlan) {
         let f = try UpdateAdmissionTestFixture()
         let directory = try ProtectedSetupDirectory(anchor: f.activity.root.path, relativePath: "Machine",
@@ -17,12 +17,12 @@ final class UninstallRemovalJournalTests: XCTestCase {
         let user = UUID()
         let preview = UninstallPreview(macID: Data(repeating: 1, count: 16), installationID: Data(repeating: 2, count: 16),
             inventoryRevision: Data(repeating: 3, count: 16), releaseDigest: Data(repeating: 4, count: 32),
-            bundlePath: MachineBootstrap.bundlePath, bundleIdentity: .init(.init(device: 1, inode: 20)),
+            bundlePath: MachineBootstrap.bundlePath, bundleIdentity: .init(testVolume: 1, fileID: 20),
             protectedRootPath: "/synthetic/remozio", applicationEntryIdentity: shortcut,
             accounts: [.init(accountID: accountID, ownerUID: 501, ownerDirectoryID: UUID(), enrolled: true)],
             dedicatedAccounts: [.init(accountID: accountID, role: ServiceAccountRole.transport.rawValue,
                 name: ServiceAccountClaim.recordName(accountID: accountID, role: .transport), number: 49997,
-                userID: user, groupID: group, userPresent: true, groupPresent: true)], recordedJobs: [])
+                userID: user, groupID: group, userPresent: true, groupPresent: true)], recordedJobs: jobs)
         let drain = try UninstallDrainRecord(phase: .activityQuiesced, preview: preview, admission: f.identity,
             initiatingOwner: .init(uid: 501, directoryID: UUID()))
         return (f, .init(directory: directory, owner: getuid()), try .init(drain: drain, preview: preview))
@@ -75,6 +75,9 @@ final class UninstallRemovalJournalTests: XCTestCase {
                 .retireDomain(plan.preview.dedicatedAccounts[0]), .verifyServiceProcesses,
                 .deleteUser(plan.preview.dedicatedAccounts[0]), .deleteGroup(plan.preview.dedicatedAccounts[0]),
             ])
+            XCTAssertEqual(SetupUninstallDiagnostics.effectName(.deleteUser(plan.preview.dedicatedAccounts[0])), "delete_user")
+            XCTAssertEqual(SetupUninstallDiagnostics.effectName(.deleteGroup(plan.preview.dedicatedAccounts[0])), "delete_group")
+            XCTAssertEqual(SetupUninstallDiagnostics.effectName(.forgetReceipt("private fixture")), "forget_receipt")
             let wrongScope = try UninstallDrainRecord(phase: .activityQuiesced, preview: plan.preview, admission: f.identity,
                 initiatingOwner: .init(uid: 501, directoryID: UUID()))
             let replacement = try UninstallRemovalPlan(drain: wrongScope, preview: plan.preview)
@@ -92,7 +95,7 @@ final class UninstallRemovalJournalTests: XCTestCase {
         }
 
         let denied = UninstallRemovalExecution(journal: journal, verify: {}, requirePermission: {},
-            inspect: { _ in .exact }, perform: { effect in
+            inspect: { effect, _ in effect == .retireDomain(plan.preview.dedicatedAccounts[0]) ? .absent : .exact }, perform: { effect, _ in
                 XCTAssertEqual(effect, .deleteUser(plan.preview.dedicatedAccounts[0]))
                 throw NSError(domain: "com.apple.OpenDirectory", code: 4001)
             })
@@ -107,7 +110,9 @@ final class UninstallRemovalJournalTests: XCTestCase {
         XCTAssertEqual(try reopened.position(for: retained), .init(next: 2, hasIntent: true))
         var absent = false
         let recovered = UninstallRemovalExecution(journal: reopened, verify: {}, requirePermission: {},
-            inspect: { _ in absent ? .absent : .exact }, perform: { effect in
+            inspect: { effect, _ in
+                absent || effect == .retireDomain(retained.preview.dedicatedAccounts[0]) ? .absent : .exact
+            }, perform: { effect, _ in
                 XCTAssertEqual(effect, .deleteUser(retained.preview.dedicatedAccounts[0]))
                 absent = true
             })
@@ -121,17 +126,220 @@ final class UninstallRemovalJournalTests: XCTestCase {
             try journal.retain(plan, verify: {})
             var absent = false
             let interrupted = UninstallRemovalExecution(journal: journal, verify: {}, requirePermission: {},
-                inspect: { _ in absent ? .absent : .exact }, perform: { _ in
+                inspect: { _, _ in absent ? .absent : .exact }, perform: { _, _ in
                     absent = true
                     throw Fault.interrupted
                 })
             XCTAssertThrowsError(try interrupted.advance(plan))
             XCTAssertEqual(try journal.position(for: plan), .init(next: 0, hasIntent: true))
             let recovered = UninstallRemovalExecution(journal: journal, verify: {}, requirePermission: {},
-                inspect: { _ in .absent }, perform: { _ in XCTFail("Repeated an observed effect") })
+                inspect: { _, _ in .absent }, perform: { _, _ in XCTFail("Repeated an observed effect") })
             XCTAssertEqual(try recovered.advance(plan), .advanced(0))
             XCTAssertEqual(try journal.position(for: plan), .init(next: 1, hasIntent: false))
         }
+    }
+
+    /// macOS loads every job whose plist still exists when it starts.
+    func testJobsLoadedAgainByARestartAreStoppedBeforeTheNextEffect() throws {
+        let jobs = [AuthorityCodeRole.authority, .transport].map { role in
+            UninstallPreview.Job(kind: .service(role: role.rawValue), accountID: Data(repeating: 3, count: 16), domainUID: nil,
+                label: "synthetic.\(role.rawValue)", executionUID: 0, path: nil, plist: nil)
+        }
+        let (f, journal, plan) = try fixture(jobs: jobs)
+        try withExtendedLifetime(f) {
+            try journal.retain(plan, verify: {})
+            let next = try XCTUnwrap(plan.effects.firstIndex(of: .removePlist(jobs[0])))
+            for index in 0..<next {
+                try journal.retainIntent(for: plan, at: index, verify: {})
+                try journal.retainCompletion(for: plan, at: index, verify: {})
+            }
+            var present: [UninstallRemovalPlan.Effect] = jobs.map { .stopJob($0) } + jobs.map { .removePlist($0) }
+            var performed: [UninstallRemovalPlan.Effect] = []
+            func worker(permission: @escaping () throws -> Void = {}, stops: Bool = true) -> UninstallRemovalExecution {
+                .init(journal: journal, verify: {}, requirePermission: permission, inspect: { effect, _ in
+                    present.contains(effect) ? .exact : .absent
+                }, perform: { effect, _ in
+                    performed.append(effect)
+                    if stops { present.removeAll { $0 == effect } }
+                })
+            }
+            XCTAssertThrowsError(try worker(permission: { throw UninstallRemovalPermission.fullDiskAccessDenied }).advance(plan))
+            XCTAssertEqual(performed, [])
+            XCTAssertThrowsError(try worker(stops: false).advance(plan)) {
+                XCTAssertEqual($0 as? UninstallRemovalExecution.Failure, .effectNotVerified)
+            }
+            XCTAssertEqual(performed, [.stopJob(jobs[0])])
+            XCTAssertEqual(try journal.position(for: plan), .init(next: next, hasIntent: true))
+
+            performed = []
+            XCTAssertEqual(try worker().advance(plan), .advanced(next))
+            XCTAssertEqual(performed, [.stopJob(jobs[0]), .stopJob(jobs[1]), .removePlist(jobs[0])])
+            performed = []
+            XCTAssertEqual(try worker().advance(plan), .advanced(next + 1))
+            XCTAssertEqual(performed, [.removePlist(jobs[1])])
+        }
+    }
+
+    func testAUserDomainCreatedAgainByARestartIsRetiredWhileItsUserExists() throws {
+        let (f, journal, plan) = try fixture()
+        try withExtendedLifetime(f) {
+            let account = plan.preview.dedicatedAccounts[0]
+            try journal.retain(plan, verify: {})
+            for index in 0..<2 {
+                try journal.retainIntent(for: plan, at: index, verify: {})
+                try journal.retainCompletion(for: plan, at: index, verify: {})
+            }
+            var present: [UninstallRemovalPlan.Effect] = [.retireDomain(account), .deleteUser(account), .deleteGroup(account)]
+            var performed: [UninstallRemovalPlan.Effect] = []
+            let worker = UninstallRemovalExecution(journal: journal, verify: {}, requirePermission: {},
+                inspect: { effect, _ in present.contains(effect) ? .exact : .absent },
+                perform: { effect, _ in performed.append(effect); present.removeAll { $0 == effect } })
+            XCTAssertEqual(try worker.advance(plan), .advanced(2))
+            XCTAssertEqual(performed, [.retireDomain(account), .deleteUser(account)])
+            // The user is gone, so a domain that is still listed must not block the last steps.
+            performed = []
+            present.append(.retireDomain(account))
+            XCTAssertEqual(try worker.advance(plan), .advanced(3))
+            XCTAssertEqual(performed, [.deleteGroup(account)])
+        }
+    }
+
+    func testRetryRemovesRetainedGroupWhenTheUserIsAlreadyAbsent() throws {
+        try retryPartialAccount(missing: .user, retained: .group)
+    }
+
+    func testRetryRemovesRetainedUserWhenTheGroupIsAlreadyAbsent() throws {
+        try retryPartialAccount(missing: .group, retained: .user)
+    }
+
+    private func retryPartialAccount(missing: ServiceDirectoryKind, retained: ServiceDirectoryKind) throws {
+        let (fixture, journal, plan) = try fixture()
+        defer { withExtendedLifetime(fixture) {} }
+        try journal.retain(plan, verify: {})
+        let account = try XCTUnwrap(plan.preview.dedicatedAccounts.first)
+        let userIndex = try XCTUnwrap(plan.effects.firstIndex(of: .deleteUser(account)))
+        let groupIndex = try XCTUnwrap(plan.effects.firstIndex(of: .deleteGroup(account)))
+        let claim = try ServiceAccountClaim(accountID: account.accountID, role: .transport, number: account.number,
+            userID: account.userID, groupID: account.groupID)
+        for index in 0..<userIndex {
+            try journal.retainIntent(for: plan, at: index, verify: {})
+            try journal.retainCompletion(for: plan, at: index, verify: {})
+        }
+        try journal.retainIntent(for: plan, at: userIndex, verify: {})
+        let directory = try ProtectedSetupDirectory(anchor: fixture.activity.root.path, relativePath: "Machine",
+            owner: getuid(), createIfMissing: false)
+        let reopened = UninstallRemovalJournal(directory: directory, owner: getuid())
+        let recovered = try XCTUnwrap(reopened.plan())
+        XCTAssertEqual(try reopened.position(for: recovered), .init(next: userIndex, hasIntent: true))
+
+        var records = [retained]
+        var deletions: [ServiceDirectoryKind] = []
+        func record(_ kind: ServiceDirectoryKind) -> UninstallServiceAccountRecord {
+            return .init(wasPresent: kind == .user ? account.userPresent : account.groupPresent, readState: {
+                let row = ServiceDirectoryRecord(number: claim.number, id: kind == .user ? claim.userID : claim.groupID,
+                    names: [claim.name])
+                let entries = records.contains(kind) ? [row] : []
+                return try ServiceDirectoryPreflight.evaluate(claim: claim, kind: kind,
+                    byName: entries, byNumber: entries, byID: entries)
+            }, verifyAbsent: {
+                XCTAssertFalse(records.contains(kind))
+            }, verifyRetained: {
+                XCTAssertEqual(records, [kind])
+            }, deleteRetained: {
+                XCTAssertEqual(records, [kind])
+                deletions.append(kind)
+                records.removeAll { $0 == kind }
+            })
+        }
+        func target(_ effect: UninstallRemovalPlan.Effect) throws -> UninstallServiceAccountRecord {
+            switch effect {
+            case .deleteUser(let target) where target == account: return record(.user)
+            case .deleteGroup(let target) where target == account: return record(.group)
+            default: throw UninstallDrainError.invalidRecord
+            }
+        }
+        XCTAssertEqual(try record(missing).inspect(), .absent)
+        XCTAssertEqual(try record(retained).inspect(), .exact)
+        let execution = UninstallRemovalExecution(journal: reopened, verify: {}, requirePermission: {},
+            inspect: { effect, _ in
+                if case .retireDomain = effect { return .absent }
+                return try target(effect).inspect()
+            },
+            perform: { effect, _ in try target(effect).remove(verifyForDeletion: {}) })
+        XCTAssertEqual(try execution.advance(recovered), .advanced(userIndex))
+        XCTAssertEqual(try execution.advance(recovered), .advanced(groupIndex))
+        XCTAssertEqual(deletions, [retained])
+        XCTAssertTrue(records.isEmpty)
+        XCTAssertEqual(try reopened.position(for: recovered), .init(next: groupIndex + 1, hasIntent: false))
+    }
+
+    func testRecordAbsentFromTheRetainedPlanCannotBeDeleted() throws {
+        let record = UninstallServiceAccountRecord(wasPresent: false, readState: { .retained },
+            verifyAbsent: { XCTFail("The record is present") }, verifyRetained: { XCTFail("The plan does not authorize this record") },
+            deleteRetained: { XCTFail("The plan does not authorize deletion") })
+        XCTAssertThrowsError(try record.remove(verifyForDeletion: {})) {
+            XCTAssertEqual($0 as? ServiceAccountProvisioningError, .conflictingRecord)
+        }
+    }
+
+    func testRetryAfterInterruptedUserDeletionWithMissingAuthenticationAuthority() throws {
+        let (fixture, journal, plan) = try fixture()
+        defer { withExtendedLifetime(fixture) {} }
+        try journal.retain(plan, verify: {})
+        let account = try XCTUnwrap(plan.preview.dedicatedAccounts.first)
+        let userEffect = UninstallRemovalPlan.Effect.deleteUser(account)
+        let userIndex = try XCTUnwrap(plan.effects.firstIndex(of: userEffect))
+        for index in 0..<userIndex {
+            try journal.retainIntent(for: plan, at: index, verify: {})
+            try journal.retainCompletion(for: plan, at: index, verify: {})
+        }
+
+        var userPresent = true
+        var authorities = [";DisabledUser;"]
+        // A restart can create the domain again before the first deletion and before its retry.
+        var domainPresent = true
+        func record(resuming: Bool) -> UninstallServiceAccountRecord {
+            .init(wasPresent: true, readState: { userPresent ? .retained : .absent }, verifyAbsent: {}, verifyRetained: {
+                try NativeServiceAccountDirectory.validateAuthenticationAuthority(resumingRemoval: resuming) { authorities }
+            }, deleteRetained: {
+                if !resuming {
+                    // Model the observed state after interruption. The native delete call is opaque.
+                    authorities = []
+                    throw Fault.interrupted
+                }
+                userPresent = false
+            })
+        }
+        func worker(_ journal: UninstallRemovalJournal) -> UninstallRemovalExecution {
+            .init(journal: journal, verify: {}, requirePermission: {}, inspect: { effect, resuming in
+                if effect == .retireDomain(account) { return domainPresent ? .exact : .absent }
+                XCTAssertEqual(effect, userEffect)
+                return try record(resuming: resuming).inspect()
+            }, perform: { effect, resuming in
+                if effect == .retireDomain(account) { domainPresent = false; return }
+                XCTAssertEqual(effect, userEffect)
+                try record(resuming: resuming).remove(verifyForDeletion: {})
+            })
+        }
+
+        XCTAssertThrowsError(try worker(journal).advance(plan)) { XCTAssertEqual($0 as? Fault, .interrupted) }
+        XCTAssertTrue(userPresent)
+        XCTAssertTrue(authorities.isEmpty)
+        XCTAssertFalse(domainPresent)
+        domainPresent = true
+        XCTAssertThrowsError(try record(resuming: false).inspect()) {
+            XCTAssertEqual($0 as? ServiceAccountProvisioningError, .conflictingRecord)
+        }
+
+        let directory = try ProtectedSetupDirectory(anchor: fixture.activity.root.path, relativePath: "Machine",
+            owner: getuid(), createIfMissing: false)
+        let reopened = UninstallRemovalJournal(directory: directory, owner: getuid())
+        let recovered = try XCTUnwrap(reopened.plan())
+        XCTAssertEqual(try reopened.position(for: recovered), .init(next: userIndex, hasIntent: true))
+        XCTAssertEqual(try worker(reopened).advance(recovered), .advanced(userIndex))
+        XCTAssertFalse(userPresent)
+        XCTAssertFalse(domainPresent)
+        XCTAssertEqual(try reopened.position(for: recovered), .init(next: userIndex + 1, hasIntent: false))
     }
 
     func testReceiptQueryRecognizesOnlyExactMatchAndEmptyNoMatch() throws {
@@ -162,7 +370,7 @@ final class UninstallRemovalJournalTests: XCTestCase {
             try journal.retain(plan, verify: {})
             let denied = UninstallRemovalExecution(journal: journal, verify: {},
                 requirePermission: { throw UninstallRemovalPermission.fullDiskAccessDenied },
-                inspect: { _ in .exact }, perform: { _ in XCTFail("Started an effect without permission") })
+                inspect: { _, _ in .exact }, perform: { _, _ in XCTFail("Started an effect without permission") })
             XCTAssertThrowsError(try denied.advance(plan)) {
                 XCTAssertEqual($0 as? UninstallRemovalPermission, .fullDiskAccessDenied)
             }
@@ -181,13 +389,13 @@ final class UninstallRemovalJournalTests: XCTestCase {
                 if removalStarted { throw Fault.interrupted }
                 return oldPlan.preview
             })
-        let offer = try host.offerOwned(observe: { peer })
-        let session = try host.beginOwned(offer.request, offer: offer) {}
+
+        let session = try host.beginOwned(observe: { peer }) {}
         defer { session.close() }
-        XCTAssertThrowsError(try session.commitRemovalOwned(observe: { peer }) { XCTFail("Authorized before quiescence") })
+        XCTAssertThrowsError(try session.commitRemovalOwned(observe: { peer }))
         XCTAssertEqual(try session.poll(), .activityQuiesced)
         XCTAssertEqual(try host.statusOwned(), .activityQuiesced)
-        let plan = try session.commitRemovalOwned(observe: { peer }) {}
+        let plan = try session.commitRemovalOwned(observe: { peer })
         removalStarted = true
         session.close()
         XCTAssertEqual(try host.statusOwned(), .removalCommitted)
@@ -195,7 +403,7 @@ final class UninstallRemovalJournalTests: XCTestCase {
         let recovered = try XCTUnwrap(host.resume())
         defer { recovered.close() }
         XCTAssertEqual(try recovered.poll(), .activityQuiesced)
-        XCTAssertEqual(try recovered.commitRemovalOwned(observe: { peer }) {}, plan)
+        XCTAssertEqual(try recovered.commitRemovalOwned(observe: { peer }), plan)
         XCTAssertThrowsError(try recovered.cancelOwned(observe: { peer }, authorizeRecovery: {}))
         XCTAssertThrowsError(try f.open().acquireAdmission())
     }
@@ -210,8 +418,8 @@ final class UninstallRemovalJournalTests: XCTestCase {
                 try journal.retainCompletion(for: plan, at: index, verify: {})
             }
             let worker = UninstallRemovalExecution(journal: journal, verify: {}, requirePermission: {},
-                inspect: { _ in XCTFail("Inspected after the finalizer boundary"); return .exact },
-                perform: { _ in XCTFail("Executed after the finalizer boundary") })
+                inspect: { _, _ in XCTFail("Inspected after the finalizer boundary"); return .exact },
+                perform: { _, _ in XCTFail("Executed after the finalizer boundary") })
             XCTAssertEqual(try worker.advance(plan), .readyForFinalizer)
             XCTAssertEqual(try journal.position(for: plan), .init(next: handoff, hasIntent: false))
         }
@@ -236,7 +444,7 @@ final class UninstallRemovalJournalTests: XCTestCase {
         let (f, initial, plan) = try fixture()
         let directory = try ProtectedSetupDirectory(anchor: f.activity.root.path, relativePath: "Finalizer", owner: getuid())
         let binding = UninstallFinalizerBinding(attempt: UUID(), planDigest: try plan.digest,
-            protectedRoot: .init(PreparationFileIdentity(device: 1, inode: f.identity.fileID)), daemonPID: 456)
+            protectedRoot: .init(testVolume: 1, fileID: f.identity.fileID), daemonPID: 456)
         try initial.retain(plan, verify: {})
         return (f, initial, plan, .init(directory: directory, owner: getuid()), binding)
     }
@@ -246,6 +454,38 @@ final class UninstallRemovalJournalTests: XCTestCase {
         for index in 0..<boundary {
             try initial.retainIntent(for: plan, at: index, verify: {})
             try initial.retainCompletion(for: plan, at: index, verify: {})
+        }
+    }
+
+    func testFinalizerBindingNamesTheVolumeAndRefusesADeviceNumber() throws {
+        let binding = UninstallFinalizerBinding(attempt: UUID(), planDigest: Data(repeating: 1, count: 32),
+            protectedRoot: .init(testVolume: 7, fileID: 20), daemonPID: 456)
+        let limits = try CBORLimits(maxBytes: 128, maxDepth: 1, maxItems: 13)
+        guard case .map(var fields) = try DeterministicCBOR.decode(binding.bytes, limits: limits) else {
+            return XCTFail("Expected a versioned map")
+        }
+        XCTAssertEqual(fields[3], .bytes(binding.protectedRoot.volumeBytes))
+        XCTAssertEqual(try UninstallFinalizerBinding.decode(binding.bytes), binding)
+        fields[3] = .unsigned(1)
+        for version in [UInt64(1), 2] {
+            fields[0] = .unsigned(version)
+            XCTAssertThrowsError(try UninstallFinalizerBinding.decode(DeterministicCBOR.encode(.map(fields), limits: limits)))
+        }
+    }
+
+    func testPlanRefusesADeviceNumberInTheReviewedScope() throws {
+        let (nativeFixture, _, plan) = try fixture(shortcut: .init(testVolume: 1, fileID: 21))
+        try withExtendedLifetime(nativeFixture) {
+            let encoded = try UninstallDrainRecord.previewBytes(plan.preview)
+            XCTAssertEqual(try JSONDecoder().decode(UninstallPreview.self, from: encoded), plan.preview)
+            for name in ["bundleIdentity", "applicationEntryIdentity"] {
+                var values = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+                XCTAssertNotNil(values[name])
+                values[name] = ["device": 1, "inode": 21]
+                XCTAssertThrowsError(try JSONDecoder().decode(UninstallPreview.self, from: JSONSerialization.data(withJSONObject: values))) {
+                    XCTAssertEqual($0 as? UninstallPreviewError, .unsupportedScope)
+                }
+            }
         }
     }
 
@@ -439,6 +679,13 @@ final class UninstallRemovalJournalTests: XCTestCase {
         return try JSONDecoder().decode(RetainedSetupProcessIdentity.self, from: data)
     }
 
+    private func storedIdentity(_ file: stat, in directory: URL) throws -> UninstallPreview.FileIdentity {
+        let parent = open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard parent >= 0 else { throw JournalLeaseError.system(errno) }
+        defer { close(parent) }
+        return try .read(file, parent: parent)
+    }
+
     private func withShortcut(present: Bool = true,
                               _ use: (UninstallShortcutRetirement, UninstallRemovalPlan, URL, URL) throws -> Void) throws {
         let parent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -450,7 +697,7 @@ final class UninstallRemovalJournalTests: XCTestCase {
             guard symlink(MachineBootstrap.bundlePath, original.path) == 0 else { throw JournalLeaseError.system(errno) }
             var value = stat()
             guard lstat(original.path, &value) == 0 else { throw JournalLeaseError.system(errno) }
-            shortcut = .init(.init(device: UInt32(bitPattern: value.st_dev), inode: value.st_ino))
+            shortcut = try storedIdentity(value, in: parent)
         }
         let (nativeFixture, _, plan) = try fixture(shortcut: shortcut)
         try withExtendedLifetime(nativeFixture) {
@@ -509,6 +756,40 @@ final class UninstallRemovalJournalTests: XCTestCase {
             XCTAssertTrue(retired)
             XCTAssertEqual(try journal.phase(plan, binding: binding), .complete)
             XCTAssertThrowsError(try execution.complete(result))
+        }
+    }
+
+    func testFinalizerLogsTheStepAndTheErrorThatStoppedIt() throws {
+        let (f, initial, plan, journal, binding) = try finalizer()
+        try withExtendedLifetime(f) {
+            try finishAccountSteps(initial, plan)
+            try journal.prepare(plan, binding: binding, source: initial, verify: {})
+            try journal.advance(to: .mayHaveBeenDelivered, plan: plan, binding: binding, verify: {})
+            let start = ContinuousClock.now
+            var jobs: () throws -> Void = {}
+            var retire: () throws -> Void = {}
+            var log: [String] = []
+            func finish() throws {
+                try UninstallFinalizerEntry.reportingFailure(to: { log.append($0) }) { enter in
+                    try UninstallFinalizerExecution(journal: journal, plan: plan, binding: binding,
+                        session: .init(pid: 500, processGroup: 500, session: 500), started: start, now: { start },
+                        verifyOwnership: {}, verifyJobsAbsent: { enter(.checkJobs); try jobs() },
+                        inspectRetirement: { .exact }, retire: { try retire() }, enter: enter)
+                        .complete(.init(attempt: binding.attempt, registration: .notRegistered))
+                }
+            }
+            jobs = {
+                try UninstallFinalizerJobAbsence.requireAbsent(sealedLabels: [], system: {
+                    .init(exitCode: 0, output: Data("unreadable list".utf8), errorOutput: Data())
+                }, directoryEntries: { [] })
+            }
+            XCTAssertThrowsError(try finish()) { XCTAssertEqual($0 as? RuntimeActivationError, .unavailable) }
+            XCTAssertEqual(log, ["uninstall_finalizer_failed step=check_jobs error_type=RuntimeActivationError error_case=unavailable"])
+
+            jobs = {}
+            retire = { throw UninstallFinalizerExecution.Failure.retirementUnverified }
+            XCTAssertThrowsError(try finish())
+            XCTAssertEqual(log.last, "uninstall_finalizer_failed step=move_files error_type=Failure error_case=retirement_unverified")
         }
     }
 
@@ -575,7 +856,7 @@ final class UninstallRemovalJournalTests: XCTestCase {
             let before = try Data(contentsOf: executable)
             var info = stat()
             guard lstat(tree.path, &info) == 0 else { throw JournalLeaseError.system(errno) }
-            let identity = UninstallPreview.FileIdentity(.init(device: UInt32(bitPattern: info.st_dev), inode: info.st_ino))
+            let identity = try storedIdentity(info, in: tree.deletingLastPathComponent())
             let retirement = UninstallFinalizerRetirement(source: source, sourceName: "Remozio.app", quarantine: destination,
                 quarantineName: "Remozio.retired", identity: identity, owner: getuid())
             let input = Pipe(), output = Pipe()
@@ -600,7 +881,14 @@ final class UninstallRemovalJournalTests: XCTestCase {
             }
             try requireByte(1)
             XCTAssertEqual(try retirement.inspect(), .exact)
-            try retirement.retire(verifying: {})
+            var beforeMoveCount = 0
+            try retirement.retire(beforeMove: {
+                beforeMoveCount += 1
+                XCTAssertTrue(FileManager.default.fileExists(atPath: executable.path))
+            }, verifying: {
+                XCTAssertTrue(FileManager.default.fileExists(atPath: executable.path))
+            })
+            XCTAssertEqual(beforeMoveCount, 1)
             XCTAssertEqual(try retirement.inspect(), .retired)
             XCTAssertFalse(FileManager.default.fileExists(atPath: tree.path))
             let moved = URL(fileURLWithPath: destination.path).appendingPathComponent("Remozio.retired/observer")

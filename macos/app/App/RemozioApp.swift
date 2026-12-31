@@ -8,417 +8,265 @@ struct RemozioApp: App {
     @State private var presence = PresenceControls()
     @State private var login = MacLoginItemControls()
     @State private var setup = MacSetupServiceControls()
-    @AppStorage("showMenuBarExtra") private var showMenuBarExtra = true
+    @State private var uninstall = UninstallFlow()
+    @State private var sheets = MainWindowSheets(Self.previewsAccountSetup ? .setup : nil)
+    @AppStorage(PortableAppPreferences.menuBarKey) private var showMenuBarExtra = true
 
-    var body: some Scene {
-        Window("Remozio", id: "main") {
-            SetupOverview(presence: presence, setup: setup, recovery: applicationDelegate.recovery)
-                .task { presence.start() }
-        }
-        .defaultSize(width: 600, height: 440)
-        .windowResizability(.contentMinSize)
+    init() { Look.registerFont() }
 
-        MenuBarExtra("Remozio", systemImage: "hand.raised", isInserted: $showMenuBarExtra) {
-            RemozioMenu(presence: presence)
-                .task { presence.start() }
-        }
-
-        Settings {
-            Form {
-                Section {
-                    Toggle("Show Remozio in the menu bar", isOn: $showMenuBarExtra)
-                    Text("You can always open Remozio from the Dock or Applications.")
-                        .foregroundStyle(.secondary)
-                }
-                LoginItemSettingsSection(controls: login)
-                PresenceSettingsSection(controls: presence)
-                CommandCallerSettingsForm()
-                AuditUpgradeSettingsSection()
-                GatewaySettingsSection()
-                UninstallSettingsSection()
-            }
-            .formStyle(.grouped)
-            .frame(minWidth: 440, idealWidth: 500, minHeight: 240)
-        }
-    }
-}
-
-private struct UninstallSettingsSection: View {
-    @State private var showingUninstall = false
-
-    var body: some View {
-        Section("Uninstall") {
-            Button("Uninstall Remozio…") { showingUninstall = true }
-        }
-        .sheet(isPresented: $showingUninstall) { UninstallSheet() }
-    }
-}
-
-@MainActor
-final class RemozioApplicationDelegate: NSObject, NSApplicationDelegate {
-    let recovery = MacSetupRecoveryControls()
-    private var terminating = false
-
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !terminating else { return .terminateLater }
-        terminating = true
-        Task {
-            await recovery.close()
-            sender.reply(toApplicationShouldTerminate: true)
-        }
-        return .terminateLater
-    }
-}
-
-private struct CommandCallerSettingsForm: View {
-    private typealias Field = CommandFrontendCallerSettings.Field
-
-    @State private var installationDefaults: CommandFrontendCallerSettings?
-    @State private var saved: [String: Any] = [:]
-    @State private var edits: [Field: String] = [:]
-    @State private var problem: CommandFrontendCallerSettingsError?
-    @FocusState private var focused: Field?
-
-    var body: some View {
-        Section("Command caller") {
-            Group {
-                let mode = binding(.ioMode)
-                Picker(LocalizedStringKey(Field.ioMode.title), selection: mode) {
-                    if !["pty", "pipes"].contains(mode.wrappedValue) {
-                        Text("Choose a value").tag(mode.wrappedValue)
-                    }
-                    Text("Terminal (PTY)").tag("pty")
-                    Text("Pipes").tag("pipes")
-                }
-                .focused($focused, equals: .ioMode)
-                let disconnect = binding(.disconnectBehavior)
-                Picker(LocalizedStringKey(Field.disconnectBehavior.title), selection: disconnect) {
-                    if !["terminate", "continue"].contains(disconnect.wrappedValue) {
-                        Text("Choose a value").tag(disconnect.wrappedValue)
-                    }
-                    Text("Terminate the command").tag("terminate")
-                    Text("Let the command continue").tag("continue")
-                }
-                .focused($focused, equals: .disconnectBehavior)
-                ForEach(Array(Field.allCases.dropFirst(2)), id: \.self) { field in
-                    TextField(LocalizedStringKey(field.title), text: binding(field))
-                        .focused($focused, equals: field)
-                }
-            }
-            .disabled(installationDefaults == nil)
-            Text("These settings apply to new CLI invocations. They do not limit command runtime or change approval expiry.")
-                .foregroundStyle(.secondary)
-            if installationDefaults == nil {
-                Text("Command caller defaults are unavailable. Set up Remozio to apply changes.")
-                    .foregroundStyle(.secondary)
-            } else if let problem {
-                Label(problem.message, systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.red)
-            }
-            HStack {
-                Button("Apply", action: apply)
-                    .disabled(installationDefaults == nil || edits.isEmpty)
-                Button("Cancel", action: reload)
-                    .disabled(edits.isEmpty)
-                Spacer()
-                Button("Reset Command Caller Settings", action: reset)
-                    .disabled(!Field.allCases.contains { saved[$0.rawValue] != nil })
-            }
-        }
-        .onAppear(perform: reload)
-        .onDisappear { edits.removeAll() }
-    }
-
-    private func binding(_ field: Field) -> Binding<String> {
-        Binding {
-            if let edit = edits[field] { return edit }
-            if let raw = saved[field.rawValue] { return raw as? String ?? "" }
-            return installationDefaults?.text(for: field) ?? ""
-        } set: { value in
-            edits[field] = value
-            problem = nil
-        }
-    }
-
-    private func reload() {
-        edits.removeAll()
-        focused = nil
-        problem = nil
-        if let domain = Bundle.main.bundleIdentifier {
-            saved = UserDefaults.standard.persistentDomain(forName: domain) ?? [:]
-        }
-        installationDefaults = try? CommandFrontendCallerSettings.loadInstallationDefaults()
-        guard let installationDefaults else { return }
-        do {
-            _ = try installationDefaults.applying([:], to: saved)
-        } catch {
-            problem = error as? CommandFrontendCallerSettingsError ?? .invalidPreferences
-        }
-    }
-
-    private func apply() {
-        guard let domain = Bundle.main.bundleIdentifier else { return }
-        let defaults = UserDefaults.standard
-        installationDefaults = try? CommandFrontendCallerSettings.loadInstallationDefaults()
-        guard let installationDefaults else { return }
-        do {
-            let current = defaults.persistentDomain(forName: domain) ?? [:]
-            let validated = try installationDefaults.applying(edits, to: current)
-            defaults.setPersistentDomain(validated, forName: domain)
-            reload()
-        } catch {
-            let failure = error as? CommandFrontendCallerSettingsError ?? .invalidPreferences
-            problem = failure
-            focused = failure.field
-        }
-    }
-
-    private func reset() {
-        guard let domain = Bundle.main.bundleIdentifier else { return }
-        let defaults = UserDefaults.standard
-        let current = defaults.persistentDomain(forName: domain) ?? [:]
-        defaults.setPersistentDomain(CommandFrontendCallerSettings.resettingOverrides(in: current), forName: domain)
-        reload()
-    }
-}
-
-private struct SetupOverview: View {
-    @Environment(\.scenePhase) private var scenePhase
-    let presence: PresenceControls
-    let setup: MacSetupServiceControls
-    @State private var showingSetupPreview = false
-    @State private var showingPairing = false
-    @State private var rePairControls = MacPairingControls()
-    @State private var showingPairedPhones = false
-    @State private var gatewayRevocationStatus: GatewayRevocationStatus?
-    @State private var gatewayStatusUnavailable = false
-    let recovery: MacSetupRecoveryControls
-    @State private var showingAuditUpgrade = false
-    @State private var showingSetupRecovery = false
-    @State private var showingUninstall = false
-    @State private var showingAccountSetup = {
+    private static var previewsAccountSetup: Bool {
         #if DEBUG
         CommandLine.arguments.contains("--preview-account-setup")
         #else
         false
         #endif
-    }()
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Remozio").font(.largeTitle).accessibilityAddTraits(.isHeader)
-                    Text("Approvals from your Macs, on your Android devices.")
-                        .font(.title3).foregroundStyle(.secondary)
-                }
-                GroupBox {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Label(presence.status != nil ? "This Mac’s authority is connected" : presence.configured ? "This Mac’s authority is unavailable" : "This Mac is not configured", systemImage: "macbook.and.iphone")
-                            .font(.headline)
-                        Divider()
-                        SetupServiceSection(controls: setup)
-                        if presence.status != nil {
-                            if let gatewayRevocationStatus {
-                                GatewayRevocationWarning(status: gatewayRevocationStatus)
-                            }
-                            if gatewayStatusUnavailable {
-                                Text("Gateway delivery status unavailable.").foregroundStyle(.secondary)
-                            }
-                        }
-                        if setup.state == .enabled {
-                            Button("Set up command approvals…") { showingAccountSetup = true }
-                            Button("Audit history setup…") { showingAuditUpgrade = true }
-                            Button("Setup recovery…") { showingSetupRecovery = true }
-                            Button("Prepare to uninstall…") { showingUninstall = true }
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12)
-                }
-                HStack(spacing: 12) {
-                    Button("Pair a phone…") { showingPairing = true }
-                    Button("Paired phones…") { showingPairedPhones = true }
-                    Button("Import setup file…") { showingSetupPreview = true }
-                }
-                HStack {
-                    SettingsLink()
-                    Spacer()
-                    Text("Development build").font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            .padding(28)
-            .frame(maxWidth: 720)
-            .frame(maxWidth: .infinity, alignment: .topLeading)
-        }
-        .frame(minWidth: 440, minHeight: 340)
-        .onChange(of: presence.status?.binding) {
-            gatewayRevocationStatus = nil
-            gatewayStatusUnavailable = false
-        }
-        .task(id: gatewayStatusBinding) {
-            guard let binding = gatewayStatusBinding else { return }
-            while !Task.isCancelled {
-                do {
-                    let status = try await readGatewayStatus(binding)
-                    guard !Task.isCancelled, gatewayStatusBinding == binding else { return }
-                    gatewayRevocationStatus = status
-                    gatewayStatusUnavailable = false
-                } catch {
-                    guard !Task.isCancelled, gatewayStatusBinding == binding else { return }
-                    gatewayStatusUnavailable = true
-                }
-                do { try await Task.sleep(for: .seconds(10)) } catch { return }
-            }
-        }
-        .sheet(isPresented: $showingPairing) { PairingSheet() }
-        .sheet(isPresented: $showingPairedPhones) { PairedPhonesSheet(rePairControls: rePairControls) }
-        .sheet(isPresented: $showingSetupPreview) {
-            SetupFilePreview(setup: setup, accountPreparation: { AnyView(AccountSetupSheet(importingSetupFile: true)) })
-        }
-        .sheet(isPresented: $showingAccountSetup) { OrdinarySetupSheet { AccountSetupSheet() } }
-        .sheet(isPresented: $showingAuditUpgrade) { AuditUpgradeSheet() }
-        .sheet(isPresented: $showingSetupRecovery) { SetupRecoverySheet(controls: recovery) }
-        .sheet(isPresented: $showingUninstall) { UninstallSheet() }
     }
 
-    private var gatewayStatusBinding: AuthorityPresenceBinding? {
-        guard scenePhase == .active, !showingPairing, !showingPairedPhones else { return nil }
+    private var menuBarVisibility: Binding<Bool> {
+        Binding(get: { applicationDelegate.allowsPreferenceWrites && showMenuBarExtra }, set: { visible in
+            // SwiftUI can update the binding while removing the menu bar scene.
+            guard applicationDelegate.allowsPreferenceWrites else { return }
+            showMenuBarExtra = visible
+        })
+    }
+
+    var body: some Scene {
+        Window("Remozio", id: "main") {
+            MainWindow(presence: presence, setup: setup, uninstall: uninstall, sheets: sheets,
+                terminateAfterUninstall: applicationDelegate.terminateAfterUninstall)
+                .task { presence.start() }
+                .windowFullScreenBehavior(.disabled)
+        }
+        .windowResizability(.contentSize)
+        .commands { MainWindowCommands(presence: presence, setup: setup, uninstall: uninstall, sheets: sheets) }
+
+        MenuBarExtra(isInserted: menuBarVisibility) {
+            RemozioMenu(display: presence.display, setMode: presence.setMode, cancel: presence.cancel)
+                .task { presence.start() }
+        } label: {
+            Image(nsImage: Look.menuBarImage(available: presence.display.available))
+        }
+
+        Settings {
+            Form {
+                GeneralSettingsSection(showsMenuBarItem: menuBarVisibility, login: login.display,
+                    setLogin: login.setEnabled, openLoginItems: {
+                        login.openSettings()
+                        PermissionGuide.shared.show(.background) {
+                            login.refresh()
+                            return login.state == .enabled
+                        }
+                    })
+                    .task { login.refresh() }
+                    .onAppActivation { login.refresh() }
+                PresenceSettingsSection(display: presence.display, setMode: presence.setMode)
+                    .task { presence.start() }
+                AllowedUsersSettingsSection()
+                PushRelaySettingsSection()
+                UninstallSettingsSection(flow: uninstall, terminate: applicationDelegate.terminateAfterUninstall)
+            }
+            .settingsWindow()
+        }
+        .windowResizability(.contentSize)
+    }
+}
+
+@MainActor
+final class RemozioApplicationDelegate: NSObject, NSApplicationDelegate {
+    private(set) var allowsPreferenceWrites = true
+
+    func terminateAfterUninstall(preferencesDomain: String?) {
+        allowsPreferenceWrites = false
+        if let preferencesDomain {
+            UserDefaults.standard.removePersistentDomain(forName: preferencesDomain)
+        }
+        NSApp.terminate(nil)
+    }
+
+    /// By default, an app with one main window quits when that window closes. The menu bar entry must stay.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+}
+
+private struct MainWindowCommands: Commands {
+    @Environment(\.openWindow) private var openWindow
+    let presence: PresenceControls
+    let setup: MacSetupServiceControls
+    let uninstall: UninstallFlow
+    let sheets: MainWindowSheets
+
+    var body: some Commands {
+        CommandMenu("Phones") { items(.phones) }
+        CommandMenu("Setup") { items(.setup) }
+    }
+
+    private func items(_ group: MainWindowMenuItems.Group) -> some View {
+        MainWindowMenuItems(sheets: sheets, connected: presence.status != nil, setupEnabled: setup.state == .enabled && uninstall.allowsSetup,
+            importEnabled: uninstall.allowsSetup, groups: [group], beforeOpening: { openWindow(id: "main") })
+    }
+}
+
+private struct MainWindow: View {
+    @Environment(\.scenePhase) private var scenePhase
+    let presence: PresenceControls
+    let setup: MacSetupServiceControls
+    let uninstall: UninstallFlow
+    @Bindable var sheets: MainWindowSheets
+    let terminateAfterUninstall: @MainActor (String?) -> Void
+    @State private var rePairControls = MacPairingControls()
+    @State private var setupChecked = false
+    @State private var services = MacServiceControls()
+    @State private var savedSetup = MacOrdinarySetupControls()
+    @State private var phones: PairedPhoneSnapshot?
+    @State private var phonesUnavailable = false
+
+    var body: some View {
+        MainWindowContent(state: state, notificationsMayBeLate: presence.status != nil && lateNotifications, onAction: perform)
+            .toolbar {
+                Menu("More", systemImage: "ellipsis") {
+                    MainWindowMenuItems(sheets: sheets, connected: presence.status != nil,
+                        setupEnabled: setup.state == .enabled && uninstall.allowsSetup, importEnabled: uninstall.allowsSetup)
+                    Divider()
+                    SettingsLink()
+                }
+                .menuIndicator(.hidden)
+            }
+            .task { await refreshSetup() }
+            .onAppActivation { Task { await refreshSetup() } }
+            .task(id: setup.state) {
+                // System Settings can stay next to this window, so the app may not become active after the approval.
+                while setup.state == .requiresApproval {
+                    do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                    await setup.refreshAfterApproval()
+                }
+            }
+            .onChange(of: presence.status?.binding) {
+                phones = nil
+                phonesUnavailable = false
+            }
+            .task(id: phonesBinding) {
+                guard let binding = phonesBinding else { return }
+                while !Task.isCancelled {
+                    do {
+                        let current = try await readPhones(binding)
+                        guard !Task.isCancelled, phonesBinding == binding else { return }
+                        phones = current
+                        phonesUnavailable = false
+                    } catch {
+                        guard !Task.isCancelled, phonesBinding == binding else { return }
+                        phones = nil
+                        phonesUnavailable = true
+                    }
+                    do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                }
+            }
+            .task(id: servicesReading) {
+                guard let reading = servicesReading else { return }
+                while !Task.isCancelled {
+                    await services.refresh(authorityAnswers: reading.authorityAnswers)
+                    let settled = reading.authorityAnswers && services.problem == nil
+                    do { try await Task.sleep(for: .seconds(settled ? 30 : 5)) } catch { return }
+                }
+            }
+            .onChange(of: sheets.current) { closed, _ in
+                // Setup or import may have finished the setup, so what the window read before does not count any more.
+                if closed != nil { savedSetup = .init() }
+            }
+            .task(id: readsSavedSetup) {
+                guard readsSavedSetup else { return }
+                await savedSetup.watchUnfinishedSetup()
+            }
+            .task(id: checksUninstall) {
+                guard checksUninstall else { return }
+                await uninstall.unfinished.watch()
+            }
+            .modifier(UninstallPresentation(flow: uninstall, host: .mainWindow, terminate: terminateAfterUninstall))
+            .sheet(item: $sheets.current) { sheet in
+                Group {
+                    switch sheet {
+                    case .pairing: PairingSheet()
+                    case .pairedPhones: PairedPhonesSheet(rePairControls: rePairControls)
+                    case .setup: OrdinarySetupSheet { AccountSetupSheet() }
+                    case .importSetup:
+                        SetupFilePreview(setup: setup, accountPreparation: { AnyView(AccountSetupSheet(importingSetupFile: true)) })
+                    }
+                }
+                .keepsSheetOnScreen()
+            }
+    }
+
+    private var state: MainWindowState {
+        .init(service: setupChecked ? setup.state : nil, operation: setup.operation, notice: setup.notice,
+            configured: presence.checked ? presence.configured : nil, unfinishedSetup: savedSetup.hasUnfinishedSetup,
+            unfinishedUninstall: uninstall.unfinished.found, problem: services.problem,
+            destination: presence.status?.routing.destination,
+            phones: phones.map { .init($0) }, phonesUnavailable: phonesUnavailable)
+    }
+
+    private var lateNotifications: Bool {
+        guard let phones else { return false }
+        return !phones.phones.isEmpty && phones.gatewayRevocationStatus.health != .clear
+    }
+
+    private func perform(_ action: MainWindowState.Action) {
+        switch action {
+        case .setUp:
+            Task {
+                if setup.state != .enabled { await setup.enable() }
+                if setup.state == .enabled { sheets.open(.setup) }
+            }
+        case .openSystemSettings:
+            setup.openSettings()
+            PermissionGuide.shared.show(.background) { setup.state == .enabled && services.problem != .turnedOff }
+        case .tryAgain: Task { await refreshSetup() }
+        case .finishSetup, .checkSetup: sheets.open(.setup)
+        case .finishUninstall: uninstall.open(from: .mainWindow)
+        case .startServices: Task { await services.start() }
+        case .pairPhone: sheets.open(.pairing)
+        case .showPhones: sheets.open(.pairedPhones)
+        }
+    }
+
+    private func refreshSetup() async {
+        await setup.refresh()
+        setupChecked = true
+    }
+
+    /// A sheet can use the same connection, so the window does not read while one is open.
+    private var phonesBinding: AuthorityPresenceBinding? {
+        guard scenePhase == .active, sheets.current == nil else { return nil }
         return presence.status?.binding
     }
 
-    private func readGatewayStatus(_ binding: AuthorityPresenceBinding) async throws -> GatewayRevocationStatus {
+    /// A running approval service proves that the setup finished.
+    private var readsSavedSetup: Bool {
+        scenePhase == .active && sheets.current == nil && !uninstall.showing && !uninstall.unfinished.found
+            && setup.state == .enabled && presence.checked && presence.status == nil
+    }
+
+    /// During an uninstall the setup service refuses to report the setup. Only then can there be an unfinished one,
+    /// so a Mac without one never pays for this check.
+    /// An unfinished one is read again, because the setup service can give it up and let Remozio work again.
+    private var checksUninstall: Bool {
+        if uninstall.unfinished.found { return scenePhase == .active && sheets.current == nil && !uninstall.showing && setup.state == .enabled }
+        return readsSavedSetup && savedSetup.notice == .unavailable
+    }
+
+    private struct ServicesReading: Equatable { let authorityAnswers: Bool }
+
+    /// Only a completed setup has services to report, and only the setup service can report them.
+    private var servicesReading: ServicesReading? {
+        guard scenePhase == .active, sheets.current == nil, setup.state == .enabled, presence.checked, presence.configured else { return nil }
+        return .init(authorityAnswers: presence.status != nil)
+    }
+
+    private func readPhones(_ binding: AuthorityPresenceBinding) async throws -> PairedPhoneSnapshot {
         let channel = try AuthorityPairingChannel.forCurrentAccount()
         defer { channel.abort() }
         let context = try await channel.start()
         guard context.macID == binding.macID, context.accountID == binding.accountID else {
             throw AuthorityPairingChannelError.wrongAccount
         }
-        return try await channel.gatewayRevocationStatus()
-    }
-}
-
-private struct RemozioMenu: View {
-    @Environment(\.openWindow) private var openWindow
-    let presence: PresenceControls
-
-    var body: some View {
-        Text(presence.headline)
-        if presence.status != nil {
-            Button("Automatic") { Task { await presence.setMode(.automatic) } }
-                .disabled(presence.changing)
-            Button("Present") { Task { await presence.setMode(.present) } }
-                .disabled(presence.changing)
-            Button("Away") { Task { await presence.setMode(.away) } }
-                .disabled(presence.changing)
-        }
-        if let notice = presence.notice { Text(notice) }
-        Divider()
-        Button("Open Remozio") {
-            openWindow(id: "main")
-            NSApplication.shared.activate()
-        }
-        SettingsLink()
-        Divider()
-        Button("Quit Remozio") { NSApplication.shared.terminate(nil) }
-            .keyboardShortcut("q")
-    }
-}
-
-private struct LoginItemSettingsSection: View {
-    @Environment(\.scenePhase) private var scenePhase
-    let controls: MacLoginItemControls
-    var body: some View {
-        Section("Start at login") {
-            Toggle("Open Remozio at login", isOn: Binding(
-                get: { controls.state.registered },
-                set: { enabled in Task { await controls.setEnabled(enabled) } }))
-                .disabled(controls.changing)
-            statusText.foregroundStyle(.secondary)
-            if controls.changing { ProgressView("Updating login setting…") }
-            if controls.state == .requiresApproval {
-                Button("Open Login Items settings") { controls.openSettings() }
-                    .disabled(controls.changing)
-            }
-            if controls.notice != nil {
-                Label("Could not change the login setting. Review its current status and try again.", systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.red)
-            }
-            Button("Refresh login status") { controls.refresh() }
-                .disabled(controls.changing)
-        }
-        .task { controls.refresh() }
-        .onChange(of: scenePhase) { _, next in
-            if next == .active { controls.refresh() }
-        }
-    }
-    private var statusText: Text {
-        switch controls.state {
-        case .notRegistered: Text("Remozio will not open automatically at login.")
-        case .enabled: Text("macOS allows Remozio to open at login.")
-        case .requiresApproval: Text("Waiting for your approval in Login Items settings.")
-        case .notFound: Text("macOS could not find the login item.")
-        case .unknown: Text("Login status is unavailable. Refresh to try again.")
-        }
-    }
-}
-
-private struct SetupServiceSection: View {
-    @Environment(\.scenePhase) private var scenePhase
-    let controls: MacSetupServiceControls
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Mac setup service").font(.headline)
-            statusText.foregroundStyle(.secondary)
-            if let operation = controls.operation {
-                switch operation {
-                case .inspecting: ProgressView("Checking setup service…")
-                case .registering: ProgressView("Enabling setup service…")
-                }
-            }
-            HStack {
-                if controls.state == .notRegistered {
-                    Button("Enable setup service") { Task { await controls.enable() } }
-                        .buttonStyle(.borderedProminent)
-                }
-                if controls.state == .requiresApproval {
-                    Button("Approve in System Settings…") { controls.openSettings() }
-                        .buttonStyle(.borderedProminent)
-                }
-                Button("Refresh setup status") { Task { await controls.refresh() } }
-            }
-            .disabled(controls.operation != nil)
-            if let notice = controls.notice {
-                switch notice {
-                case .inspectionFailed:
-                    Label("Could not check the setup service. Refresh to try again.", systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.red)
-                case .registrationFailed:
-                    Label("Could not finish enabling the setup service. Review its current status before trying again.", systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.red)
-                }
-            }
-        }
-        .task { await controls.refresh() }
-        .onChange(of: scenePhase) { _, next in
-            if next == .active { Task { await controls.refresh() } }
-        }
-    }
-    private var statusText: Text {
-        switch controls.state {
-        case .requiresInstallation:
-            Text("Install Remozio with its package, then open the installed app.")
-        case .notRegistered:
-            Text("Enable the setup service to continue setting up this Mac. macOS requires administrator approval.")
-        case .requiresApproval:
-            Text("Approve Remozio in Login Items & Extensions, then return here.")
-        case .enabled:
-            Text("macOS allows the setup service to run. Prepare command approvals for this account.")
-        case .notFound:
-            Text("macOS could not find the setup service. Reinstall Remozio with its package.")
-        case .unavailable:
-            Text("The setup service status is unavailable. Refresh to try again.")
-        }
+        return try await channel.pairedPhonesForManagement()
     }
 }
 
@@ -428,29 +276,33 @@ private struct AccountSetupSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var controls = MacAccountSetupControls()
     @State private var fileCustodyAccepted = false
-    @State private var targets = "0"
+    @State private var users = [MacTargetUser.root]
+    @State private var targets: Set<UInt32> = [0]
     @State private var accepted = false
     @State private var work: Task<Void, Never>?
     private var request: AccountEnrollmentRequest? {
         if let progress = controls.progress {
             return try? .init(allowedTargetUIDs: progress.allowedTargetUIDs, independentPolicyDisclosureAccepted: true)
         }
-        guard let values = SetupTargetUIDs.parse(targets) else { return nil }
-        return try? .init(allowedTargetUIDs: values, independentPolicyDisclosureAccepted: accepted)
+        guard !targets.isEmpty else { return nil }
+        return try? .init(allowedTargetUIDs: targets, independentPolicyDisclosureAccepted: accepted)
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    Text("Set up command approvals").font(.title2).accessibilityAddTraits(.isHeader)
-                    Text("Remozio uses its own command policy. It does not inherit sudoers restrictions.")
-                    Text("A paired phone can approve commands for this Mac account as the target users selected below.")
+                    Text("Set up command approvals").sheetTitle()
+                    Text("The limits in your sudoers file do not apply to commands that you approve with Remozio.")
+                    Text("A paired phone can approve commands from this Mac account. They run as the users below.")
                         .foregroundStyle(.secondary)
                     if let progress = controls.progress {
                         VStack(alignment: .leading, spacing: 12) {
-                            Text("Saved target UIDs").font(.headline)
-                            Text(verbatim: progress.allowedTargetUIDs.sorted().map(String.init).joined(separator: ", "))
-                                .textSelection(.enabled)
+                            // This is the choice from setup. Later, only Settings shows and changes the list.
+                            if controls.activation?.jobsRegistered != true {
+                                Text("Commands may run as").font(.headline)
+                                Text(verbatim: TargetUserPicker.names(progress.allowedTargetUIDs, among: users))
+                                    .textSelection(.enabled)
+                            }
                             Label("Command permissions saved", systemImage: "checkmark.circle")
                             Label(progress.keyPrepared ? "Authority key prepared" : "Authority key pending",
                                   systemImage: progress.keyPrepared ? "checkmark.circle" : "circle")
@@ -466,10 +318,10 @@ private struct AccountSetupSheet: View {
                                 Label(controls.runtime?.configurationPublished == true ? "Runtime files prepared" : "Runtime files pending",
                                       systemImage: controls.runtime?.configurationPublished == true ? "checkmark.circle" : "circle")
                                 if controls.runtime?.configurationPublished != true {
-                                    Text("The transport TLS key will use a private file. Remozio keeps the authority key in hardware. File access can expose the transport key.")
-                                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                                    Toggle("I accept private file storage for the transport TLS key", isOn: $fileCustodyAccepted)
+                                    Toggle("Keep this Mac’s connection key in a private file", isOn: $fileCustodyAccepted)
                                         .fixedSize(horizontal: false, vertical: true).disabled(controls.working || !controls.loaded)
+                                    Text("Anyone who can read the file can use this key. The key that signs requests stays in hardware.")
+                                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                                 }
                             }
                             if importingSetupFile {
@@ -488,10 +340,8 @@ private struct AccountSetupSheet: View {
                             }
                         }
                     } else {
-                        TextField("Allowed target UIDs", text: $targets).disabled(controls.working || !controls.loaded)
-                        Text("0 is root. Separate multiple UIDs with commas.")
-                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        Toggle("I accept the separate Remozio command policy for these target users", isOn: $accepted)
+                        TargetUserPicker(users: users, selection: $targets).disabled(controls.working || !controls.loaded)
+                        Toggle("Let a paired phone approve commands that run as these users", isOn: $accepted)
                             .fixedSize(horizontal: false, vertical: true).disabled(controls.working || !controls.loaded)
                     }
                     if controls.working { ProgressView("Preparing account setup…").controlSize(.small) }
@@ -502,7 +352,7 @@ private struct AccountSetupSheet: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxHeight: 620)
+            .frame(maxHeight: SheetPlacement.scrollHeight(620))
             HStack {
                 Button("Refresh") { run { await controls.refresh() } }.disabled(controls.working)
                 Spacer()
@@ -535,7 +385,9 @@ private struct AccountSetupSheet: View {
             }
         }
         .padding(24).frame(width: 540)
+        .fixedSize(horizontal: false, vertical: true)
         .task { await controls.refresh() }
+        .task { users = await MacTargetUser.current() }
         .onDisappear { work?.cancel() }
     }
     private func run(_ operation: @escaping @MainActor () async -> Void) {

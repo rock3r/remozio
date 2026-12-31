@@ -38,7 +38,8 @@ private final class NativePairingIngress: TransportPairingIngress, @unchecked Se
     init(identity: SecIdentity, invitation: PairingInvitation, configuration: TransportPairingControlConfiguration,
          event: @escaping @Sendable (DirectListenerEvent) -> Void,
          handler: @escaping @Sendable (any TransportPairingPeer) async throws -> Void) throws {
-        listener = try .init(identity: identity, invitation: invitation, maximumConnections: configuration.maximumCandidates,
+        listener = try .init(identity: identity, invitation: invitation,
+            maximumConnections: PairingSetupListener.connectionLimit(candidates: configuration.maximumCandidates),
             handshakeTimeoutMilliseconds: configuration.timeoutMilliseconds,
             setupTimeoutMilliseconds: configuration.setupTimeoutMilliseconds, event: event, handler: { try await handler($0) })
     }
@@ -108,6 +109,8 @@ public actor TransportPairingSetupOwner {
         async throws -> AuthorityPairingProofClient
     typealias PrepareProofClient = @Sendable (ApprovalTransportConfiguration, Data, @escaping @Sendable () -> Void)
         async throws -> AuthorityPairingProofClient.Prepared
+    /// Waits until the direct listener accepts a phone that Root registered, for at most the given milliseconds.
+    typealias AwaitAcceptance = @Sendable (ChannelScope, UInt64) async -> Void
     typealias Factory = @Sendable (PairingInvitation, @escaping @Sendable (DirectListenerEvent) -> Void,
         @escaping @Sendable (any TransportPairingPeer) async throws -> Void) throws -> any TransportPairingIngress
     private final class Entry {
@@ -123,6 +126,7 @@ public actor TransportPairingSetupOwner {
     }
     private let configuration: TransportPairingControlConfiguration
     private let factory: Factory
+    private let awaitAcceptance: AwaitAcceptance?
     private let verifyAccount: @Sendable () throws -> Void
     private let openProofClient: OpenProofClient
     private let prepareProofClient: PrepareProofClient
@@ -160,9 +164,11 @@ public actor TransportPairingSetupOwner {
     }
 
     init(configuration: TransportPairingControlConfiguration, identity: SecIdentity,
-         rePairAdmission: TransportRePairAdmission, installedAuthority: ApprovalTransportConfiguration? = nil) throws {
+         rePairAdmission: TransportRePairAdmission, installedAuthority: ApprovalTransportConfiguration? = nil,
+         awaitAcceptance: AwaitAcceptance? = nil) throws {
         try DedicatedServiceAccount.requireCurrent(serviceUID: configuration.transportUID, ownerUID: configuration.ownerUID)
         self.configuration = configuration
+        self.awaitAcceptance = awaitAcceptance
         self.rePairAdmission = rePairAdmission
         openProofClient = AuthorityPairingProofClient.open(configuration:windowID:onClose:)
         prepareProofClient = Self.prepareNativeProof
@@ -183,7 +189,9 @@ public actor TransportPairingSetupOwner {
          openProofClient: @escaping OpenProofClient = AuthorityPairingProofClient.open(configuration:windowID:onClose:),
          installedAuthority: ApprovalTransportConfiguration? = nil, installedIdentity: SecIdentity? = nil,
          prepareProofClient: @escaping PrepareProofClient = TransportPairingSetupOwner.prepareNativeProof,
-         publicationTime: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }) {
+         publicationTime: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
+         awaitAcceptance: AwaitAcceptance? = nil) {
+        self.awaitAcceptance = awaitAcceptance
         self.configuration = configuration; self.factory = factory; self.verifyAccount = verifyAccount
         self.rePairAdmission = rePairAdmission; self.openProofClient = openProofClient; self.publicationTime = publicationTime
         self.installedIdentity = installedIdentity.map(PairingIdentityHolder.init)
@@ -293,10 +301,10 @@ public actor TransportPairingSetupOwner {
                          requiresDecisionProof: Bool = false) async throws -> UInt16 {
         let holder = PairingIdentityHolder(identity)
         let rePair = window.replacement.map { RePairInvitation(invitation: window.invitation, predecessor: $0) }
-        return try await begin(window.invitation, rePair: rePair, v2Factory: { invitation, event, handler in
+        return try await begin(window.invitation, rePair: rePair, v2Factory: { [configuration] invitation, event, handler in
             let listener = try PairingSetupListener(identity: holder.identity, invitation: invitation,
                 binding: lanRoute == nil ? .loopback : .localNetwork, maximumConnections: 4, handshakeTimeoutMilliseconds: 3_000,
-                setupTimeoutMilliseconds: window.lifetimeMilliseconds, v2: ingress, lanRoute: lanRoute, lanBinding: lanBinding,
+                setupTimeoutMilliseconds: configuration.setupTimeoutMilliseconds, v2: ingress, lanRoute: lanRoute, lanBinding: lanBinding,
                 requiresDecisionProof: requiresDecisionProof, event: event, handler: { try await handler($0) })
             return NativePairingIngress(listener: listener)
         })
@@ -355,11 +363,18 @@ public actor TransportPairingSetupOwner {
         } catch { await finish(entry.id); throw error }
     }
     /// The app supplies only a receipt from its existing durable Root commit. This write is never repeated.
+    /// The receipt tells the phone to connect, so the direct listener takes the new key first. That wait is limited:
+    /// the pairing is already committed, and a slow listener must not lose the receipt.
     public func deliverReceipt(candidateID: Data, signature: Data) async throws {
         let entry = try current(candidateID)
         guard entry.phase == .proofReady, signature.count == 64 else { throw TransportPairingControlError.invalidMessage }
         entry.phase = .sendingReceipt
         do {
+            if let awaitAcceptance {
+                // The app waits timeoutMilliseconds for this whole call, so leave time to send the receipt.
+                await awaitAcceptance(entry.proposal.phone.scope, min(2000, configuration.timeoutMilliseconds / 2))
+                try active(); try retained(entry)
+            }
             try await entry.peer.sendReceipt(signature); try active(); try retained(entry)
             entry.phase = .receiptSent
         } catch { await finish(entry.id); throw error }

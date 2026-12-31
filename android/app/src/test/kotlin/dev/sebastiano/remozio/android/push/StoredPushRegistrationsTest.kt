@@ -5,6 +5,7 @@ import dev.remozio.phone.push.*
 import dev.remozio.phone.transport.PhonePushRecoveryResult
 import dev.remozio.protocol.*
 import java.io.IOException
+import java.net.ConnectException
 import java.security.MessageDigest
 import java.util.UUID
 import javax.crypto.KeyGenerator
@@ -38,7 +39,7 @@ class StoredPushRegistrationsTest {
         override fun read(maximumBytes: Int) = bytes?.copyOf()
         override fun replace(ciphertext: ByteArray) { bytes = ciphertext.copyOf() }
     }
-    private inner class Fixture(dispatcher: CoroutineDispatcher) {
+    private inner class Fixture(dispatcher: CoroutineDispatcher, maximumConcurrent: Int = 4) {
         val client = PushClientFixture().apply { enable(); driver.attempts.single().token("synthetic-token") }
         val record = wakeTestRecord(1)
         val archive = WakeTestArchive().apply { activate(record) }
@@ -73,14 +74,14 @@ class StoredPushRegistrationsTest {
         var proofCloses = 0
         var onRecover: suspend (StoredPhoneEnrollment, PhonePushTokenOffer) -> PhonePushRecoveryResult = { r, o -> current(metadata(r, o.token)) }
         var onProof: suspend () -> PhonePushRegistrationOutcome = { PhonePushRegistrationOutcome.PROOF_COMMITTED }
+        var onOpenRecovery: suspend () -> Unit = {}
         var onOpenProof: suspend () -> Unit = {}
         var onCloseProof: suspend () -> Unit = {}
         private fun unlocked() { check(mutex.tryLock()); mutex.unlock(); check(!Thread.holdsLock(client.owner)) }
         var enrollmentOpens = 0
-        var concurrentLimit = 4
         val runner = StoredPushRegistrations({ enrollmentOpens++; archive.open() }, mutex, client.owner, challenges, proofs,
             openRecovery = { _, record ->
-                unlocked()
+                unlocked(); onOpenRecovery()
                 object : PushRecoveryWire {
                     override suspend fun recover(offer: PhonePushTokenOffer): PhonePushRecoveryResult { unlocked(); recoveries++; return onRecover(record, offer) }
                     override fun close() = Unit
@@ -95,7 +96,7 @@ class StoredPushRegistrationsTest {
                     override fun close() = Unit
                     override suspend fun closeAndJoin() { unlocked(); proofCloses++; onCloseProof() }
                 }
-            }, timeoutMillis = { 1000 }, maximumConcurrent = 64, dispatcher = dispatcher, concurrencyLimit = { concurrentLimit })
+            }, timeoutMillis = { 1000 }, maximumConcurrent = maximumConcurrent, dispatcher = dispatcher)
         val candidate get() = assertNotNull(client.owner.tokenCandidate())
         fun admitted(record: StoredPhoneEnrollment = archive.active().single(), candidateID: Int = 6, revision: ULong = 1u) {
             val m = metadata(record, candidate.token, candidateID, revision)
@@ -109,6 +110,7 @@ class StoredPushRegistrationsTest {
         val result = f.run()
         assertEquals(PushRegistrationOutcome.ROOT_STATE, result.outcome)
         assertEquals(PhonePushRecoveryPhase.PROOF_COMMITTED, assertNotNull(result.root).state.phase)
+        assertTrue(result.registered)
         assertEquals(1, f.proofCalls); assertEquals(1, f.proofStorage.writes)
         assertEquals(1, f.recoveryCloses); assertEquals(1, f.proofCloses)
         assertSame(result, f.runner.currentStatus(f.record.recordID))
@@ -116,8 +118,16 @@ class StoredPushRegistrationsTest {
     }
     @Test fun absentOrWrongCandidateDeliveryCannotOpenAProofExchange() = runTest {
         val f = Fixture(StandardTestDispatcher(testScheduler)); f.admitted(candidateID = 99)
-        assertEquals(PushRegistrationOutcome.WAITING_FOR_CHALLENGE, f.run().outcome)
+        val result = f.run()
+        assertEquals(PushRegistrationOutcome.WAITING_FOR_CHALLENGE, result.outcome); assertFalse(result.registered)
         assertEquals(0, f.proofOpens); assertEquals(0, f.proofStorage.writes)
+    }
+    @Test fun aMacThatAlreadyHasTheProofNeedsNoOtherAttempt() = runTest {
+        val f = Fixture(StandardTestDispatcher(testScheduler))
+        f.onRecover = { r, o -> current(metadata(r, o.token), PhonePushRecoveryPhase.PROOF_COMMITTED) }
+        assertTrue(f.run().registered); assertEquals(0, f.proofOpens)
+        f.onRecover = { _, _ -> PhonePushRecoveryResult.Failure(PhonePushRecoveryFailure.UNAVAILABLE) }
+        assertFalse(f.run().registered, "The Mac has no relay")
     }
     @Test fun lostProofReplyRequiresRecoveryAndNeverTransmitsTheSameCandidateAgain() = runTest {
         val f = Fixture(StandardTestDispatcher(testScheduler)); f.admitted(); f.onProof = { throw IOException("synthetic-private-result") }
@@ -126,6 +136,23 @@ class StoredPushRegistrationsTest {
         assertEquals(1, f.proofCalls); assertEquals(1, f.proofStorage.writes)
         f.onRecover = { r, o -> current(metadata(r, o.token), PhonePushRecoveryPhase.PROOF_COMMITTED) }
         assertEquals(PushRegistrationOutcome.ROOT_STATE, f.run().outcome); assertEquals(1, f.proofCalls)
+    }
+    @Test fun aFailedAttemptNamesItsStageAndErrorWithoutTheMessage() = runTest {
+        suspend fun problem(prepare: Fixture.() -> Unit): String {
+            val f = Fixture(StandardTestDispatcher(testScheduler)); f.admitted(); f.prepare()
+            // Coroutines can repeat a type here, because they copy an exception to add its stack trace.
+            return f.run().problem.toString().replace(Regex("(\\w+)( < \\1)+"), "$1")
+        }
+        assertEquals("RECOVERY_CONNECTION: ConnectException", problem { onOpenRecovery = { throw ConnectException("192.0.2.7") } })
+        assertEquals("RECOVERY: IOException < IllegalArgumentException",
+            problem { onRecover = { _, _ -> throw IOException("private", IllegalArgumentException("private")) } })
+        assertEquals("RECOVERY: UNAVAILABLE",
+            problem { onRecover = { _, _ -> PhonePushRecoveryResult.Failure(PhonePushRecoveryFailure.UNAVAILABLE) } })
+        assertEquals("RECOVERY: TimeoutCancellationException", problem { onRecover = { _, _ -> awaitCancellation() } })
+        assertEquals("PROOF_CONNECTION: ConnectException", problem { onOpenProof = { throw ConnectException("192.0.2.7") } })
+        assertEquals("PROOF_CLAIM: PhonePushProofUnavailable", problem { proofStorage.fails = true })
+        assertEquals("PROOF: IOException", problem { onProof = { throw IOException("private") } })
+        assertEquals("PROOF: EXPIRED", problem { onProof = { PhonePushRegistrationOutcome.EXPIRED } })
     }
     @Test fun aFreshRootCandidateAllowsAnotherProofWithoutReplacingTheEnrollment() = runTest {
         val f = Fixture(StandardTestDispatcher(testScheduler)); f.admitted(); f.onProof = { throw IOException("uncertain") }
@@ -178,20 +205,20 @@ class StoredPushRegistrationsTest {
         assertEquals(PushRegistrationOutcome.ROOT_STATE, next.await().outcome)
         assertEquals(2, f.proofCalls); assertEquals(2, f.proofStorage.writes)
     }
-    @Test fun aChangedConcurrencyLimitAffectsNewAttemptsWithoutRetiringExistingOwners() = runTest {
-        val f = Fixture(StandardTestDispatcher(testScheduler)); val second = wakeTestRecord(2); f.archive.activate(second)
-        f.archive.active().forEach { f.admitted(it) }; f.concurrentLimit = 1
+    @Test fun aFullQueueRefusesAnotherMacUntilTheRunningAttemptEnds() = runTest {
+        val f = Fixture(StandardTestDispatcher(testScheduler), maximumConcurrent = 1); val second = wakeTestRecord(2); f.archive.activate(second)
+        f.archive.active().forEach { f.admitted(it) }
         val entered = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>()
         f.onRecover = { r, o ->
             if (r.enrollment.recordID == f.record.recordID) { entered.complete(Unit); release.await() }
             current(metadata(r, o.token))
         }
         val first = async { f.run() }; entered.await()
-        assertEquals(PushRegistrationOutcome.RETRY, f.run(second.recordID).outcome)
-        f.concurrentLimit = 2
-        assertEquals(PushRegistrationOutcome.ROOT_STATE, f.run(second.recordID).outcome)
-        f.concurrentLimit = 1; release.complete(Unit)
+        val refused = f.run(second.recordID)
+        assertEquals(PushRegistrationOutcome.RETRY, refused.outcome); assertEquals("QUEUE: Busy", refused.problem.toString())
+        release.complete(Unit)
         assertEquals(PushRegistrationOutcome.ROOT_STATE, first.await().outcome)
+        assertEquals(PushRegistrationOutcome.ROOT_STATE, f.run(second.recordID).outcome)
         assertEquals(2, f.proofCalls)
     }
     @Test fun completedStatusCannotSurviveProviderRotationOrEnrollmentRetirement() = runTest {

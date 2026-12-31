@@ -58,16 +58,17 @@ final class GatewayActivationAsyncOwnerTests: XCTestCase {
         let backend: Backend
         let owner: SetupAccountOwner
         let settings = try! GatewayRuntimeActivationSettings(wakePollMilliseconds: 2000, wakeTimeoutMilliseconds: 6000)
-        init(hasBackend: Bool = true) throws {
+        init(hasBackend: Bool = true,
+             inspectService: @escaping (InstalledAccountJobManifest) throws -> SetupServiceStatus.State = SetupServiceStatus.inspect) throws {
             let f = try GatewayJournalSetupExchangeTests.Fixture(); fixture = f
             try f.retainCompletion(.decode(f.initialize())); try f.runtime.machine.close()
             let a = try ReleaseActivityFixture(); activity = a
             let backend = Backend(f); self.backend = backend; let identity = f.runtime.f.identity
             owner = try .init(openMachine: { try f.runtime.f.open() }, expectedReleaseDigest: f.runtime.f.release,
-                resume: { _, _ in throw Interrupted() }, accountCodePolicy: f.runtime.f.policy,
+                resume: { _, _ in throw Interrupted() }, accountCodePolicy: f.runtime.f.policy, pairingPolicy: .disabled,
                 lookupAccount: { uid in guard uid == identity.uid else { throw AdministrativeSetupError.wrongAccount }; return identity },
                 releaseActivity: a.open(), gatewayJournalOperation: backend.journalOperation,
-                gatewayActivationOperation: hasBackend ? backend.operation : nil)
+                gatewayActivationOperation: hasBackend ? backend.operation : nil, inspectService: inspectService)
         }
         deinit { try? owner.close() }
         func read() throws -> SetupGatewayActivationProgress { try XCTUnwrap(owner.gatewayActivationProgress(callerUID: getuid())) }
@@ -179,10 +180,7 @@ final class GatewayActivationAsyncOwnerTests: XCTestCase {
             { _ = try h.owner.gatewayActivationProgress(callerUID: uid) },
             { _ = try h.owner.activationProgress(callerUID: uid) },
             { _ = try h.owner.enrollment(callerUID: uid) },
-            { _ = try h.owner.resumeActivation(callerUID: uid, expected: foreground) },
-            { _ = try h.owner.prepareGateway(callerUID: uid, expected: expected.setup, prepare: { _, _, _ in
-                XCTFail("Competing setup reached its mutation"); throw Interrupted()
-            }) }
+            { _ = try h.owner.resumeActivation(callerUID: uid, expected: foreground) }
         ]
         for cancelled in [false, true] {
             if cancelled { task.cancel() }

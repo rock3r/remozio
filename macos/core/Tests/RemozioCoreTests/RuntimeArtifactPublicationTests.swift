@@ -66,6 +66,70 @@ final class RuntimeArtifactPublicationTests: XCTestCase {
         }
     }
 
+    private func policy(mac: UInt8 = 1, account: UInt8 = 2, caller: UInt32 = 501, targets: Set<UInt32>) throws -> CommandElevationPolicy {
+        try .init(macID: Data(repeating: mac, count: 16), accountID: Data(repeating: account, count: 16), callerUID: caller,
+            allowedTargetUIDs: targets, independentPolicyDisclosureAccepted: true)
+    }
+
+    func testRepeatedPublicationKeepsTheCurrentGrantsInsteadOfTheOnesFromSetup() throws {
+        try fixture(shared: false) { f in
+            let setup = try policy(targets: [0]), changed = try policy(targets: [0, 502])
+            func current() throws -> Data {
+                try AdministrativeSetupPublication.currentElevationPolicy(setup: setup, directory: f.directory, owner: getuid())
+            }
+            XCTAssertEqual(try current(), setup.canonicalBytes)
+            XCTAssertEqual(try f.publish(changed.canonicalBytes, file: .elevationPolicy), .created)
+            XCTAssertEqual(try current(), changed.canonicalBytes)
+            XCTAssertEqual(try f.publish(current(), file: .elevationPolicy), .retained)
+            XCTAssertNoThrow(try AdministrativeSetupPublication.validateRetained(current(), file: .elevationPolicy,
+                directory: f.directory, owner: getuid()))
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: f.path(.elevationPolicy))), changed.canonicalBytes)
+        }
+    }
+
+    func testAPolicyForAnotherScopeOrWithUnsafeMetadataIsRefusedAndKept() throws {
+        let setup = try policy(targets: [0])
+        let others = try [policy(mac: 9, targets: [0]), policy(account: 9, targets: [0]), policy(caller: 502, targets: [0])]
+        for bytes in others.map(\.canonicalBytes) + [setup.canonicalBytes + Data([0]), Data("damaged".utf8)] {
+            try fixture(shared: false) { f in
+                _ = try f.publish(bytes, file: .elevationPolicy)
+                XCTAssertThrowsError(try AdministrativeSetupPublication.currentElevationPolicy(setup: setup,
+                    directory: f.directory, owner: getuid())) {
+                    XCTAssertEqual($0 as? AdministrativeSetupPublicationError, .conflictingConfiguration)
+                }
+                XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: f.path(.elevationPolicy))), bytes)
+            }
+        }
+        try fixture(shared: false) { f in
+            _ = try f.publish(setup.canonicalBytes, file: .elevationPolicy)
+            XCTAssertEqual(chmod(f.path(.elevationPolicy), 0o644), 0)
+            XCTAssertThrowsError(try AdministrativeSetupPublication.currentElevationPolicy(setup: setup,
+                directory: f.directory, owner: getuid()))
+        }
+    }
+
+    func testAChangeOfTheAllowedUsersReplacesOnlyTheExpectedPolicyOfTheSameScope() throws {
+        try fixture(shared: false) { f in
+            struct Interrupted: Error {}
+            let old = try policy(targets: [0]), new = try policy(targets: [502])
+            func replace(_ value: CommandElevationPolicy, expected: CommandElevationPolicy, interrupted: Bool = false) throws {
+                try AdministrativeSetupPublication.replaceElevationPolicy(value, expected: expected, directory: f.directory,
+                    owner: getuid(), didStage: { _ in if interrupted { throw Interrupted() } })
+            }
+            func installed() throws -> Data { try Data(contentsOf: URL(fileURLWithPath: f.path(.elevationPolicy))) }
+            XCTAssertThrowsError(try replace(new, expected: old), "A missing file is never created")
+            _ = try f.publish(old.canonicalBytes, file: .elevationPolicy)
+            XCTAssertThrowsError(try replace(policy(caller: 502, targets: [502]), expected: old))
+            XCTAssertThrowsError(try replace(policy(targets: [0, 502]), expected: new), "Another change came first")
+            XCTAssertThrowsError(try replace(new, expected: old, interrupted: true)) { XCTAssertTrue($0 is Interrupted) }
+            XCTAssertEqual(try installed(), old.canonicalBytes)
+            try replace(new, expected: old)
+            XCTAssertEqual(try installed(), new.canonicalBytes)
+            XCTAssertEqual(try f.metadata(.elevationPolicy).st_mode & 0o777, 0o600)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: f.directory.path), [File.elevationPolicy.name])
+        }
+    }
+
     func testTransportKeySurvivesLostAcknowledgmentAndRetainsItsPin() throws {
         struct LostAcknowledgment: Error {}
         try fixture { f in

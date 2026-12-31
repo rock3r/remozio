@@ -41,6 +41,19 @@ public enum AuthorityKeyProvisioning {
         return AuthorityKeyProvisioningResult(record)
     }
 
+    /// Root's push relay key. Root creates it on first use beside the authority key and never exports the private key.
+    /// It signs only push relay requests, so a relay can never receive an authority signature.
+    static func restoreOrCreateRelayKey(directoryPath: String, macID: Data, accountID: Data) throws -> EnclaveAuthorityRequestSigner {
+        guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
+        guard directoryPath.hasPrefix("/"), macID.count == 16, accountID.count == 16 else { throw AuthorityKeyProvisioningError.invalidScope }
+        let storage = try AuthorityKeyProvisioningStorage(anchor: "/", relativeDirectory: String(directoryPath.dropFirst()), owner: 0, relay: true)
+        defer { storage.close() }
+        let record = try storage.restoreOrCreate(macID: macID, accountID: accountID,
+            create: { try createHardwareRecord(macID: macID, accountID: accountID) },
+            verify: { try $0.verifyProvisioningHardware() })
+        return try EnclaveAuthorityRequestSigner.restore(record, expectedPublicKey: record.publicKey)
+    }
+
     private static func createHardwareRecord(macID: Data, accountID: Data) throws -> AuthoritySigningKeyRecord {
         guard SecureEnclave.isAvailable else { throw AuthorityRequestSignerError.unavailable }
         let context = LAContext(); context.interactionNotAllowed = true
@@ -60,6 +73,11 @@ final class AuthorityKeyProvisioningStorage {
     enum Stage: Equatable { case prepared, published }
     static let recordName = AuthorityKeyProvisioning.recordFileName
     static let pendingName = "authority-key.pending.cbor"
+    /// Root's push relay key lives beside the authority key, under the same lock, with its own file names.
+    static let relayRecordName = "push-relay-key.cbor"
+    static let relayPendingName = "push-relay-key.pending.cbor"
+    private let recordName: String
+    private let pendingName: String
     private struct Node {
         let fd: Int32, parent: Int32?, name: String, directory: Bool, privateObject: Bool
         let device: dev_t, inode: ino_t
@@ -70,7 +88,9 @@ final class AuthorityKeyProvisioningStorage {
     private var retired = false
     private var closed = false
 
-    init(anchor: String, relativeDirectory: String, owner: uid_t) throws {
+    init(anchor: String, relativeDirectory: String, owner: uid_t, relay: Bool = false) throws {
+        recordName = relay ? Self.relayRecordName : Self.recordName
+        pendingName = relay ? Self.relayPendingName : Self.pendingName
         let parts = relativeDirectory.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         let fullDirectory = (anchor == "/" ? "" : anchor) + "/" + relativeDirectory
         guard !parts.isEmpty, !anchor.utf8.contains(0),
@@ -165,11 +185,11 @@ final class AuthorityKeyProvisioningStorage {
     private func prepare(_ record: AuthoritySigningKeyRecord) throws {
         try validate()
         let bytes = try record.encode()
-        let fd = openat(directoryFD, Self.pendingName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        let fd = openat(directoryFD, pendingName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw JournalLeaseError.system(errno) }
         defer { _ = Darwin.close(fd) }
         guard fchmod(fd, 0o600) == 0 else { throw JournalLeaseError.system(errno) }
-        _ = try inspect(fd, name: Self.pendingName)
+        _ = try inspect(fd, name: pendingName)
         var offset = 0
         while offset < bytes.count {
             let count = bytes.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!.advanced(by: offset), $0.count - offset) }
@@ -177,7 +197,7 @@ final class AuthorityKeyProvisioningStorage {
             guard count > 0 else { throw JournalLeaseError.system(errno) }; offset += count
         }
         try sync(fd); try sync(directoryFD); try validate()
-        guard try read(Self.pendingName)?.encode() == bytes else { throw JournalLeaseError.identityChanged }
+        guard try read(pendingName)?.encode() == bytes else { throw JournalLeaseError.identityChanged }
     }
     func restoreOrCreate(macID: Data, accountID: Data, expectedPublicKey: Data? = nil,
                          create: () throws -> AuthoritySigningKeyRecord,
@@ -192,23 +212,23 @@ final class AuthorityKeyProvisioningStorage {
                   expectedPublicKey == nil || record.publicKey == expectedPublicKey else { throw AuthorityRequestSignerError.wrongIdentity }
             try verify(record); try validate()
         }
-        if let retained = try read(Self.recordName) {
-            guard try read(Self.pendingName) == nil else { throw AuthorityKeyProvisioningError.conflictingState }
+        if let retained = try read(recordName) {
+            guard try read(pendingName) == nil else { throw AuthorityKeyProvisioningError.conflictingState }
             try verifyScoped(retained); try sync(directoryFD); return retained
         }
         let record: AuthoritySigningKeyRecord
-        if let pending = try read(Self.pendingName, synchronize: true) { record = pending }
+        if let pending = try read(pendingName, synchronize: true) { record = pending }
         else {
             guard expectedPublicKey == nil else { throw AuthorityKeyProvisioningError.missingExistingKey }
             record = try create(); try verifyScoped(record); try prepare(record)
         }
         try verifyScoped(record); try didStage(.prepared); try verifyPublication(); try validate()
-        guard try read(Self.pendingName)?.encode() == record.encode() else { throw JournalLeaseError.identityChanged }
-        guard renameatx_np(directoryFD, Self.pendingName, directoryFD, Self.recordName, UInt32(RENAME_EXCL)) == 0 else {
+        guard try read(pendingName)?.encode() == record.encode() else { throw JournalLeaseError.identityChanged }
+        guard renameatx_np(directoryFD, pendingName, directoryFD, recordName, UInt32(RENAME_EXCL)) == 0 else {
             throw JournalLeaseError.system(errno)
         }
         try didStage(.published); try validate(); try sync(directoryFD); try validate()
-        guard let retained = try read(Self.recordName), try retained.encode() == record.encode() else { throw JournalLeaseError.identityChanged }
+        guard let retained = try read(recordName), try retained.encode() == record.encode() else { throw JournalLeaseError.identityChanged }
         try verifyPublication()
         return retained
     }

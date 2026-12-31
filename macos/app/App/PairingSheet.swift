@@ -9,9 +9,24 @@ import SwiftUI
 
 struct PairingPhoneRow: Identifiable {
     let id: Data
-    let suffix: String
+    let title: String
 }
+
+/// The phone's name. The end of the phone ID follows when another listed phone has the same name, or replaces a missing name.
+private func phoneTitle(_ phoneID: Data, among rows: [Data], names: [Data: String]) -> String {
+    let suffix = phoneID.suffix(4)
+    let matching = rows.filter { $0.suffix(4) == suffix }
+    var identifier = suffix.map { String(format: "%02X", $0) }.joined()
+    if matching.count > 1, let position = matching.firstIndex(of: phoneID) {
+        identifier = String(localized: "\(identifier), \(position + 1) of \(matching.count)")
+    }
+    guard let name = names[phoneID] else { return String(localized: "Phone \(identifier)") }
+    return rows.count { names[$0] == name } > 1 ? String(localized: "\(name) (\(identifier))") : name
+}
+
 struct PairingPresentation {
+    /// The first approval connection from the phone after this Mac saved the pairing.
+    enum FirstConnection { case waiting, late, connected }
     var phase: MacPairingSessionPhase = .idle
     var invitationText: String?
     var invitationIsCredential = false
@@ -20,6 +35,8 @@ struct PairingPresentation {
     var comparisonMismatch = false
     var remainingSeconds: UInt64?
     var notice: String?
+    var phoneName: String?
+    var firstConnection = FirstConnection.waiting
     init() {}
     init(_ snapshot: MacPairingSessionSnapshot) {
         phase = snapshot.phase
@@ -31,11 +48,30 @@ struct PairingPresentation {
         } else {
             invitationText = try? (snapshot.rePairInvitation?.exportText() ?? snapshot.invitation?.exportText())
         }
-        phones = snapshot.candidates.filter { $0.phase == .proposed }.map {
-            .init(id: $0.id, suffix: $0.proposal.phone.scope.phoneID.suffix(4).map { String(format: "%02X", $0) }.joined())
+        let proposed = snapshot.candidates.filter { $0.phase == .proposed }
+        let phoneIDs = proposed.map(\.proposal.phone.scope.phoneID)
+        let names = Dictionary(proposed.compactMap { candidate in
+            candidate.proposal.phoneName.map { (candidate.proposal.phone.scope.phoneID, $0) }
+        }, uniquingKeysWith: { first, _ in first })
+        phones = proposed.map {
+            .init(id: $0.id, title: phoneTitle($0.proposal.phone.scope.phoneID, among: phoneIDs, names: names))
         }
         comparisonCodePrefix = snapshot.comparisonCodePrefix
+        phoneName = snapshot.phoneName
         remainingSeconds = snapshot.remainingMilliseconds.map { ($0 + 999) / 1000 }
+    }
+}
+
+extension PairingPresentation {
+    var firstConnectionText: String {
+        switch (firstConnection, phoneName) {
+        case (.waiting, let name?): String(localized: "Waiting for \(name) to connect…")
+        case (.waiting, nil): String(localized: "Waiting for your phone to connect…")
+        case (.late, let name?): String(localized: "Open Remozio on \(name) to finish connecting.")
+        case (.late, nil): String(localized: "Open Remozio on your phone to finish connecting.")
+        case (.connected, let name?): String(localized: "\(name) is paired and connected.")
+        case (.connected, nil): String(localized: "Your phone is paired and connected.")
+        }
     }
 }
 
@@ -52,7 +88,8 @@ final class MacPairingControls {
     @ObservationIgnored private var rePairSheet: UUID?
     @ObservationIgnored private var predecessor: DeliveryRecipient?
     @ObservationIgnored private var unresolved = Set<DeliveryRecipient>()
-    deinit { polling?.cancel(); for job in jobs.values { job.cancel() }; session?.abort() }
+    @ObservationIgnored private var connectionWait: Task<Void, Never>?
+    deinit { polling?.cancel(); connectionWait?.cancel(); for job in jobs.values { job.cancel() }; session?.abort() }
 
     func startRePair(_ selection: PairedPhoneSelection, sheet: UUID) async {
         if session != nil { stop() }
@@ -86,7 +123,7 @@ final class MacPairingControls {
             session = next
             launch { [weak self] in
                 do {
-                    let value = try await next.start(label: String(localized: "This Mac"))
+                    let value = try await next.start(label: MacPairingName.current())
                     self?.accept(value, id: id)
                     while !Task.isCancelled, self?.generation == id {
                         if self?.working == true {
@@ -108,7 +145,11 @@ final class MacPairingControls {
                         if current.phase == .waitingForBiometric, current.phoneProofAvailable,
                            self?.generation == id, self?.working == false {
                             self?.working = true
-                            do { self?.accept(try await next.commit(), id: id) }
+                            do {
+                                let saved = try await next.commit()
+                                self?.accept(saved, id: id)
+                                if let phone = saved.pairedPhone { self?.waitForFirstConnection(of: phone, id: id) }
+                            }
                             catch { self?.accept(await next.snapshot(), id: id) }
                             self?.working = false
                             return
@@ -124,6 +165,38 @@ final class MacPairingControls {
         } catch {
             presentation.phase = .unavailable
             presentation.notice = String(localized: "Set up this Mac’s protected services before pairing a phone.")
+        }
+    }
+    /// The phone connects by itself after pairing. The wait lasts until it connects or the sheet closes.
+    private func waitForFirstConnection(of phone: DeliveryRecipient, id: UUID) {
+        guard generation == id else { return }
+        connectionWait = Task { [weak self] in
+            var channel: AuthorityPairingChannel?
+            defer { channel?.abort() }
+            do {
+                try await FirstPhoneConnection.wait(for: phone, onLate: { self?.show(.late, id: id) }, read: {
+                    do {
+                        let current: AuthorityPairingChannel
+                        if let channel { current = channel } else {
+                            current = try AuthorityPairingChannel.forCurrentAccount()
+                            channel = current
+                            _ = try await current.start()
+                        }
+                        return try await current.pairedPhonesForManagement()
+                    } catch {
+                        channel?.abort(); channel = nil
+                        throw error
+                    }
+                })
+                self?.show(.connected, id: id)
+            } catch { /* Only closing the sheet ends the wait early. */ }
+        }
+    }
+    private func show(_ connection: PairingPresentation.FirstConnection, id: UUID) {
+        guard generation == id else { return }
+        presentation.firstConnection = connection
+        if connection == .connected || presentation.phase == .receiptSent {
+            AccessibilityNotification.Announcement(presentation.firstConnectionText).post()
         }
     }
     func select(_ candidate: Data) {
@@ -166,6 +239,7 @@ final class MacPairingControls {
     }
     func stop() {
         rePairSheet = nil
+        connectionWait?.cancel(); connectionWait = nil
         guard !closing else { return }
         generation = nil; closing = true
         presentation = PairingPresentation()
@@ -215,12 +289,12 @@ struct RePairSheet: View {
     let controls: MacPairingControls
     let requestID: UUID
     let selection: PairedPhoneSelection
-    let identifier: String
+    let phoneTitle: String
 
     var body: some View {
         PairingSheetContent(state: controls.presentation, working: controls.working,
             onSelect: controls.select, onConfirm: controls.confirm,
-            onClose: { controls.stopRePair(sheet: requestID); dismiss() }, rePairIdentifier: identifier)
+            onClose: { controls.stopRePair(sheet: requestID); dismiss() }, rePairTitle: phoneTitle)
             .task { await controls.startRePair(selection, sheet: requestID) }
             .onDisappear { controls.stopRePair(sheet: requestID) }
     }
@@ -261,23 +335,26 @@ struct PairingSheetContent: View {
     let onSelect: (Data) -> Void
     let onConfirm: (String) -> Void
     let onClose: () -> Void
-    var rePairIdentifier: String? = nil
+    var rePairTitle: String? = nil
     @State private var copiedCredential: PairingPasteboardEntry? = nil
     @State private var enteredGroup = ""
+    @FocusState private var titleFocused: Bool
+    @FocusState private var codeFocused: Bool
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             Group {
-                if let rePairIdentifier { Text("Re-pair phone \(rePairIdentifier)") }
+                if let rePairTitle { Text("Re-pair \(rePairTitle)") }
                 else { Text("Pair a phone") }
-            }.font(.title2).accessibilityAddTraits(.isHeader)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    content
-                    if let notice = state.notice {
-                        Text(notice).foregroundStyle(.primary).fixedSize(horizontal: false, vertical: true)
-                    }
-                }.frame(maxWidth: .infinity, alignment: .leading)
-            }
+            }.sheetTitle()
+                // The title takes the first focus, so a stray Space or Return does not press Cancel. Tab still reaches Cancel.
+                .focusable().focused($titleFocused).focusEffectDisabled()
+            // Without a scroll view, the sheet takes the height of each step, so nothing is hidden.
+            VStack(alignment: .leading, spacing: 16) {
+                content
+                if let notice = state.notice { Text(notice).foregroundStyle(.primary) }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            .progressViewStyle(InlineProgressStyle())
+            Spacer(minLength: 0)
             HStack {
                 Spacer()
                 Button(isFinished ? String(localized: "Close") : String(localized: "Cancel")) {
@@ -285,13 +362,19 @@ struct PairingSheetContent: View {
                     onClose()
                 }.keyboardShortcut(.cancelAction)
                 if state.phase == .comparing {
-                    Button("Confirm pairing code", action: submitComparison).buttonStyle(.borderedProminent).disabled(!canConfirmComparison)
+                    Button("Confirm pairing code", action: submitComparison).mainAction().disabled(!canConfirmComparison)
                 }
             }
         }
-        .padding(24).frame(minWidth: 440, idealWidth: 520, maxWidth: 600, minHeight: 460, idealHeight: 620)
+        .padding(24).frame(width: 520).frame(minHeight: 240).fixedSize(horizontal: false, vertical: true)
+        .onAppear { titleFocused = true }
+        // A focused control that is disabled or removed can pass its focus to Cancel.
+        .onChange(of: working) { _, working in if working { titleFocused = true } }
+        // The user types the characters at once, also after a wrong code.
+        .onChange(of: canEnterCode) { _, ready in if ready { codeFocused = true } }
         .onChange(of: state.invitationText) { _, _ in clearCopiedCredential() }
         .onChange(of: state.phase) { _, phase in
+            if !canEnterCode { titleFocused = true }
             if phase != .waitingForPhone { clearCopiedCredential() }
             if phase != .comparing { enteredGroup = "" }
             if phase == .comparisonFailed {
@@ -307,9 +390,8 @@ struct PairingSheetContent: View {
         }
     }
 
-    private var canConfirmComparison: Bool {
-        state.phase == .comparing && state.comparisonCodePrefix != nil && !working && enteredGroup.utf8.count == 5
-    }
+    private var canEnterCode: Bool { state.phase == .comparing && state.comparisonCodePrefix != nil && !working }
+    private var canConfirmComparison: Bool { canEnterCode && enteredGroup.utf8.count == 5 }
 
     private func submitComparison() {
         guard canConfirmComparison else { return }
@@ -333,12 +415,12 @@ struct PairingSheetContent: View {
         case .waitingForPhone:
             if let text = state.invitationText {
                 Group {
-                    if rePairIdentifier != nil { Text("Open the retained Mac in Remozio on your phone and choose Re-pair.") }
+                    if rePairTitle != nil { Text("Open Remozio on your phone. Go to Macs, choose Pair a Mac, then scan this code.") }
                     else { Text("Open Remozio on your phone and choose Pair a Mac.") }
                 }.font(.headline)
                 Text("Keep the phone and Mac on the same network for this setup.").foregroundStyle(.primary)
                 if let image = qr(text) {
-                    HStack { Spacer(); Image(nsImage: image).interpolation(.none).resizable().scaledToFit().frame(width: 220, height: 220).padding(16).background(.white, in: RoundedRectangle(cornerRadius: 8))
+                    HStack { Spacer(); Image(nsImage: image).interpolation(.none).resizable().scaledToFit().frame(width: 200, height: 200).padding(12).background(.white, in: RoundedRectangle(cornerRadius: 8))
                         .accessibilityLabel(Text("Pairing invitation for this Mac")); Spacer() }
                 }
                 Button("Copy pairing text") {
@@ -355,8 +437,8 @@ struct PairingSheetContent: View {
                 Button { onSelect(phone.id) } label: {
                     HStack {
                         Image(systemName: "iphone")
-                        if let rePairIdentifier { Text("Re-pair phone \(rePairIdentifier)") }
-                        else { Text("Pair phone \(phone.suffix)") }
+                        if let rePairTitle { Text("Re-pair \(rePairTitle)") }
+                        else { Text("Pair \(phone.title)") }
                         Spacer()
                         Image(systemName: "chevron.right")
                     }
@@ -364,14 +446,21 @@ struct PairingSheetContent: View {
                     .disabled(working)
             }
             if state.phones.isEmpty { Text("Waiting for your phone…").foregroundStyle(.primary) }
+            if let seconds = state.remainingSeconds { Text("Expires in \(seconds) seconds").font(.callout).foregroundStyle(.primary) }
         case .authorizing:
             ProgressView("Waiting for macOS authorization…")
-            Text("macOS verifies administrator access before this Mac can enroll the phone.").foregroundStyle(.primary)
+            Text("An administrator must allow a new phone.").foregroundStyle(.primary)
         case .comparing:
-            Text("Compare the first three groups with your phone.").font(.headline)
+            Text("Type the last five characters").font(.headline)
+            Text("Your phone shows this code and five more characters. The code must be the same on both.")
             if let code = state.comparisonCodePrefix {
-                Text(verbatim: code).font(.title.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                Divider()
+                Text(verbatim: code).font(Look.code(22)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    // VoiceOver reads each character, because the user compares them one by one.
+                    .speechSpellsOutCharacters()
+                Divider()
                 SecureField("Last five characters from your phone", text: $enteredGroup)
+                    .focused($codeFocused)
                     .disabled(working)
                     .onSubmit(submitComparison)
                 if state.comparisonMismatch {
@@ -383,25 +472,28 @@ struct PairingSheetContent: View {
             ProgressView("Confirm with biometrics on your phone…")
             if let seconds = state.remainingSeconds { Text("Expires in \(seconds) seconds").font(.callout).foregroundStyle(.primary) }
         case .committing:
-            ProgressView("Saving the enrollment on this Mac…")
-        case .receiptSent:
-            Label("Enrollment saved on this Mac", systemImage: "checkmark.circle").font(.headline)
-            Text("The confirmation was sent to your phone. Check that the phone finishes setup before using approvals.")
+            ProgressView("Saving the phone on this Mac…")
+        case .receiptSent, .registeredOnMac where state.firstConnection == .connected:
+            switch state.firstConnection {
+            case .waiting: ProgressView(state.firstConnectionText)
+            case .late: Text(state.firstConnectionText).font(.headline)
+            case .connected: Label(state.firstConnectionText, systemImage: "checkmark.circle").font(.headline)
+            }
         case .registeredOnMac:
-            Label("Enrollment saved on this Mac", systemImage: "checkmark.circle").font(.headline)
-            Text("The reply to your phone was lost. Keep its incomplete setup record. Receipt recovery is still being connected.")
+            Label("The phone is saved on this Mac", systemImage: "checkmark.circle").font(.headline)
+            Text("The reply to your phone was lost. On the phone, open Macs and choose Check again.")
         case .outcomeUnknown:
-            Label("Check the phone before trying again", systemImage: "exclamationmark.triangle").font(.headline)
-            Text("The Mac’s reply was lost. Enrollment may have been saved. Keep the phone’s incomplete setup record. Receipt recovery is still being connected.")
+            Label("Check your phone first", systemImage: "exclamationmark.triangle").font(.headline)
+            Text("The reply was lost, so the phone may already be paired. On the phone, open Macs and choose Check again.")
         case .comparisonFailed:
             Text("The codes do not match.").font(.headline).accessibilityAddTraits(.isHeader)
             Text("Someone might be intercepting pairing. Close this sheet and start again.")
         case .expired:
-            Text("This setup expired.").font(.headline)
-            Text("Close this sheet and start pairing again. No new enrollment was confirmed here.")
+            Text("Pairing took too long").font(.headline)
+            Text("Close this sheet and start again. No new phone was confirmed here.")
         case .unavailableInterface:
-            Text("The network interface for pairing is unavailable.").font(.headline)
-            Text("Check that this Mac is connected on the configured network, then close this sheet and try again.")
+            Text("Pairing has no network").font(.headline)
+            Text("Connect this Mac to Wi-Fi or Ethernet, then close this sheet and try again.")
         case .newPairingRequired:
             Text("This phone needs a new pairing.").font(.headline)
             NewPhonePairingInstructions()
@@ -418,10 +510,25 @@ struct PairingSheetContent: View {
     }
 }
 
+/// The part of the pairing channel that the paired phones sheet uses.
+protocol PairedPhonesChannel: Sendable {
+    func open() async throws
+    func pairedPhonesForManagement() async throws -> PairedPhoneSnapshot
+    func revokePhone(_ selection: PairedPhoneSelection) async throws -> PhoneRevocationStatus
+    func revocationStatus(_ selection: PairedPhoneSelection) async throws -> PhoneRevocationStatus
+    func abort()
+}
+
+extension AuthorityPairingChannel: PairedPhonesChannel {
+    func open() async throws { _ = try await start() }
+}
+
 extension AuthorityPairingChannel {
+    /// Setup writes this file when it completes.
+    static var currentAccountPath: String { "/Library/Application Support/Remozio/presence-client-\(getuid()).cbor" }
+
     static func forCurrentAccount() throws -> AuthorityPairingChannel {
-        let path = "/Library/Application Support/Remozio/presence-client-\(getuid()).cbor"
-        return try AuthorityPairingChannel(configuration: .load(path: path))
+        try AuthorityPairingChannel(configuration: .load(path: currentAccountPath))
     }
 }
 
@@ -461,27 +568,28 @@ struct GatewayRevocationWarning: View {
 struct PairedPhonesSheet: View {
     private struct Confirmation {
         let selection: PairedPhoneSelection
-        let identifier: String
+        let title: String
     }
 
     private struct RePairRequest: Identifiable {
         let id = UUID()
         let selection: PairedPhoneSelection
-        let identifier: String
+        let title: String
     }
 
     private struct DiscardConfirmation {
         let record: ExpiredRePairRecord
-        let identifier: String
+        let title: String
     }
 
-    let rePairControls: MacPairingControls
+    private let rePairSheet: (UUID, PairedPhoneSelection, String) -> AnyView
+    private let openChannel: @MainActor () throws -> any PairedPhonesChannel
     @Environment(\.dismiss) private var dismiss
     @State private var rePairRequest: RePairRequest?
-    @State private var channel: AuthorityPairingChannel?
+    @State private var channel: (any PairedPhonesChannel)?
     @State private var snapshot: PairedPhoneSnapshot?
     @State private var confirmation: Confirmation?
-    @State private var expiredRePairs = MacExpiredRePairControls(openChannel: AuthorityPairingChannel.forCurrentAccount)
+    @State private var expiredRePairs: MacExpiredRePairControls
     @State private var discardConfirmation: DiscardConfirmation?
     @State private var showingDiscardConfirmation = false
     @State private var unconfirmed: PairedPhoneSelection?
@@ -490,9 +598,24 @@ struct PairedPhonesSheet: View {
     @State private var notice: String?
     @State private var refreshError: String?
 
+    init(rePairControls: MacPairingControls) {
+        self.init(openChannel: AuthorityPairingChannel.forCurrentAccount,
+            expiredRePairs: MacExpiredRePairControls(openChannel: AuthorityPairingChannel.forCurrentAccount),
+            rePairSheet: { id, selection, title in
+                AnyView(RePairSheet(controls: rePairControls, requestID: id, selection: selection, phoneTitle: title))
+            })
+    }
+
+    init(openChannel: @escaping @MainActor () throws -> any PairedPhonesChannel, expiredRePairs: MacExpiredRePairControls,
+         rePairSheet: @escaping (UUID, PairedPhoneSelection, String) -> AnyView) {
+        self.openChannel = openChannel
+        self.rePairSheet = rePairSheet
+        _expiredRePairs = State(initialValue: expiredRePairs)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Paired phones").font(.title2).accessibilityAddTraits(.isHeader)
+            Text("Paired phones").sheetTitle()
             if let snapshot {
                 switch snapshot.revocationAvailability {
                 case .available: EmptyView()
@@ -504,29 +627,41 @@ struct PairedPhonesSheet: View {
                     Text("No phones are paired with this Mac.")
                 }
                 else {
+                    if !snapshot.phones.isEmpty && snapshot.wakeablePhones == nil {
+                        Text("Requests show on a phone only while Remozio is open on it. For notifications, set up a push relay in Settings.")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     ScrollView {
                         VStack(alignment: .leading, spacing: 10) {
                             ForEach(snapshot.phones, id: \.self) { phone in
-                                let id = displayID(phone, among: snapshot.phones)
+                                let title = title(phone.phoneID, among: snapshot.phones.map(\.phoneID))
                                 HStack {
                                     VStack(alignment: .leading) {
-                                        Text("Phone \(id)")
+                                        Text(verbatim: title)
                                         switch snapshot.repairNotices[phone] {
                                         case .legacyPolicy:
                                             Text("Pair again from your phone to update its approval key.").font(.caption)
                                         case .biometricChanged:
                                             Text("Your phone’s fingerprints or faces changed. Pair again from your phone to restore approvals.").font(.caption)
                                         case nil:
-                                            EmptyView()
+                                            // A phone that must pair again has one thing to do first.
+                                            if let wakeable = snapshot.wakeablePhones {
+                                                if wakeable.contains(phone) {
+                                                    Text("Gets notifications").font(.caption).foregroundStyle(.secondary)
+                                                } else {
+                                                    Text("Gets no notifications yet. Open Remozio on this phone. If that does not help, check Notifications in its settings.")
+                                                        .font(.caption).fixedSize(horizontal: false, vertical: true)
+                                                }
+                                            }
                                         }
                                     }
                                     Spacer()
                                     Button("Revoke…") {
                                         guard let selection = snapshot.selection(for: phone) else { return }
-                                        confirmation = Confirmation(selection: selection, identifier: id)
+                                        confirmation = Confirmation(selection: selection, title: title)
                                         showingConfirmation = true
                                     }
-                                    .accessibilityLabel(Text("Revoke phone \(id)"))
+                                    .accessibilityLabel(Text("Revoke \(title)"))
                                     .disabled(busy)
                                 }
                             }
@@ -534,25 +669,20 @@ struct PairedPhonesSheet: View {
                                 Text("Phones that need a new pairing").font(.headline)
                                 NewPhonePairingInstructions().font(.caption)
                                 ForEach(snapshot.phonesRequiringNewPairing, id: \.self) { phone in
-                                    let identifier = displayID(phone, among: snapshot.phonesRequiringNewPairing)
-                                    Text("Phone \(identifier)")
+                                    Text(verbatim: title(phone, among: snapshot.phonesRequiringNewPairing))
                                 }
                             }
                             if !snapshot.rePairablePhones.isEmpty { Text("Revoked phones").font(.headline) }
                             ForEach(snapshot.rePairablePhones, id: \.self) { phone in
-                                let identifier = displayID(phone, among: snapshot.rePairablePhones)
-                                let epoch = phone.enrollmentEpoch.suffix(4).map { String(format: "%02X", $0) }.joined()
+                                let title = title(phone.phoneID, among: snapshot.rePairablePhones.map(\.phoneID))
                                 HStack {
-                                    VStack(alignment: .leading) {
-                                        Text("Phone \(identifier)")
-                                        Text("Enrollment \(epoch)").font(.caption)
-                                    }
+                                    Text(verbatim: title)
                                     Spacer()
                                     Button("Re-pair…") {
                                         guard let selection = snapshot.rePairSelection(for: phone) else { return }
-                                        rePairRequest = RePairRequest(selection: selection, identifier: identifier)
+                                        rePairRequest = RePairRequest(selection: selection, title: title)
                                     }
-                                    .accessibilityLabel(Text("Re-pair phone \(identifier)"))
+                                    .accessibilityLabel(Text("Re-pair \(title)"))
                                     .disabled(busy)
                                 }
                             }
@@ -578,6 +708,7 @@ struct PairedPhonesSheet: View {
         }
         .frame(width: 420, alignment: .leading)
         .padding(24)
+        .fixedSize(horizontal: false, vertical: true)
         .task {
             guard !busy else { return }
             busy = true
@@ -589,14 +720,13 @@ struct PairedPhonesSheet: View {
             expiredRePairs.cancel()
         }
         .sheet(item: $rePairRequest, onDismiss: { run { await refresh() } }) { request in
-            RePairSheet(controls: rePairControls, requestID: request.id, selection: request.selection,
-                identifier: request.identifier)
+            rePairSheet(request.id, request.selection, request.title)
         }
         .alert("Revoke this phone?", isPresented: $showingConfirmation, presenting: confirmation) { item in
             Button("Cancel", role: .cancel) {}
             Button("Revoke", role: .destructive) { run { await revoke(item.selection) } }
         } message: { item in
-            Text("Phone \(item.identifier) will lose access to this Mac. Pair it again to restore access.")
+            Text("\(item.title) will lose access to this Mac. Pair it again to restore access.")
         }
         .confirmationDialog("Discard this expired re-pair attempt?", isPresented: $showingDiscardConfirmation,
                             titleVisibility: .visible, presenting: discardConfirmation) { item in
@@ -605,7 +735,7 @@ struct PairedPhonesSheet: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: { item in
-            Text("This Mac will no longer tell phone \(item.identifier) that the attempt expired. The phone keeps its setup until you pair it again or remove the setup on the phone.")
+            Text("This Mac will no longer tell \(item.title) that the attempt expired. The phone keeps its setup until you pair it again or remove the setup on the phone.")
         }
         .onChange(of: showingDiscardConfirmation) { _, showing in
             if !showing { discardConfirmation = nil }
@@ -622,11 +752,11 @@ struct PairedPhonesSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(records, id: \.phoneID) { record in
-                        let identifier = displayID(record.phoneID, among: records.map(\.phoneID))
+                        let title = title(record.phoneID, among: records.map(\.phoneID))
                         let expiry = Date(timeIntervalSince1970: Double(record.originalExpiryUnixMilliseconds) / 1000)
                         HStack {
                             VStack(alignment: .leading) {
-                                Text("Phone \(identifier)")
+                                Text(verbatim: title)
                                 switch record.reason {
                                 case .deadlineElapsed:
                                     Text("Pairing time expired").font(.caption)
@@ -638,10 +768,10 @@ struct PairedPhonesSheet: View {
                             }
                             Spacer()
                             Button("Discard…") {
-                                discardConfirmation = DiscardConfirmation(record: record, identifier: identifier)
+                                discardConfirmation = DiscardConfirmation(record: record, title: title)
                                 showingDiscardConfirmation = true
                             }
-                            .accessibilityLabel(Text("Discard expired re-pair attempt for phone \(identifier)"))
+                            .accessibilityLabel(Text("Discard expired re-pair attempt for \(title)"))
                             .disabled(busy)
                         }
                     }
@@ -673,16 +803,8 @@ struct PairedPhonesSheet: View {
         }
     }
 
-    private func displayID(_ phone: DeliveryRecipient, among rows: [DeliveryRecipient]) -> String {
-        displayID(phone.phoneID, among: rows.map(\.phoneID))
-    }
-
-    private func displayID(_ phoneID: Data, among rows: [Data]) -> String {
-        let suffix = phoneID.suffix(4)
-        let matching = rows.filter { $0.suffix(4) == suffix }
-        let shortID = suffix.map { String(format: "%02X", $0) }.joined()
-        guard matching.count > 1, let position = matching.firstIndex(of: phoneID) else { return shortID }
-        return String(localized: "\(shortID), \(position + 1) of \(matching.count)")
+    private func title(_ phoneID: Data, among rows: [Data]) -> String {
+        phoneTitle(phoneID, among: rows, names: snapshot?.phoneNames ?? [:])
     }
 
     private func run(_ work: @escaping @MainActor () async -> Void) {
@@ -694,11 +816,11 @@ struct PairedPhonesSheet: View {
         }
     }
 
-    private func connect() async throws -> AuthorityPairingChannel {
+    private func connect() async throws -> any PairedPhonesChannel {
         channel?.abort()
-        let next = try AuthorityPairingChannel.forCurrentAccount()
+        let next = try openChannel()
         channel = next
-        _ = try await next.start()
+        try await next.open()
         return next
     }
 

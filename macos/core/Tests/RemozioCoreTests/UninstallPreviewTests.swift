@@ -5,7 +5,8 @@ import XCTest
 @testable import RemozioCore
 
 final class UninstallPreviewTests: XCTestCase {
-    private let file = PreparationFileIdentity(device: 1, inode: 2)
+    private let file = UpdateAdmissionLockIdentity(testVolume: 1, fileID: 2)
+    private let runningFile = PreparationFileIdentity(device: 1, inode: 2)
 
     private func release() throws -> SignedReleaseEvidence {
         let components = try [
@@ -188,14 +189,14 @@ final class UninstallPreviewTests: XCTestCase {
                 try UninstallPreview.capture(scope: scope, release: release, bundle: file, shortcut: nil,
                     directoryState: { _, _ in .absent }, listJobs: { [job.declaration.plistName!] }, readPlist: { path in
                         XCTAssertEqual(path, job.path)
-                        return .init(bytes: bytes, identity: self.file)
+                        return .init(bytes: bytes, identity: self.runningFile, storedIdentity: self.file)
                     })
             }
             let preview = try capture(job.bytes)
             XCTAssertEqual(preview.accounts.map(\.enrolled), [true])
             XCTAssertEqual(preview.recordedJobs.filter { $0.accountID != nil }.count, 1)
             let record = try XCTUnwrap(preview.recordedJobs.first { $0.label == job.declaration.label })
-            XCTAssertEqual(record.plistIdentity?.inode, file.inode)
+            XCTAssertEqual(record.plistIdentity, file)
             XCTAssertNotNil(record.plistDigest)
             let foreign = String(decoding: job.bytes, as: UTF8.self)
                 .replacingOccurrences(of: job.declaration.label, with: job.declaration.label + ".foreign")
@@ -253,7 +254,7 @@ final class UninstallPreviewTests: XCTestCase {
             func capture(_ scope: UninstallPreview.MachineScope, _ names: [String], _ files: [String: Data]) throws -> UninstallPreview {
                 try UninstallPreview.capture(scope: scope, release: release, bundle: file, shortcut: nil,
                     directoryState: { _, _ in .absent }, listJobs: { names },
-                    readPlist: { path in files[path].map { .init(bytes: $0, identity: self.file) } })
+                    readPlist: { path in files[path].map { .init(bytes: $0, identity: self.runningFile, storedIdentity: self.file) } })
             }
             let preview = try capture(recorded, names, files)
             XCTAssertEqual(preview, try capture(recorded, names.reversed(), files))
@@ -261,7 +262,7 @@ final class UninstallPreviewTests: XCTestCase {
             let jobs = preview.recordedJobs.filter { $0.accountID == id }
             XCTAssertEqual(jobs.map(\.label), [authority.declaration.label, journal.label, transport.declaration.label])
             XCTAssertEqual(jobs.map(\.executionUID), [0, claims[1].number, claims[0].number])
-            XCTAssertTrue(jobs.allSatisfy { $0.plistIdentity == .init(file) && $0.plistDigest?.count == 32 })
+            XCTAssertTrue(jobs.allSatisfy { $0.plistIdentity == self.file && $0.plistDigest?.count == 32 })
             let drain = try UninstallDrainRecord(phase: .activityQuiesced, preview: preview, admission: .init(testVolume: 1, fileID: 2),
                 initiatingOwner: .init(uid: account.ownerUID, directoryID: account.directoryID))
             let plan = try UninstallRemovalPlan(drain: drain, preview: preview)

@@ -16,7 +16,7 @@ Advertise no approval or audit capability on this channel.
 Unsupported peers fail this purpose without weakening or replacing their ordinary approval connection.
 
 Every exchange uses a fresh 16-byte correlation ID and one request/reply pair.
-Offer and Proof travel phone to host. Prepared and Outcome travel host to phone.
+Offer, Proof and Test travel phone to host. Prepared and Outcome travel host to phone.
 A reply must match its request correlation and expected role.
 Route fallback finishes before application transmission. Never replay an uncertain application exchange automatically.
 
@@ -34,7 +34,7 @@ Encode exactly one deterministic CBOR map:
 | --- | --- |
 | 0 | Text `dev.remozio.phone.push.registration` |
 | 1 | Unsigned schema `1` |
-| 2 | Kind: Offer `0`, Prepared `1`, Proof `2`, Outcome `3` |
+| 2 | Kind: Offer `0`, Prepared `1`, Proof `2`, Outcome `3`, Test `4` |
 | 3 | Correlation bytes16 |
 | 4 | Typed body below |
 
@@ -61,10 +61,10 @@ The body is an ordered array with exactly fourteen values:
 
 | Index | Value |
 | --- | --- |
-| 0–7 | ownerID, macID, accountID, gatewayID, lifecycleEpoch, phoneID, enrollmentEpoch, candidateID: bytes16 each |
+| 0–7 | ownerID, macID, accountID, relaySenderID, lifecycleEpoch, phoneID, enrollmentEpoch, candidateID: bytes16 each |
 | 8 | Token digest: bytes32 |
 | 9 | Enrollment routing tag: bytes32 |
-| 10 | Positive candidate revision |
+| 10 | Positive candidate revision; a new candidate has a higher revision than every earlier one for the same enrollment |
 | 11 | Operation ID: bytes16 |
 | 12–13 | Issued and expiry Unix milliseconds; expiry is later than issue |
 
@@ -99,11 +99,26 @@ The body is one unsigned tag:
 | 3 | Superseded: this candidate is no longer current |
 | 4 | Expired: the retained candidate is expired |
 | 5 | Incompatible: the locally supported contract cannot serve this operation |
+| 6 | Test queued: Root will send the test push. It does not say that the push arrives |
+| 7 | Test limited: Root queued a test for this phone less than 10 seconds ago |
+
+Tags 6 and 7 answer only a Test. A Test gets one of the tags 0, 5, 6 and 7.
 
 Proof committed is not mapping confirmed.
 Provider acceptance is not phone delivery.
 A previous mapping confirmation is not a current connectivity or desktop-presence claim.
 Do not return Mapping confirmed from a successful codec call, an enqueue future, or proof consumption alone.
+
+### Test
+
+The body is one wake identifier, bytes32, which the phone makes at random.
+Root sends it through the push relay as an ordinary wake to the phone of this connection.
+So the relay and Firebase cannot see that it is a test, and the relay needs no change.
+Only the phone knows the identifier. It then shows a test notification and fetches nothing.
+
+Root accepts a Test only from a phone with an active registration. Otherwise it answers Unavailable.
+It sends at most one test to a phone every 10 seconds, and drops a test that it cannot send within 60 seconds.
+A test has its own place in the queue. It never replaces the wake for a request.
 
 ## Integration and recovery requirements
 
@@ -124,7 +139,7 @@ Current enrollment and provider checks must surround actual publication, not onl
 
 ## Candidate evidence and remaining work
 
-Swift and Kotlin pass the same nine valid and twenty-two invalid fixtures.
+Swift and Kotlin pass the same twelve valid and twenty-four invalid fixtures.
 Focused controls check challenge exclusion, role separation, redaction, mutable input, scope matching and distinct outcome tags.
 The phone channel and native authority exchange also have focused controls.
 The native/JVM interoperability suite passes 69 controls, including direct and relay registration sessions.

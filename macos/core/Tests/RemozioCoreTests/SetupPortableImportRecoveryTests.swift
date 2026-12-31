@@ -116,7 +116,7 @@ final class SetupPortableImportRecoveryOwnerTests: XCTestCase, @unchecked Sendab
             if complete { try machine.completeServiceAccountPlan(services) }
             try machine.close()
             let owner = try SetupAccountOwner(openMachine: { try f.open() }, expectedReleaseDigest: f.release,
-                resume: { _, _ in throw Refused() }, accountCodePolicy: f.policy,
+                resume: { _, _ in throw Refused() }, accountCodePolicy: f.policy, pairingPolicy: .disabled,
                 lookupAccount: { uid in guard uid == f.identity.uid else { throw Refused() }; return f.identity })
             defer { try? owner.close() }
             let path = f.root.appendingPathComponent("machine/SharedSetupImport").path

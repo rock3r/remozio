@@ -6,6 +6,10 @@ import RemozioProtocol
 @testable import RemozioCore
 
 final class PairingSetupNetworkSessionTests: XCTestCase {
+    func testEachPairingCandidateHasRoomForOneReplacementConnection() {
+        XCTAssertEqual([1, 2, 8].map { PairingSetupListener.connectionLimit(candidates: $0) }, [2, 4, 16])
+    }
+
     private struct Fixture {
         let transport = P256.Signing.PrivateKey(), decision = P256.Signing.PrivateKey(), biometric = P256.Signing.PrivateKey()
         let authority = P256.Signing.PrivateKey(), macTransport = P256.Signing.PrivateKey()

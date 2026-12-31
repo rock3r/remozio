@@ -10,10 +10,11 @@ import android.system.OsConstants
 import android.util.AtomicFile
 import androidx.annotation.WorkerThread
 import dev.sebastiano.remozio.android.storage.ExclusiveFileOwner
+import dev.sebastiano.remozio.android.storage.hasSavedVersion
+import dev.sebastiano.remozio.android.storage.openSaved
 import dev.remozio.phone.enrollment.*
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileNotFoundException
 import java.security.KeyStore
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -22,17 +23,21 @@ import javax.crypto.SecretKeyFactory
 /** One exclusive owner. Invoke off the main thread and close when the enrollment host stops. */
 internal object AndroidEnrollmentStore {
     private const val KEY_ALIAS = "remozio.enrollment-storage.v1"
+    private val SECURE_HARDWARE = setOf(KeyProperties.SECURITY_LEVEL_STRONGBOX, KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT)
 
     @WorkerThread
     fun open(context: Context, maximumRecords: Int, maximumPlaintextBytes: Int): EncryptedEnrollmentStore =
         checkNotNull(open(context, maximumRecords, maximumPlaintextBytes, createIfAbsent = true))
 
-    /** Inventory reads never provision a key or reset an archive. Null means both are absent. */
+    /** Inventory reads never provision a key or reset an archive. Null means that no archive was ever stored. */
     @WorkerThread
     fun openExisting(context: Context, maximumRecords: Int, maximumPlaintextBytes: Int): EncryptedEnrollmentStore? =
         open(context, maximumRecords, maximumPlaintextBytes, createIfAbsent = false)
 
-    private fun open(context: Context, maximumRecords: Int, maximumPlaintextBytes: Int, createIfAbsent: Boolean): EncryptedEnrollmentStore? {
+    /** Only a test on an emulator, which has no secure hardware, passes its own [keyAlias] and [securityLevels]. */
+    @WorkerThread
+    internal fun open(context: Context, maximumRecords: Int, maximumPlaintextBytes: Int, createIfAbsent: Boolean,
+        keyAlias: String = KEY_ALIAS, securityLevels: Set<Int> = SECURE_HARDWARE): EncryptedEnrollmentStore? {
         EncryptedEnrollmentStore.validateConfiguration(maximumRecords, maximumPlaintextBytes)
         val app = context.applicationContext
         check(!app.isDeviceProtectedStorage)
@@ -44,34 +49,39 @@ internal object AndroidEnrollmentStore {
         val storage = EnrollmentFile(File(directory, "state"))
         try {
             val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-            val existingKey = store.containsAlias(KEY_ALIAS)
-            val existingArchive = storage.hasArchive()
-            val mode = enrollmentOpenMode(existingKey, existingArchive, createIfAbsent)
+            val mode = enrollmentOpenMode(store.containsAlias(keyAlias), storage.hasArchive(),
+                storage.firstSaveUnfinished(), createIfAbsent)
             if (mode == EnrollmentOpenMode.EMPTY) { storage.close(); return null }
             if (mode == EnrollmentOpenMode.CREATE) {
-                try { generate(strongBox = true) }
+                storage.beginFirstSave()
+                // Only an unfinished first save leaves a key here. It never protected a stored archive.
+                if (store.containsAlias(keyAlias)) store.deleteEntry(keyAlias)
+                try { generate(keyAlias, strongBox = true) }
                 catch (_: StrongBoxUnavailableException) {
-                    check(!store.containsAlias(KEY_ALIAS))
-                    generate(strongBox = false)
+                    check(!store.containsAlias(keyAlias))
+                    generate(keyAlias, strongBox = false)
                 }
             }
-            val key = store.getKey(KEY_ALIAS, null) as? SecretKey ?: throw EnrollmentStoreUnavailable()
+            val key = store.getKey(keyAlias, null) as? SecretKey ?: throw EnrollmentStoreUnavailable()
             val info = SecretKeyFactory.getInstance(key.algorithm, "AndroidKeyStore").getKeySpec(key, KeyInfo::class.java) as KeyInfo
             check(key.algorithm == KeyProperties.KEY_ALGORITHM_AES && key.encoded == null && key.format == null)
-            check(info.keystoreAlias == KEY_ALIAS && info.origin == KeyProperties.ORIGIN_GENERATED && info.keySize == 256)
-            check(info.securityLevel == KeyProperties.SECURITY_LEVEL_STRONGBOX || info.securityLevel == KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT)
+            check(info.keystoreAlias == keyAlias && info.origin == KeyProperties.ORIGIN_GENERATED && info.keySize == 256)
+            check(info.securityLevel in securityLevels)
             check(info.purposes == (KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT))
             check(info.blockModes.toSet() == setOf(KeyProperties.BLOCK_MODE_GCM))
             check(info.encryptionPaddings.toSet() == setOf(KeyProperties.ENCRYPTION_PADDING_NONE))
             check(!info.isUserAuthenticationRequired && !info.isUnlockedDeviceRequired)
             val cipher = EnrollmentCipher(key, maximumPlaintextBytes)
-            return if (existingKey) EncryptedEnrollmentStore.open(storage, cipher, maximumRecords)
+            val opened = if (mode == EnrollmentOpenMode.OPEN) EncryptedEnrollmentStore.open(storage, cipher, maximumRecords)
                 else EncryptedEnrollmentStore.create(storage, cipher, maximumRecords)
+            // Before any Mac is stored: from here on, a missing archive must be refused.
+            storage.endFirstSave()
+            return opened
         } catch (_: Exception) { storage.close(); throw EnrollmentStoreUnavailable() }
     }
 
-    private fun generate(strongBox: Boolean) {
-        val spec = KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+    private fun generate(keyAlias: String, strongBox: Boolean) {
+        val spec = KeyGenParameterSpec.Builder(keyAlias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
             .setKeySize(256).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
             .setRandomizedEncryptionRequired(true).setIsStrongBoxBacked(strongBox)
@@ -83,14 +93,26 @@ internal object AndroidEnrollmentStore {
 private class EnrollmentFile(private val file: File) : EnrollmentStorage {
     private val owner = ExclusiveFileOwner.acquire(File(file.path + ".lock"))
     private val atomic = AtomicFile(file)
+    private val firstSave = File(file.path + ".first")
     private var closed = false
+
+    /** True only while the first archive was never stored. A stored archive that disappears later does not count. */
+    fun firstSaveUnfinished() = firstSave.exists() && !atomic.hasSavedVersion()
+    fun beginFirstSave() {
+        // Sync an existing marker too: the last attempt may have stopped before its own sync.
+        firstSave.createNewFile()
+        syncDirectory(requireNotNull(file.parentFile))
+    }
+    fun endFirstSave() {
+        if (!firstSave.exists()) return
+        check(firstSave.delete())
+        syncDirectory(requireNotNull(file.parentFile))
+    }
+    /** Counts a lone ".new" file too: without the marker, it may follow an archive that disappeared. */
     fun hasArchive() = listOf(file, File(file.path + ".bak"), File(file.path + ".new")).any { it.exists() }
     @Synchronized override fun read(maximumBytes: Int): ByteArray? {
         check(!closed && maximumBytes > 0)
-        val input = try { atomic.openRead() } catch (failure: FileNotFoundException) {
-            if (!file.exists() && !File(file.path + ".bak").exists()) return null
-            throw failure
-        }
+        val input = atomic.openSaved() ?: return null
         return input.use {
             val output = ByteArrayOutputStream()
             val buffer = ByteArray(8192)

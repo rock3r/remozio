@@ -70,6 +70,11 @@ enum AuthorityPairingCommitReply {
     }
 }
 
+/// Values above every setup version report why Root opened no rendezvous.
+enum AuthorityPairingSetupHelloReply {
+    static let unavailableInterface: UInt64 = 65_536
+}
+
 struct InstalledPairingNegotiation: Sendable {
     let rendezvousID: Data
     let requiresLAN: Bool
@@ -83,6 +88,7 @@ enum PairingClientCall: Sendable {
     case setupHello, openV2(String, PairedPhoneSelection?, rendezvousID: Data?), stageV2(Data, UUID, Data)
     case phoneManagementHello, versionedPhoneManagementHello(UInt64)
     case managePhone(PairedPhoneOperation, Data, Data)
+    case allowedUsers(Data, Data)
 }
 
 enum PairingClientReply: Sendable {
@@ -150,6 +156,8 @@ private final class NativePairingClientDriver: PairingClientDriver, @unchecked S
             proxy.managePairedPhone(operation.rawValue, selection: selection, authorization: authorization) {
                 [self] in checked(.bytes($0), reply: reply)
             }
+        case .allowedUsers(let change, let authorization):
+            proxy.allowedTargetUsers(change, authorization: authorization) { [self] in checked(.bytes($0), reply: reply) }
         }
     }
     private func checked(_ value: PairingClientReply, reply: @Sendable (PairingClientReply) -> Void) {
@@ -232,6 +240,8 @@ public actor AuthorityPairingChannel {
     }
 
     private func pairedPhoneManagementSnapshot(maximumVersion: UInt64) async throws -> PairedPhoneSnapshot {
+        // Root drops the commit result agreement on every phone management hello.
+        usesCommitResult = false
         guard case .version(let version) = try await perform(.versionedPhoneManagementHello(maximumVersion)),
               (1...maximumVersion).contains(version) else { throw AuthorityPairingChannelError.unsupportedVersion }
         managesPhones = true
@@ -285,6 +295,7 @@ public actor AuthorityPairingChannel {
     }
 
     func negotiateExpiredRePairList() async throws {
+        usesCommitResult = false
         guard case .version(2) = try await perform(.versionedPhoneManagementHello(2)) else {
             throw AuthorityPairingChannelError.unsupportedVersion
         }
@@ -329,6 +340,24 @@ public actor AuthorityPairingChannel {
         }
     }
 
+    /// The users that approved commands may run as now.
+    public func allowedTargetUsers() async throws -> AllowedTargetUsers {
+        try AllowedTargetUsers.decode(bytes(await perform(.allowedUsers(Data(), Data()))))
+    }
+
+    /// Asks for the administrator password, then changes the list once. After a lost answer, read the list again.
+    public func changeAllowedTargetUsers(from shown: Set<UInt32>, to new: Set<UInt32>) async throws -> AllowedTargetUsers {
+        let change = try AllowedTargetUsersChange(shown: shown, new: new)
+        return try await withPhoneAdministrator { channel, authorization in
+            try await channel.changeAllowedTargetUsers(change, authorization: authorization)
+        }
+    }
+
+    func changeAllowedTargetUsers(_ change: AllowedTargetUsersChange, authorization: Data) async throws -> AllowedTargetUsers {
+        guard authorization.count == MemoryLayout<AuthorizationExternalForm>.size else { throw AuthorityPairingChannelError.invalidMessage }
+        return try AllowedTargetUsers.decode(bytes(await perform(.allowedUsers(change.encode(), authorization))))
+    }
+
     private func withPhoneAdministrator<Value>(
         _ administrator: (any MacPairingAdministrator)? = nil,
         _ operation: (isolated AuthorityPairingChannel, Data) async throws -> Value
@@ -351,6 +380,7 @@ public actor AuthorityPairingChannel {
 
     func requirePhoneManagement() async throws {
         if managesPhones { return }
+        usesCommitResult = false
         guard case .version(1) = try await perform(.phoneManagementHello) else {
             throw AuthorityPairingChannelError.unsupportedVersion
         }
@@ -385,14 +415,15 @@ public actor AuthorityPairingChannel {
                 trustedMinimum: context.minimumEnvelopeVersion), macAuthorityKey: context.authorityPublicKey,
             macTransportKey: context.transportPublicKey, transportKey: proposal.transportKey,
             decisionKey: proposal.decisionKey, biometricKey: proposal.biometricKey, enrollmentTag: Data(count: 32),
-            replacement: nil, expectedTrustRevision: Data(count: 16), issuedAtUnixMillis: 0, expiresAtUnixMillis: 1)
+            replacement: nil, expectedTrustRevision: Data(count: 16), issuedAtUnixMillis: 0, expiresAtUnixMillis: 1,
+            phoneName: proposal.phoneName)
         return try await stage(local, authorization: authorization)
     }
     /// Retain and show the returned transcript. The proposal's Mac-generated fields are replaced by Root.
     public func stage(_ proposal: PairingTranscript, authorization: Data) async throws -> PairingTranscript {
         guard proposal.replacement == nil else { throw AuthorityPairingChannelError.invalidMessage }
         let claims = try PairingPhoneProposal(phone: proposal.phone, transportKey: proposal.transportKey,
-            decisionKey: proposal.decisionKey, biometricKey: proposal.biometricKey)
+            decisionKey: proposal.decisionKey, biometricKey: proposal.biometricKey, phoneName: proposal.phoneName)
         return try await stage(claims, bytes: proposal.encode(), authorization: authorization)
     }
 
@@ -404,16 +435,23 @@ public actor AuthorityPairingChannel {
         catch AuthorityPairingChannelError.closed { throw AuthorityPairingChannelError.setupDiscoveryUnavailable }
         // Version 2 has no setup hello. Older Authorities can close the connection on this probe.
         switch compatibility {
-        case .version(2): return nil
+        case .version(2):
+            managesPhones = true
+            return nil
         case .version(let maximum) where (3...commitResultVersion).contains(maximum):
             let negotiation: InstalledPairingNegotiation?
             switch try await perform(.setupHello) {
             case .setupVersion(1, nil): negotiation = nil
+            case .setupVersion(AuthorityPairingSetupHelloReply.unavailableInterface, nil):
+                throw TransportPairingControlError.unavailableInterface
             case .setupVersion(let version, let id?) where (2...5).contains(version) && id.count == 16:
                 negotiation = InstalledPairingNegotiation(rendezvousID: id, requiresLAN: version == 3 || version == 5,
                     requiresDecisionProof: version >= 4)
             default: throw AuthorityPairingChannelError.invalidMessage
             }
+            // This hello also covers phone management. A second hello before the commit would make Root
+            // drop the commit result agreement, and Root would then refuse every re-pair.
+            managesPhones = true
             usesCommitResult = maximum == commitResultVersion
             return negotiation
         default: throw AuthorityPairingChannelError.unsupportedVersion
@@ -511,7 +549,7 @@ public actor AuthorityPairingChannel {
         switch call {
         case .hello: guard state == .opening else { throw AuthorityPairingChannelError.closed }
         case .context: guard state == .opening else { throw AuthorityPairingChannelError.closed }
-        case .setupHello, .openV2, .stageV2, .stage, .commit, .commitDual, .commitWithResult, .cancel, .phoneManagementHello, .versionedPhoneManagementHello, .managePhone:
+        case .setupHello, .openV2, .stageV2, .stage, .commit, .commitDual, .commitWithResult, .cancel, .phoneManagementHello, .versionedPhoneManagementHello, .managePhone, .allowedUsers:
             guard state == .open else { throw AuthorityPairingChannelError.closed }
         }
         guard pending == nil else { throw AuthorityPairingChannelError.busy }

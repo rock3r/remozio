@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import Observation
@@ -10,6 +11,8 @@ final class PresenceControls {
     private(set) var status: AuthorityPresenceStatus?
     private(set) var changing = false
     private(set) var configured = false
+    /// Until the first read ends, the other values say nothing about this Mac.
+    private(set) var checked = false
     private(set) var notice: String?
     @ObservationIgnored private var channel: AuthorityPresenceChannel?
     @ObservationIgnored private var worker: Task<Void, Never>?
@@ -17,17 +20,9 @@ final class PresenceControls {
     @ObservationIgnored private var incarnation: UUID?
     deinit { worker?.cancel(); channel?.abort() }
 
-    var headline: String {
-        guard let status else { return configured ? String(localized: "Mac service unavailable") : String(localized: "Not configured") }
-        switch status.state.mode {
-        case .automatic: return String(localized: "Automatic")
-        case .present: return String(localized: "Present")
-        case .away: return String(localized: "Away")
-        }
-    }
     var detail: String {
-        guard let status else { return configured ? String(localized: "Reconnect to read this Mac’s current state.") : String(localized: "Set up this Mac to control request delivery.") }
-        if status.routing.detectionLimited { return String(localized: "Presence detection is limited. You can set Present or Away here.") }
+        guard let status else { return configured ? String(localized: "Remozio is not running on this Mac.") : String(localized: "Set up command approvals on this Mac first.") }
+        if status.routing.detectionLimited { return String(localized: "Remozio cannot tell if you are at this Mac. You can choose where requests go.") }
         return status.routing.destination == .localMac ? String(localized: "New requests stay on this Mac.") : String(localized: "New requests go to your phones.")
     }
     func start() {
@@ -43,10 +38,7 @@ final class PresenceControls {
         guard !changing, channel != nil, status != nil else { return }
         changing = true; notice = nil
         defer { changing = false }
-        // Wait for the current refresh, then use its revision. Polling stops while this user action is pending.
-        while refreshing {
-            do { try await Task.sleep(for: .milliseconds(10)) } catch { return }
-        }
+        guard await waitForRefresh() else { return }
         guard let channel, let status, let id = incarnation else { return }
         do {
             let result = try await channel.setMode(mode, expectedRevision: status.state.revision)
@@ -59,10 +51,33 @@ final class PresenceControls {
             disconnect(id: id)
         }
     }
+    /// Cancels exactly this request. The result is a message only if the user must know something.
+    func cancel(_ requestID: Data) async -> String? {
+        let lost = String(localized: "Remozio did not answer. The menu shows whether the request still waits.")
+        guard !changing, channel != nil else { return lost }
+        changing = true
+        defer { changing = false }
+        guard await waitForRefresh(), let channel, let id = incarnation else { return lost }
+        do {
+            let result = try await channel.cancel(requestID: requestID)
+            if let current = try? await channel.current(), incarnation == id { status = current }
+            return result.message
+        } catch {
+            disconnect(id: id)
+            return lost
+        }
+    }
+    /// Polling stops while a user action is pending, so the action uses the newest revision.
+    private func waitForRefresh() async -> Bool {
+        while refreshing {
+            do { try await Task.sleep(for: .milliseconds(10)) } catch { return false }
+        }
+        return true
+    }
     private func refresh() async {
         guard !changing else { return }
         refreshing = true
-        defer { refreshing = false }
+        defer { refreshing = false; checked = true }
         if let channel, let id = incarnation {
             do {
                 let current = try await channel.current()
@@ -102,26 +117,120 @@ final class PresenceControls {
     }
 }
 
-struct PresenceSettingsSection: View {
-    let controls: PresenceControls
+/// What the request delivery controls show. The real values come only from `PresenceControls`.
+struct PresenceDisplay {
+    /// Nil while the service does not answer.
+    var mode: RoutingMode?
+    var detail: String
+    var changing = false
+    var notice: String?
+    var waiting = WaitingRequests.none
+    var available: Bool { mode != nil }
+}
+
+extension PresenceControls {
+    var display: PresenceDisplay { .init(mode: status?.state.mode, detail: detail, changing: changing, notice: notice,
+        waiting: status?.waiting ?? .none) }
+}
+
+extension WaitingRequestCancellation {
+    var message: String? {
+        switch self {
+        case .cancelled: nil
+        case .approved: String(localized: "This request was already approved. The command may be running, or it may have run.")
+        case .ended: String(localized: "This request has already ended.")
+        }
+    }
+}
+
+extension WaitingRequest {
+    var title: String {
+        let name = program ?? String(localized: "Unknown program"), minutes = ageMilliseconds / 60_000
+        return minutes == 0 ? String(localized: "\(name) · just now") : String(localized: "\(name) · \(Int(minutes)) min ago")
+    }
+}
+
+/// Each button keeps its own request, so a list that changes never moves Cancel to another one.
+struct WaitingRequestItems: View {
+    let waiting: WaitingRequests
+    let cancel: @MainActor (Data) async -> String?
+
     var body: some View {
-        Section("Request delivery") {
-            Text(controls.headline).font(.headline)
-            Text(controls.detail).foregroundStyle(.secondary)
-            HStack {
-                ForEach([RoutingMode.automatic, .present, .away], id: \.rawValue) { mode in
-                    Button(title(mode)) { Task { await controls.setMode(mode) } }
-                        .disabled(controls.status == nil || controls.changing)
+        if !waiting.shown.isEmpty {
+            Section("Waiting requests") {
+                ForEach(waiting.shown) { request in
+                    Menu {
+                        Button("Cancel Request") {
+                            Task { if let message = await cancel(request.id) { Self.show(message) } }
+                        }
+                    } label: { Text(verbatim: request.title) }
                 }
-            }
-            if let notice = controls.notice { Text(notice).foregroundStyle(.secondary) }
-            if controls.status != nil {
-                Text("Automatic and Present can only be set on this Mac.")
-                    .foregroundStyle(.secondary)
+                if waiting.notShown > 0 { Text("\(Int(waiting.notShown)) more") }
             }
         }
     }
-    private func title(_ mode: RoutingMode) -> String {
-        switch mode { case .automatic: String(localized: "Automatic"); case .present: String(localized: "Present"); case .away: String(localized: "Away") }
+
+    /// The menu is closed by now, so the answer needs its own window.
+    private static func show(_ message: String) {
+        let alert = NSAlert()
+        alert.messageText = message
+        NSApplication.shared.activate()
+        alert.runModal()
+    }
+}
+
+/// One choice, in Settings and in the menu bar.
+struct RequestDeliveryPicker: View {
+    let display: PresenceDisplay
+    let setMode: @MainActor (RoutingMode) async -> Void
+    var showsDetail = false
+
+    var body: some View {
+        Picker(selection: Binding(get: { display.mode }, set: { mode in
+            guard let mode, mode != display.mode else { return }
+            Task { await setMode(mode) }
+        })) {
+            if display.mode == nil { Text("Not available").tag(RoutingMode?.none) }
+            Text("Automatic").tag(RoutingMode?.some(.automatic))
+            Text("This Mac").tag(RoutingMode?.some(.present))
+            Text("My phones").tag(RoutingMode?.some(.away))
+        } label: {
+            Text("Send new requests to")
+            if showsDetail { Text(display.notice ?? display.detail) }
+        }
+        .disabled(!display.available || display.changing)
+    }
+}
+
+struct PresenceSettingsSection: View {
+    let display: PresenceDisplay
+    let setMode: @MainActor (RoutingMode) async -> Void
+
+    var body: some View { Section { RequestDeliveryPicker(display: display, setMode: setMode, showsDetail: true) } }
+}
+
+struct RemozioMenu: View {
+    @Environment(\.openWindow) private var openWindow
+    let display: PresenceDisplay
+    let setMode: @MainActor (RoutingMode) async -> Void
+    let cancel: @MainActor (Data) async -> String?
+
+    var body: some View {
+        WaitingRequestItems(waiting: display.waiting, cancel: cancel)
+        if display.available {
+            RequestDeliveryPicker(display: display, setMode: setMode).pickerStyle(.inline)
+        } else {
+            Text(display.detail)
+        }
+        if let notice = display.notice { Text(notice) }
+        Divider()
+        Button("Open Remozio") {
+            openWindow(id: "main")
+            NSApplication.shared.activate()
+        }
+        SettingsLink()
+        Divider()
+        Button("Quit Remozio") { NSApplication.shared.terminate(nil) }
+            .keyboardShortcut("q")
     }
 }

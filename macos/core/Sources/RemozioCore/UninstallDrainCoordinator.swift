@@ -2,15 +2,10 @@ import Darwin
 import Foundation
 import SQLite3
 
-/// The caller echoes an opaque offer ID and the displayed preview commitment.
-struct UninstallDrainRequest: Equatable, Sendable {
-    let offerID: UUID
-    let previewDigest: Data
-}
-
 public enum UninstallDrainStatus: UInt64, Sendable {
     case inactive = 0, admissionClosed = 1, activityQuiesced = 2, recoveryRequired = 3, retry = 4, cancelOnly = 5
     case removalCommitted = 6
+    case activityTimedOut = 7
 
     static func readFailure(_ error: Error) -> Self {
         if let lease = error as? JournalLeaseError {
@@ -50,50 +45,13 @@ final class UninstallDrainCoordinator {
         }
     }
 
-    final class Offer {
-        let request: UninstallDrainRequest
-        let preview: UninstallPreview
-        fileprivate let coordinator: UUID
-        fileprivate let caller: Caller
-        private let observe: () throws -> Caller
-        private let expires: ContinuousClock.Instant
-        private let now: () -> ContinuousClock.Instant
-        private let lock = NSLock()
-        private var used = false
-
-        fileprivate init(coordinator: UUID, preview: UninstallPreview, observe: @escaping () throws -> Caller,
-                         now: @escaping () -> ContinuousClock.Instant) throws {
-            self.coordinator = coordinator; self.preview = preview; self.observe = observe; self.now = now
-            caller = try observe()
-            try caller.requireConsoleUser()
-            expires = now() + SetupUninstallWire.offerLifetime
-            request = .init(offerID: UUID(), previewDigest: try UninstallDrainRecord.digest(preview))
-        }
-
-        fileprivate func requireCurrent() throws {
-            guard now() < expires else { throw UninstallDrainError.offerExpired }
-            guard try observe() == caller else { throw UninstallDrainError.wrongPeer }
-            try caller.requireConsoleUser()
-        }
-
-        fileprivate func consume(_ request: UninstallDrainRequest, coordinator: UUID) throws {
-            try lock.withLock {
-                guard !used, self.request == request, self.coordinator == coordinator else {
-                    throw UninstallDrainError.invalidOffer
-                }
-                used = true
-            }
-            try requireCurrent()
-        }
-    }
-
-    private let id = UUID()
     private let journal: UninstallDrainJournal
     private let placement: ReleaseDestinationLease
     private let admission: Admission
-    private let capture: () throws -> UninstallPreview
+    private let capturePreview: (PackageBootstrap.SignedReleaseReuse?) throws -> UninstallPreview
     private let requireRemovalPermission: () throws -> Void
     private let verifyInstalledScope: (UninstallDrainRecord) throws -> Void
+    private let releaseReuse: PackageBootstrap.SignedReleaseReuse?
 
     private enum Admission {
         case registered(UpdateActivationAdmission, UpdateAdmissionLockIdentity)
@@ -112,10 +70,12 @@ final class UninstallDrainCoordinator {
     private init(journal: UninstallDrainJournal, placement: ReleaseDestinationLease,
                  admission: Admission, requireRemovalPermission: @escaping () throws -> Void,
                  verifyInstalledScope: @escaping (UninstallDrainRecord) throws -> Void,
-                 capture: @escaping () throws -> UninstallPreview) {
+                 capture: @escaping (PackageBootstrap.SignedReleaseReuse?) throws -> UninstallPreview,
+                 releaseReuse: PackageBootstrap.SignedReleaseReuse? = nil) {
         self.journal = journal; self.placement = placement
         self.admission = admission; self.requireRemovalPermission = requireRemovalPermission
-        self.verifyInstalledScope = verifyInstalledScope; self.capture = capture
+        self.verifyInstalledScope = verifyInstalledScope; self.capturePreview = capture
+        self.releaseReuse = releaseReuse
     }
 
     static func open(configuration: AdministrativeSetupConfiguration) throws -> Self {
@@ -131,6 +91,7 @@ final class UninstallDrainCoordinator {
         let directory = try ProtectedSetupDirectory(anchor: "/", relativePath: String(path.dropFirst()),
             owner: 0, createIfMissing: false)
         let placement = try ReleaseDestinationLease.acquire(path: path)
+        let releaseReuse = PackageBootstrap.SignedReleaseReuse(requiresSnapshot: true)
         func registration() throws -> UpdateAdmissionLockIdentity? {
             try readRegistration(placement: placement, macID: configuration.macID,
                 installationID: configuration.installationID, releaseDigest: configuration.releaseDigest) {
@@ -161,20 +122,20 @@ final class UninstallDrainCoordinator {
                       try AdministrativeSetupConfiguration.load(path: AdministrativeSetupConfiguration.startupPath).canonicalBytes
                         == configuration.canonicalBytes else { throw UninstallDrainError.wrongInstallation }
                 try verifyBoundary()
-            }, capture: {
+            }, capture: { reuse in
                 let current = try AdministrativeSetupConfiguration.load(path: AdministrativeSetupConfiguration.startupPath)
                 guard current.canonicalBytes == configuration.canonicalBytes else {
                     throw UninstallDrainError.wrongInstallation
                 }
                 try verifyBoundary()
-                let preview = try PackageBootstrap.previewUninstall(profile)
+                let preview = try PackageBootstrap.previewUninstall(profile, tracePreview: true, releaseReuse: reuse)
                 guard preview.macID == configuration.macID, preview.installationID == configuration.installationID,
                       preview.releaseDigest == configuration.releaseDigest,
                       try AdministrativeSetupConfiguration.load(path: AdministrativeSetupConfiguration.startupPath).canonicalBytes
                         == current.canonicalBytes else { throw UninstallDrainError.wrongInstallation }
                 try verifyBoundary()
                 return preview
-            })
+            }, releaseReuse: releaseReuse)
     }
 
     private static func readRegistration(placement: ReleaseDestinationLease, macID: Data, installationID: Data,
@@ -186,13 +147,6 @@ final class UninstallDrainCoordinator {
         defer { try? store.close() }
         return try store.uninstallAdmissionRegistration(in: placement, installationID: installationID,
             releaseDigest: releaseDigest)?.machine
-    }
-
-    func offer(invocation: XPCInvocationGuard, willStage: (SetupUninstallDiagnostics.Stage) -> Void) throws -> Offer {
-        guard journal.owner == 0 else { throw JournalLeaseError.rootRequired }
-        willStage(.console)
-        let console = try SetupRunConsole(changed: {})
-        return try offer(observe: { try Self.caller(invocation: invocation, console: console) }, now: { .now }, willStage: willStage)
     }
 
     private static func caller(invocation: XPCInvocationGuard, console: SetupRunConsole) throws -> Caller {
@@ -216,7 +170,11 @@ final class UninstallDrainCoordinator {
         willStage(.operatorIdentity)
         let peer = try Self.caller(invocation: invocation, console: console)
         willStage(.readDrain)
-        let status = readStatus()
+        let status = readStatusReusingRelease()
+        if status == .inactive {
+            willStage(.fullDiskAccess)
+            try requireRemovalPermission()
+        }
         willStage(.operatorRecheck)
         guard try Self.caller(invocation: invocation, console: console) == peer else { throw UninstallDrainError.wrongPeer }
         return status
@@ -225,28 +183,15 @@ final class UninstallDrainCoordinator {
     func statusOwned() throws -> UninstallDrainStatus {
         try RuntimeMaintenanceOwnedControl.require()
         guard journal.owner == getuid() else { throw UninstallDrainError.wrongPeer }
-        return readStatus()
+        let current = readStatusReusingRelease()
+        if current == .inactive { try requireRemovalPermission() }
+        return current
     }
 
-    func removalScope(invocation: XPCInvocationGuard) throws -> UninstallPreview? {
-        guard journal.owner == 0 else { throw JournalLeaseError.rootRequired }
-        let console = try SetupRunConsole(changed: {})
-        let peer = try Self.caller(invocation: invocation, console: console)
-        guard let record = try journal.read(), record.phase == .activityQuiesced,
-              record.initiatingOwner == peer.owner else { return nil }
-        let preview: UninstallPreview
-        if let plan = try verifiedRemovalPlan(record) {
-            guard try UninstallFinalizerHandoff.canPrepare(plan) else { return nil }
-            preview = plan.preview
-        } else {
-            preview = try capture()
-        }
-        guard try UninstallDrainRecord.digest(preview) == record.previewDigest,
-              try journal.read() == record else { throw UninstallDrainError.stalePreview }
-        guard try Self.caller(invocation: invocation, console: console) == peer else {
-            throw UninstallDrainError.wrongPeer
-        }
-        return preview
+    /// Status polls run about once a second during the drain. They reuse the signed-release evidence (#1239).
+    private func readStatusReusingRelease() -> UninstallDrainStatus {
+        guard let releaseReuse else { return readStatus() }
+        return releaseReuse.scoped(fresh: false, caller: .status) { readStatus() }
     }
 
     private func readStatus() -> UninstallDrainStatus {
@@ -260,7 +205,7 @@ final class UninstallDrainCoordinator {
             }
             do {
                 if try verifiedRemovalPlan(record) != nil { return .removalCommitted }
-                try requireCurrent(record)
+                try requireCurrent(record, capture: capture)
             }
             catch UninstallDrainError.stalePreview {
                 try requireInstallation(record)
@@ -273,18 +218,21 @@ final class UninstallDrainCoordinator {
         } catch { return .readFailure(error) }
     }
 
-    func begin(_ request: UninstallDrainRequest, offer: Offer, authorization: Data,
-               invocation: XPCInvocationGuard) throws -> Session {
-        guard journal.owner == 0, offer.caller.incarnation == invocation.incarnation,
-              offer.caller.peer == (try invocation.withRetainedConnection { _, _, peer in peer }) else { throw UninstallDrainError.wrongPeer }
-        return try begin(request, offer: offer, authorize: {
+    func begin(authorization: Data, invocation: XPCInvocationGuard,
+               willStage: (SetupUninstallDiagnostics.Stage) -> Void) throws -> Session {
+        guard journal.owner == 0 else { throw JournalLeaseError.rootRequired }
+        willStage(.console)
+        let console = try SetupRunConsole(changed: {})
+        return try begin(observe: { try Self.caller(invocation: invocation, console: console) }, authorize: {
             try SetupAdministratorAuthorization.validate(externalForm: authorization, invocation: invocation)
-        })
+        }, willStage: willStage)
     }
 
     // Ordinary-owner tests can drive consent checks but cannot mint a native caller or use the installed store.
     static func openOwned(anchor: String, relativeDirectory: String, expected: UpdateAdmissionLockIdentity,
                           requireRemovalPermission: @escaping () throws -> Void = {},
+                          releaseReuse: PackageBootstrap.SignedReleaseReuse? = nil,
+                          captureWithReuse: ((PackageBootstrap.SignedReleaseReuse?) throws -> UninstallPreview)? = nil,
                           capture: @escaping () throws -> UninstallPreview) throws -> Self {
         try RuntimeMaintenanceOwnedControl.require()
         let owner = getuid()
@@ -297,7 +245,7 @@ final class UninstallDrainCoordinator {
             admission: .registered(admission, expected), requireRemovalPermission: requireRemovalPermission,
             verifyInstalledScope: { record in
                 guard record.boundary == .registered(expected) else { throw UninstallDrainError.wrongInstallation }
-            }, capture: capture)
+            }, capture: captureWithReuse ?? { _ in try capture() }, releaseReuse: releaseReuse)
     }
 
     static func openLegacyOwned(anchor: String, relativeDirectory: String, macID: Data, installationID: Data,
@@ -321,66 +269,73 @@ final class UninstallDrainCoordinator {
                       record.installationID == installationID, record.releaseDigest == releaseDigest else {
                     throw UninstallDrainError.wrongInstallation
                 }
-            }, capture: {
+            }, capture: { _ in
                 try legacy.validate()
                 return try capture()
             })
     }
 
-    func offerOwned(observe: @escaping () throws -> Caller,
-                    now: @escaping () -> ContinuousClock.Instant = { .now }) throws -> Offer {
+    func beginOwned(observe: () throws -> Caller, authorize: () throws -> Void) throws -> Session {
         try RuntimeMaintenanceOwnedControl.require()
         guard journal.owner == getuid() else { throw UninstallDrainError.wrongPeer }
-        return try offer(observe: observe, now: now)
+        return try begin(observe: observe, authorize: authorize)
     }
 
-    func beginOwned(_ request: UninstallDrainRequest, offer: Offer, authorize: () throws -> Void) throws -> Session {
-        try RuntimeMaintenanceOwnedControl.require()
-        guard journal.owner == getuid() else { throw UninstallDrainError.wrongPeer }
-        return try begin(request, offer: offer, authorize: authorize)
+    private func begin(observe: () throws -> Caller, authorize: () throws -> Void,
+                       willStage: (SetupUninstallDiagnostics.Stage) -> Void = { _ in }) throws -> Session {
+        // The drain loop repeats the preview; only its first capture in this call checks the signature (#1236).
+        // The evidence stays for the status polls that follow (#1239).
+        guard let releaseReuse else { return try beginScoped(observe: observe, authorize: authorize, willStage: willStage) }
+        return try releaseReuse.scoped(fresh: true, caller: .begin) { try beginScoped(observe: observe, authorize: authorize, willStage: willStage) }
     }
 
-    private func offer(observe: @escaping () throws -> Caller, now: @escaping () -> ContinuousClock.Instant,
-                       willStage: (SetupUninstallDiagnostics.Stage) -> Void = { _ in }) throws -> Offer {
+    private func beginScoped(observe: () throws -> Caller, authorize: () throws -> Void,
+                             willStage: (SetupUninstallDiagnostics.Stage) -> Void) throws -> Session {
+        willStage(.operatorIdentity)
+        let peer = try observe()
+        try peer.requireConsoleUser()
         willStage(.readDrain)
         guard try journal.read() == nil else { throw UninstallDrainError.alreadyStarted }
-        if case .legacy = admission, try removalJournal.plan() != nil { throw UninstallDrainError.invalidRecord }
-        willStage(.operatorIdentity)
-        let before = try observe()
-        try before.requireConsoleUser()
+        guard try removalJournal.plan() == nil else { throw UninstallDrainError.invalidRecord }
+        if case .legacy(let legacy) = admission { try legacy.validate() }
         willStage(.fullDiskAccess)
         try requireRemovalPermission()
+        willStage(.authorization)
+        try authorize()
+        willStage(.operatorRecheck)
+        guard try observe() == peer else { throw UninstallDrainError.wrongPeer }
         willStage(.preview)
         let preview = try capture()
-        willStage(.operatorRecheck)
-        let offer = try Offer(coordinator: id, preview: preview, observe: observe, now: now)
-        guard offer.caller == before else { throw UninstallDrainError.wrongPeer }
-        return offer
-    }
-
-    private func begin(_ request: UninstallDrainRequest, offer: Offer, authorize: () throws -> Void) throws -> Session {
-        try offer.consume(request, coordinator: id)
-        try requireRemovalPermission()
-        let record = try UninstallDrainRecord(phase: .admissionClosed, preview: offer.preview, boundary: boundary,
-            initiatingOwner: offer.caller.owner)
+        let record = try UninstallDrainRecord(phase: .admissionClosed, preview: preview, boundary: boundary,
+            initiatingOwner: peer.owner)
         func commit(_ drain: Drain, validateActivity: () throws -> Void) throws -> Session {
             func verify() throws {
+                willStage(.validateDrain)
                 try validateActivity()
                 try drain.validate(in: placement)
-                guard try capture() == offer.preview else { throw UninstallDrainError.stalePreview }
-                try offer.requireCurrent()
+                willStage(.preview)
+                guard try capture() == preview else { throw UninstallDrainError.stalePreview }
+                willStage(.operatorRecheck)
+                guard try observe() == peer else { throw UninstallDrainError.wrongPeer }
+                willStage(.validateDrain)
                 try drain.validate(in: placement)
                 try validateActivity()
+                willStage(.publishDrain)
             }
-            try withLegacyFence(verifying: verify) {
-                if case .legacy = admission, try removalJournal.plan() != nil { throw UninstallDrainError.invalidRecord }
+            willStage(.publishDrain)
+            try withUninstallFence(verifying: verify) {
+                guard try journal.read() == nil, try removalJournal.plan() == nil else {
+                    throw UninstallDrainError.alreadyStarted
+                }
                 try journal.append(record, verifying: verify, beforePublication: {
-                    try authorize()
+                    willStage(.fullDiskAccess)
                     try requireRemovalPermission()
+                    willStage(.publishDrain)
                 })
             }
-            return Session(coordinator: self, initial: record, drain: drain, initiatingCaller: offer.caller)
+            return Session(coordinator: self, initial: record, drain: drain, initiatingCaller: peer)
         }
+        willStage(.acquireAdmission)
         switch admission {
         case .registered(let registered, let identity):
             return try commit(.registered(registered.beginUninstallDrain(), identity), validateActivity: {})
@@ -420,7 +375,7 @@ final class UninstallDrainCoordinator {
         }
         try verify()
         // Retain the already-published record through the verified directory before acknowledging recovery.
-        try withLegacyFence(verifying: verify) {
+        try withUninstallFence(verifying: verify) {
             guard try journal.read() == record else { throw UninstallDrainError.invalidRecord }
             _ = try AdministrativeSetupPublication.publish(record.bytes, file: .uninstallDrain(record.phase),
                 directory: journal.directory, owner: journal.owner, verify: verify)
@@ -429,9 +384,8 @@ final class UninstallDrainCoordinator {
             initiatingCaller: nil, cancelOnly: cancelOnly)
     }
 
-    private func withLegacyFence(verifying verify: () throws -> Void, _ operation: () throws -> Void) throws {
-        if case .legacy = admission { try journal.withExclusiveFence(verifying: verify, operation) }
-        else { try operation() }
+    private func withUninstallFence(verifying verify: () throws -> Void, _ operation: () throws -> Void) throws {
+        try journal.withExclusiveFence(verifying: verify, operation)
     }
 
     private func requireInstallation(_ record: UninstallDrainRecord) throws {
@@ -446,8 +400,27 @@ final class UninstallDrainCoordinator {
         .init(directory: journal.directory, owner: journal.owner)
     }
 
+    private func capture() throws -> UninstallPreview { try capturePreview(releaseReuse) }
+
+    private func verifyForDrainProgressReusingRelease(_ record: UninstallDrainRecord) throws {
+        guard let releaseReuse else {
+            SetupUninstallDiagnostics.recordReleaseReuseLookup(miss: "not_configured", openScopes: 0)
+            return try verifyForDrainProgress(record)
+        }
+        try releaseReuse.scoped(fresh: false, caller: .drainPoll) { try verifyForDrainProgress(record) }
+    }
+
+    private func reusingReleaseForPublication(_ body: () throws -> Void) throws {
+        guard let releaseReuse else { return try body() }
+        try releaseReuse.scoped(fresh: true, caller: .drainPublish, body)
+    }
+
     private func verifyForDrainProgress(_ record: UninstallDrainRecord) throws {
-        if try verifiedRemovalPlan(record) == nil { try requireCurrent(record) }
+        try verifyForDrainProgress(record, capture: capture)
+    }
+
+    private func verifyForDrainProgress(_ record: UninstallDrainRecord, capture: () throws -> UninstallPreview) throws {
+        if try verifiedRemovalPlan(record) == nil { try requireCurrent(record, capture: capture) }
     }
 
     private func verifiedRemovalPlan(_ record: UninstallDrainRecord) throws -> UninstallRemovalPlan? {
@@ -465,7 +438,7 @@ final class UninstallDrainCoordinator {
         guard try coordinator.verifiedRemovalPlan(plan.drain) == plan else { throw UninstallDrainError.invalidRecord }
     }
 
-    private func requireCurrent(_ record: UninstallDrainRecord) throws {
+    private func requireCurrent(_ record: UninstallDrainRecord, capture: () throws -> UninstallPreview) throws {
         guard try UninstallDrainRecord(phase: record.phase, preview: capture(), boundary: boundary,
             initiatingOwner: record.initiatingOwner) == record else {
             throw UninstallDrainError.stalePreview
@@ -609,6 +582,20 @@ final class UninstallDrainCoordinator {
             }
         }
 
+        func abortBeforeRemoval() throws {
+            try lock.withLock {
+                guard case .draining(let drain) = state else { throw UninstallDrainError.removalCommitted }
+                func verify() throws {
+                    try drain.validate(in: coordinator.placement)
+                    try coordinator.requireInstallation(initial)
+                }
+                try coordinator.journal.withExclusiveFence(verifying: verify) {
+                    try coordinator.journal.cancel(initial, verifying: verify)
+                }
+                closeLocked()
+            }
+        }
+
         func detachCaller(_ incarnation: UUID) {
             lock.withLock {
                 if initiatingCaller?.incarnation == incarnation { initiatingCaller = nil }
@@ -626,13 +613,29 @@ final class UninstallDrainCoordinator {
             state = .cancelled
         }
 
-        func prepareFinalizer(previewDigest: Data, invocation: XPCInvocationGuard, authorization: Data,
-                              policy: AuthorityCodePolicy, willStage: (SetupUninstallDiagnostics.Stage) -> Void)
+        private let hostProofSession = UUID()
+
+        func hostProofScope(invocation: XPCInvocationGuard) throws -> SetupUninstallHostProof.Scope? {
+            try lock.withLock {
+                guard case .holding(let hold) = state else { return nil }
+                try hold.validate(in: coordinator.placement)
+                guard let plan = try coordinator.verifiedRemovalPlan(initial) else { return nil }
+                let console = try SetupRunConsole(changed: {})
+                let caller = try UninstallDrainCoordinator.caller(invocation: invocation, console: console)
+                guard caller.owner == initial.initiatingOwner, initiatingCaller == nil || initiatingCaller == caller else {
+                    throw UninstallDrainError.wrongPeer
+                }
+                return .init(session: hostProofSession, caller: caller, plan: plan)
+            }
+        }
+
+        func prepareFinalizer(invocation: XPCInvocationGuard, policy: AuthorityCodePolicy,
+                              beforeArm: () throws -> Void, willStage: (SetupUninstallDiagnostics.Stage) -> Void)
             throws -> UninstallFinalizerHandoff.Armed? {
-            guard previewDigest == initial.previewDigest else { throw UninstallDrainError.stalePreview }
-            let progress = try advanceRemovalPreparation(invocation: invocation, authorization: authorization,
+            let progress = try advanceRemovalPreparation(invocation: invocation,
                 policy: policy, willStage: willStage)
             guard progress == .readyForFinalizer else { return nil }
+            try beforeArm()
             willStage(.finalizerArm)
             let console = try SetupRunConsole(changed: {})
             return try lock.withLock {
@@ -648,20 +651,19 @@ final class UninstallDrainCoordinator {
                     guard try UninstallDrainCoordinator.caller(invocation: invocation, console: console) == caller,
                           try journal.plan() == plan else { throw UninstallDrainError.wrongPeer }
                     try coordinator.verifyForDrainProgress(plan.drain)
-                    try SetupAdministratorAuthorization.validate(externalForm: authorization, invocation: invocation)
                 }
                 return try UninstallFinalizerHandoff.arm(plan: plan, sourceJournal: journal,
                     until: .now + .seconds(30), verify: verify)
             }
         }
 
-        func advanceRemovalPreparation(invocation: XPCInvocationGuard, authorization: Data,
+        private func advanceRemovalPreparation(invocation: XPCInvocationGuard,
                                        policy: AuthorityCodePolicy, willStage: (SetupUninstallDiagnostics.Stage) -> Void)
             throws -> UninstallRemovalExecution.Progress {
             guard coordinator.journal.owner == 0 else { throw JournalLeaseError.rootRequired }
             willStage(.commitRemoval)
             let console = try SetupRunConsole(changed: {})
-            _ = try commitRemoval(invocation: invocation, authorization: authorization)
+            _ = try commitRemoval(observe: { try UninstallDrainCoordinator.caller(invocation: invocation, console: console) })
             willStage(.effectPlan)
             return try lock.withLock {
                 guard case .holding(let hold) = state else { throw UpdateAdmissionBarrierError.busy }
@@ -679,7 +681,6 @@ final class UninstallDrainCoordinator {
                     guard try UninstallDrainCoordinator.caller(invocation: invocation, console: console) == peer,
                           try journal.plan() == plan else { throw UninstallDrainError.wrongPeer }
                     try coordinator.verifyForDrainProgress(plan.drain)
-                    try SetupAdministratorAuthorization.validate(externalForm: authorization, invocation: invocation)
                 }
                 try verify()
                 return try hold.withExclusiveActivity(in: coordinator.placement) { activity in
@@ -692,20 +693,13 @@ final class UninstallDrainCoordinator {
             }
         }
 
-        func commitRemoval(invocation: XPCInvocationGuard, authorization: Data) throws -> UninstallRemovalPlan {
-            guard coordinator.journal.owner == 0 else { throw JournalLeaseError.rootRequired }
-            let console = try SetupRunConsole(changed: {})
-            return try commitRemoval(observe: { try UninstallDrainCoordinator.caller(invocation: invocation, console: console) },
-                authorize: { try SetupAdministratorAuthorization.validate(externalForm: authorization, invocation: invocation) })
-        }
-
-        func commitRemovalOwned(observe: () throws -> Caller, authorize: () throws -> Void) throws -> UninstallRemovalPlan {
+        func commitRemovalOwned(observe: () throws -> Caller) throws -> UninstallRemovalPlan {
             try RuntimeMaintenanceOwnedControl.require()
             guard coordinator.journal.owner == getuid() else { throw UninstallDrainError.wrongPeer }
-            return try commitRemoval(observe: observe, authorize: authorize)
+            return try commitRemoval(observe: observe)
         }
 
-        private func commitRemoval(observe: () throws -> Caller, authorize: () throws -> Void) throws -> UninstallRemovalPlan {
+        private func commitRemoval(observe: () throws -> Caller) throws -> UninstallRemovalPlan {
             try lock.withLock {
                 guard case .holding(let hold) = state else { throw UpdateAdmissionBarrierError.busy }
                 let peer = try observe()
@@ -714,32 +708,39 @@ final class UninstallDrainCoordinator {
                     throw UninstallDrainError.wrongPeer
                 }
                 let finished = initial.recording(.activityQuiesced)
-                func verify() throws {
+                func verify(reuse: PackageBootstrap.SignedReleaseReuse?) throws {
                     try hold.validate(in: coordinator.placement)
                     guard try observe() == peer, try coordinator.journal.read() == finished else {
                         throw UninstallDrainError.invalidRecord
                     }
-                    try coordinator.verifyForDrainProgress(finished)
+                    try coordinator.verifyForDrainProgress(finished) { try coordinator.capturePreview(reuse) }
                 }
 
-                try verify()
-                try authorize()
-                try coordinator.requireRemovalPermission()
-                var retained: UninstallRemovalPlan?
-                try coordinator.journal.withExclusiveFence(verifying: verify) {
-                    let journal = coordinator.removalJournal
-                    let plan: UninstallRemovalPlan
-                    if let existing = try journal.plan() {
-                        plan = existing
-                    } else {
-                        plan = try UninstallRemovalPlan(drain: finished, preview: coordinator.capture())
-                    }
+                // This scope belongs to this commit alone, even when status polls overlap it.
+                let release = PackageBootstrap.SignedReleaseReuse(requiresSnapshot: true)
+                func verifyFull() throws { try verify(reuse: nil) }
+                func verifyRead() throws { try verify(reuse: release) }
+
+                return try release.scoped(fresh: true, caller: .commitRemoval) {
+                    try verifyRead()
                     try coordinator.requireRemovalPermission()
-                    try journal.retain(plan, verify: verify)
-                    retained = plan
+                    var retained: UninstallRemovalPlan?
+                    try coordinator.journal.withExclusiveFence(verifying: verifyFull, verifyingRetained: verifyRead) {
+                        let journal = coordinator.removalJournal
+                        let plan: UninstallRemovalPlan
+                        if let existing = try journal.plan() {
+                            plan = existing
+                        } else {
+                            // This preview reads the complete state again. The full check before publication covers the plan.
+                            plan = try UninstallRemovalPlan(drain: finished, preview: coordinator.capturePreview(release))
+                        }
+                        try coordinator.requireRemovalPermission()
+                        try journal.retain(plan, verify: verifyFull, verifyPreflight: verifyRead)
+                        retained = plan
+                    }
+                    guard let retained else { throw UninstallDrainError.invalidRecord }
+                    return retained
                 }
-                guard let retained else { throw UninstallDrainError.invalidRecord }
-                return retained
             }
         }
 
@@ -750,7 +751,8 @@ final class UninstallDrainCoordinator {
                 switch state {
                 case .draining(let drain):
                     try drain.validate(in: coordinator.placement)
-                    try coordinator.verifyForDrainProgress(initial)
+                    // Reuse signed evidence while activity drains (#1239).
+                    try coordinator.verifyForDrainProgressReusingRelease(initial)
                     guard let lease = try drain.acquireQuiescence() else { return .waitingForActivity }
                     state = .holding(lease)
                     hold = lease
@@ -759,12 +761,22 @@ final class UninstallDrainCoordinator {
                 case .cancelling, .cancelled: throw JournalLeaseError.invalidated
                 }
                 let finished = initial.recording(.activityQuiesced)
+                var publishing = false
                 func verify() throws {
                     try hold.validate(in: coordinator.placement)
-                    try coordinator.verifyForDrainProgress(initial)
+                    // A status poll on another thread can store shared evidence at any time, so the check before
+                    // publication ignores it.
+                    let reuse = publishing ? nil : coordinator.releaseReuse
+                    publishing = false
+                    try coordinator.verifyForDrainProgress(initial) { try coordinator.capturePreview(reuse) }
                 }
-                try coordinator.withLegacyFence(verifying: verify) {
-                    try coordinator.journal.append(finished, verifying: verify)
+                try coordinator.reusingReleaseForPublication {
+                    try coordinator.withUninstallFence(verifying: verify) {
+                        try coordinator.journal.append(finished, verifying: verify, beforePublication: {
+                            // Check the signature in full after staging the record and before publishing it.
+                            publishing = true
+                        })
+                    }
                 }
                 return .activityQuiesced
             }

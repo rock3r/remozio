@@ -292,7 +292,7 @@ final class PortableSetupImportNativeTests: XCTestCase, @unchecked Sendable {
         let bridge = GatewaySetupImportedRuntimeOperations(initialize: { _, _, _, _ in throw Refused() },
             activate: { _, _, _, _, _ in throw Refused() })
         let owner = try SetupAccountOwner(openMachine: { try f.open() }, expectedReleaseDigest: f.release,
-            resume: { _, _ in throw Refused() }, accountCodePolicy: f.policy,
+            resume: { _, _ in throw Refused() }, accountCodePolicy: f.policy, pairingPolicy: .disabled,
             lookupAccount: { uid in guard uid == f.identity.uid else { throw Refused() }; return f.identity },
             importedGatewayOperation: bridge)
         defer { try? owner.close() }
@@ -376,7 +376,7 @@ final class PortableSetupImportNativeTests: XCTestCase, @unchecked Sendable {
         let bridge = GatewaySetupImportedRuntimeOperations(initialize: { _, _, _, _ in throw Refused() },
             activate: { _, _, _, _, _ in throw Refused() })
         let owner = try SetupAccountOwner(openMachine: { try f.open() }, expectedReleaseDigest: f.release,
-            resume: { _, _ in throw Refused() }, accountCodePolicy: f.policy,
+            resume: { _, _ in throw Refused() }, accountCodePolicy: f.policy, pairingPolicy: .disabled,
             lookupAccount: { uid in guard uid == f.identity.uid else { throw Refused() }; return f.identity }, importedGatewayOperation: bridge)
         defer { try? owner.close() }
         let requirement = try testRequirement(), server = try Server(owner: owner, requirement: requirement)
@@ -407,7 +407,7 @@ final class PortableSetupImportNativeTests: XCTestCase, @unchecked Sendable {
         try fixture.replace(sent, previous: prepared); try fixture.replace(rejected, previous: sent)
         let bridge = GatewaySetupImportedRuntimeOperations(initialize: { _, _, _, _ in throw Refused() }, activate: { _, _, _, _, _ in throw Refused() })
         let owner = try SetupAccountOwner(openMachine: { try f.open() }, expectedReleaseDigest: f.release,
-            resume: { _, _ in throw Refused() }, accountCodePolicy: f.policy,
+            resume: { _, _ in throw Refused() }, accountCodePolicy: f.policy, pairingPolicy: .disabled,
             lookupAccount: { uid in guard uid == f.identity.uid else { throw Refused() }; return f.identity }, importedGatewayOperation: bridge)
         return (fixture, owner)
     }
@@ -531,7 +531,7 @@ final class PortableSetupImportNativeTests: XCTestCase, @unchecked Sendable {
             let activity = try ReleaseActivityFixture(), installer = try activity.open(), gate = WorkGate()
             let bridge = GatewaySetupImportedRuntimeOperations(initialize: { _, _, _, _ in throw Refused() }, activate: { _, _, _, _, _ in throw Refused() })
             let owner = try SetupAccountOwner(openMachine: { try f.open() }, expectedReleaseDigest: f.release,
-                resume: { _, _ in throw Refused() }, accountCodePolicy: f.policy,
+                resume: { _, _ in throw Refused() }, accountCodePolicy: f.policy, pairingPolicy: .disabled,
                 lookupAccount: { uid in guard uid == f.identity.uid else { throw Refused() }; return f.identity },
                 releaseActivity: activity.open(), importedGatewayOperation: bridge)
             defer { gate.release(); try? owner.close() }
@@ -616,7 +616,7 @@ final class PortableSetupImportNativeTests: XCTestCase, @unchecked Sendable {
         let bridge = GatewaySetupImportedRuntimeOperations(initialize: { _, _, _, _ in throw Refused() },
             activate: { _, _, _, _, _ in throw Refused() })
         let owner = try SetupAccountOwner(openMachine: { try gate.beforeOpen(); return try f.open() }, expectedReleaseDigest: f.release,
-            resume: { _, _ in throw Refused() }, accountCodePolicy: f.policy,
+            resume: { _, _ in throw Refused() }, accountCodePolicy: f.policy, pairingPolicy: .disabled,
             lookupAccount: { uid in guard uid == f.identity.uid else { throw Refused() }; return f.identity },
             releaseActivity: activity.open(), importedGatewayOperation: bridge)
         defer { gate.release(); try? owner.close() }

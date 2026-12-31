@@ -14,6 +14,8 @@ public enum MacSetupServiceNotice: Equatable, Sendable { case inspectionFailed, 
 protocol MacSetupServiceDriver: Sendable {
     func inspect() async throws -> MacSetupServiceState
     func register() async throws -> MacSetupServiceState
+    /// Reads only the approval status. It verifies nothing, so it can only start a full inspection.
+    func waitsForApproval() async -> Bool
 }
 
 enum MacSetupServiceLocation {
@@ -26,8 +28,11 @@ enum MacSetupServiceLocation {
 private actor NativeMacSetupServiceDriver: MacSetupServiceDriver {
     func inspect() throws -> MacSetupServiceState { try Self.perform(registering: false) }
     func register() throws -> MacSetupServiceState { try Self.perform(registering: true) }
+    func waitsForApproval() -> Bool {
+        SMAppService.daemon(plistName: AdministrativeSetupConfiguration.plistName).status == .requiresApproval
+    }
 
-    func enrollmentChannel(serviceAccounts: Bool = false, runtime: Bool = false, activation: Bool = false, gateway: Bool = false, gatewayActivation: Bool = false, gatewaySettings: Bool = false, gatewayOperationTimeoutMilliseconds: UInt64 = 60_000) throws -> AdministrativeSetupChannel {
+    func enrollmentChannel(serviceAccounts: Bool = false, runtime: Bool = false, activation: Bool = false) throws -> AdministrativeSetupChannel {
         var channel: AdministrativeSetupChannel?
         let state = try Self.perform(registering: false) { release in
             guard let component = release.manifest.components.first(where: { $0.role == .setupController }),
@@ -37,8 +42,7 @@ private actor NativeMacSetupServiceDriver: MacSetupServiceDriver {
             let policy = try XPCPeerPolicy(teamID: team, componentIdentifier: component.identifier,
                 approvedCodeDirectoryHashes: [hash], expectedUserID: 0)
             channel = try AdministrativeSetupChannel(serviceName: AdministrativeSetupConfiguration.serviceName,
-                rootPolicy: policy, ownerUID: getuid(), serviceAccounts: serviceAccounts, runtime: runtime, activation: activation, gateway: gateway,
-                gatewayActivation: gatewayActivation, gatewaySettings: gatewaySettings, gatewayOperationTimeoutMilliseconds: gatewayOperationTimeoutMilliseconds, timeoutMilliseconds: 60_000)
+                rootPolicy: policy, ownerUID: getuid(), serviceAccounts: serviceAccounts, runtime: runtime, activation: activation, timeoutMilliseconds: 60_000)
         }
         guard state == .enabled, let channel else { throw SetupRegistrationError.unavailable }
         return channel
@@ -59,35 +63,6 @@ private actor NativeMacSetupServiceDriver: MacSetupServiceDriver {
             }
             channel = try PortableSetupImportChannel(serviceName: AdministrativeSetupConfiguration.serviceName,
                 rootPolicy: policy, ownerUID: getuid(), recoveryEnabled: recovery)
-        }
-        guard state == .enabled, let channel else { throw SetupRegistrationError.unavailable }
-        return channel
-    }
-    /// The installed app and setup components must both declare setup version 11 and progress codec 1.
-    func auditUpgradeChannel(expected: SetupAuditUpgradeProgress? = nil, timeoutMilliseconds: UInt64 = 60_000,
-                             operationTimeoutMilliseconds: UInt64 = 60_000) throws -> AuditUpgradeSetupChannel {
-        var channel: AuditUpgradeSetupChannel?
-        let state = try Self.perform(registering: false) { release in
-            let roles: [AuthorityCodeRole] = [.app, .authority, .transport, .notificationGateway, .commandFrontend, .commandMonitor, .commandChild, .setupController]
-            let policy = try AuthorityCodePolicy(entries: roles.map { role in
-                guard let component = release.manifest.components.first(where: { $0.role == role }),
-                      let team = component.teamID, let hash = release.codeDirectoryHashes[role] else {
-                    throw SetupRegistrationError.wrongRelease
-                }
-                return try .init(role: component.role, teamID: team, identifier: component.identifier,
-                    installedGeneration: component.generation, minimumGeneration: component.generation,
-                    codeDirectoryHash: hash, active: true)
-            })
-            try SetupAuditUpgradeLocalContract.validate(release, policy: policy)
-            guard let component = release.manifest.components.first(where: { $0.role == .setupController }),
-                  let team = component.teamID, let hash = release.codeDirectoryHashes[.setupController] else {
-                throw SetupRegistrationError.wrongRelease
-            }
-            let root = try XPCPeerPolicy(teamID: team, componentIdentifier: component.identifier,
-                approvedCodeDirectoryHashes: [hash], expectedUserID: 0)
-            channel = try AuditUpgradeSetupChannel(serviceName: AdministrativeSetupConfiguration.serviceName,
-                rootPolicy: root, ownerUID: getuid(), expected: expected, timeoutMilliseconds: timeoutMilliseconds,
-                operationTimeoutMilliseconds: operationTimeoutMilliseconds)
         }
         guard state == .enabled, let channel else { throw SetupRegistrationError.unavailable }
         return channel
@@ -194,7 +169,7 @@ enum MacSetupServiceStatus {
         }
     }
 }
-private enum SetupRegistrationError: Error { case wrongProcess, wrongRelease, unavailable }
+enum SetupRegistrationError: Error { case wrongProcess, wrongRelease, unavailable }
 
 /// Explicit setup registration only. It never registers approval services, grants access or prompts on startup.
 @MainActor @Observable
@@ -203,19 +178,31 @@ public final class MacSetupServiceControls {
     public private(set) var operation: MacSetupServiceOperation?
     public private(set) var notice: MacSetupServiceNotice?
     @ObservationIgnored private let driver: any MacSetupServiceDriver
+    @ObservationIgnored private var inspection: Task<Void, Never>?
     public convenience init() { self.init(driver: NativeMacSetupServiceDriver()) }
     init(driver: any MacSetupServiceDriver) { self.driver = driver }
 
     public func refresh() async {
         guard operation == nil else { return }
         operation = .inspecting
-        defer { operation = nil }
-        do {
-            state = try await driver.inspect()
-            if state == .enabled || state == .requiresApproval || notice == .inspectionFailed { notice = nil }
-        } catch { state = .unavailable; notice = .inspectionFailed }
+        let work = Task {
+            defer { operation = nil }
+            do {
+                state = try await driver.inspect()
+                if state == .enabled || state == .requiresApproval || notice == .inspectionFailed { notice = nil }
+            } catch { state = .unavailable; notice = .inspectionFailed }
+        }
+        inspection = work
+        await work.value
     }
+    /// Inspects again only when macOS no longer waits for the user's approval. The check is cheap enough to repeat.
+    public func refreshAfterApproval() async {
+        guard state == .requiresApproval, !(await driver.waitsForApproval()) else { return }
+        await refresh()
+    }
+    /// Waits for a running inspection, so that a click during it is not lost.
     public func enable() async {
+        while operation == .inspecting, let inspection { await inspection.value }
         guard operation == nil else { return }
         operation = .registering; notice = nil
         defer { operation = nil }
@@ -257,15 +244,7 @@ public enum MacAccountSetupConnection {
         try await NativeMacSetupServiceDriver().portableImportChannel(preferRecovery: preferRecovery)
     }
 
-    /// Opening a maintenance channel never registers or starts services. The caller must call `start()`.
-    public static func openAuditUpgrade(expected: SetupAuditUpgradeProgress? = nil, timeoutMilliseconds: UInt64 = 60_000,
-                                        operationTimeoutMilliseconds: UInt64 = 60_000) async throws -> AuditUpgradeSetupChannel {
-        try await NativeMacSetupServiceDriver().auditUpgradeChannel(expected: expected, timeoutMilliseconds: timeoutMilliseconds,
-            operationTimeoutMilliseconds: operationTimeoutMilliseconds)
-    }
-
-    public static func open(serviceAccounts: Bool = false, runtime: Bool = false, activation: Bool = false, gateway: Bool = false, gatewayActivation: Bool = false, gatewaySettings: Bool = false, gatewayOperationTimeoutMilliseconds: UInt64 = 60_000) async throws -> AdministrativeSetupChannel {
-        try await NativeMacSetupServiceDriver().enrollmentChannel(serviceAccounts: serviceAccounts, runtime: runtime, activation: activation, gateway: gateway,
-            gatewayActivation: gatewayActivation, gatewaySettings: gatewaySettings, gatewayOperationTimeoutMilliseconds: gatewayOperationTimeoutMilliseconds)
+    public static func open(serviceAccounts: Bool = false, runtime: Bool = false, activation: Bool = false) async throws -> AdministrativeSetupChannel {
+        try await NativeMacSetupServiceDriver().enrollmentChannel(serviceAccounts: serviceAccounts, runtime: runtime, activation: activation)
     }
 }

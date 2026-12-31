@@ -27,10 +27,10 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.RemozioNavigation
-import dev.sebastiano.remozio.android.RemozioTheme
 import dev.remozio.protocol.RoutingStatusDestination
 import dev.remozio.protocol.RoutingStatusMode
 import dev.remozio.protocol.RoutingStatusReason
+import dev.sebastiano.remozio.android.ui.RemozioTheme
 
 /** Static display models only. No pairing, keys, host connection or routing operation. */
 open class RoutingPreviewActivity : ComponentActivity() {
@@ -39,7 +39,6 @@ open class RoutingPreviewActivity : ComponentActivity() {
     protected open val dark = false
     protected open val largeFont = false
     protected open val expanded = false
-    protected open val settings = false
     protected open val scrollToEnd = false
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -55,19 +54,16 @@ open class RoutingPreviewActivity : ComponentActivity() {
                     LaunchedEffect(scroll.maxValue) {
                         if (scrollToEnd && scroll.maxValue in 1 until Int.MAX_VALUE) scroll.scrollTo(scroll.maxValue)
                     }
-                    RemozioNavigation(if (settings) 3 else 1, {}) {
+                    RemozioNavigation(1, {}) {
                         Column(Modifier.fillMaxSize()) {
                             Text(stringResource(R.string.routing_preview_notice), style = MaterialTheme.typography.bodySmall)
                             Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(scroll).padding(24.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally) {
                                 Column(Modifier.widthIn(max = 720.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(24.dp)) {
-                                    Text(stringResource(if (settings) R.string.nav_settings else R.string.your_macs),
+                                    Text(stringResource(R.string.your_macs),
                                         style = MaterialTheme.typography.headlineLarge, modifier = Modifier.semantics { heading() })
-                                    if (settings) RoutingWorkSettingsCard(initiallyExpanded = true)
-                                    else {
-                                        PreviewCard(scene, R.string.routing_preview_studio)
-                                        if (scene == Scene.PRESENT && !largeFont && !expanded) PreviewCard(Scene.OFFLINE, R.string.routing_preview_laptop)
-                                    }
+                                    PreviewCard(scene, R.string.routing_preview_studio)
+                                    if (scene == Scene.PRESENT && !largeFont && !expanded) PreviewCard(Scene.OFFLINE, R.string.routing_preview_laptop)
                                 }
                             }
                         }
@@ -97,8 +93,7 @@ open class RoutingPreviewActivity : ComponentActivity() {
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(stringResource(label), style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
-                RoutingStatusContent(model, working = scene == Scene.BUSY, refreshing = false, incomplete = false,
-                    onSetAway = {}, onRefresh = {})
+                RoutingStatusContent(MacRoutingControls(model, working = scene == Scene.BUSY), stringResource(label))
             }
         }
     }
@@ -112,10 +107,5 @@ class RoutingIncompatiblePreviewActivity : RoutingPreviewActivity() { override v
 class RoutingConflictPreviewActivity : RoutingPreviewActivity() { override val scene = Scene.CONFLICT }
 class RoutingUncertainPreviewActivity : RoutingPreviewActivity() { override val scene = Scene.UNCERTAIN }
 class RoutingBusyPreviewActivity : RoutingPreviewActivity() { override val scene = Scene.BUSY }
-class RoutingSettingsPreviewActivity : RoutingPreviewActivity() { override val settings = true }
-class RoutingSettingsDarkPreviewActivity : RoutingPreviewActivity() { override val settings = true; override val dark = true }
-class RoutingSettingsLargeFontPreviewActivity : RoutingPreviewActivity() { override val settings = true; override val largeFont = true }
-
-class RoutingSettingsLargeFontEndPreviewActivity : RoutingPreviewActivity() { override val settings = true; override val largeFont = true; override val scrollToEnd = true }
 class RoutingExpandedActionsPreviewActivity : RoutingPreviewActivity() { override val expanded = true; override val scrollToEnd = true }
 class RoutingExpandedDarkActionsPreviewActivity : RoutingPreviewActivity() { override val expanded = true; override val dark = true; override val scrollToEnd = true }

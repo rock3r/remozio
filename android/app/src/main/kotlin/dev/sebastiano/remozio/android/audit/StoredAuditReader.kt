@@ -1,5 +1,6 @@
 package dev.sebastiano.remozio.android.audit
 
+import androidx.annotation.StringRes
 import dev.remozio.phone.audit.*
 import dev.remozio.phone.enrollment.EncryptedEnrollmentStore
 import dev.remozio.phone.enrollment.EnrollmentPhase
@@ -29,9 +30,12 @@ internal sealed interface CachedAuditContent {
     }
 }
 
-/** One trusted Root binding. A request identifier never joins timelines across this boundary. */
+/**
+ * One trusted Root binding. A request identifier never joins timelines across this boundary.
+ * [phoneIDs] are the names that the Mac had for this phone: a new pairing can give it another one.
+ */
 internal class CachedAuditArchive(val authorityPublicKey: CborValue.Bytes, val retired: Boolean,
-                                 val content: CachedAuditContent) {
+                                 val content: CachedAuditContent, val phoneIDs: Set<CborValue.Bytes>) {
     val fingerprint: String = MessageDigest.getInstance("SHA-256").digest(authorityPublicKey.copyBytes())
         .joinToString("") { "%02x".format(it) }
     val shortFingerprint: String get() = fingerprint.take(12) + "…" + fingerprint.takeLast(8)
@@ -49,6 +53,9 @@ internal sealed interface StoredAuditState {
     class Ready(macs: List<AuditMacOption>, scopes: List<CachedAuditScope>) : StoredAuditState {
         val macs: List<AuditMacOption> = Collections.unmodifiableList(macs.toList())
         val scopes: List<CachedAuditScope> = Collections.unmodifiableList(scopes.toList())
+        /** The request types in the saved history, also those that a filter hides. Pairing and routing records have no request. */
+        val categories: List<AuditCategory> = scopes.flatMap { it.archives }.mapNotNull { it.content as? CachedAuditContent.Loaded }
+            .flatMap { it.snapshot.epochs }.flatMapTo(sortedSetOf()) { epoch -> epoch.records.filter { it.requestID != null }.map { it.category } }.toList()
         override fun toString() = "StoredAuditState.Ready(redacted)"
     }
 }
@@ -70,8 +77,8 @@ internal class StoredAuditReader(
 ) {
     private val mutex = Mutex()
 
-    suspend fun read(macID: CborValue.Bytes? = null, category: AuditCategory? = null,
-                     outcome: AuditOutcome? = null): StoredAuditState = mutex.withLock {
+    /** [outcome] is one of [auditOutcomes]. */
+    suspend fun read(macID: CborValue.Bytes? = null, category: AuditCategory? = null, @StringRes outcome: Int? = null): StoredAuditState = mutex.withLock {
         try {
             withContext(dispatcher) {
                 val rows = enrollmentAccess.withLock {
@@ -97,7 +104,8 @@ internal class StoredAuditReader(
                                     if (it is CachedAuditContent.Loaded) remaining -= it.snapshot.storedBytes.toInt()
                                 }
                             }
-                            CachedAuditArchive(authority, records.none { it.phase == EnrollmentPhase.ACTIVE }, content)
+                            CachedAuditArchive(authority, records.none { it.phase == EnrollmentPhase.ACTIVE }, content,
+                                entries.map { it.enrollment.phoneID }.toSet())
                         }
                     CachedAuditScope(scope, label(entries), archives)
                 }
@@ -110,8 +118,8 @@ internal class StoredAuditReader(
         }
     }
 
-    private suspend fun readArchive(binding: AuditCacheBinding, maximumBytes: Int,
-                                    category: AuditCategory?, outcome: AuditOutcome?): CachedAuditContent {
+    private suspend fun readArchive(binding: AuditCacheBinding, maximumBytes: Int, category: AuditCategory?,
+                                    @StringRes outcome: Int?): CachedAuditContent {
         try {
             currentCoroutineContext().ensureActive()
             val retained = readSnapshot(binding) { openCache(binding, maximumBytes)?.use { AuditRetainedSnapshot(it.snapshot(), it.localSyncTimes()) } }
@@ -119,9 +127,9 @@ internal class StoredAuditReader(
             val snapshot = retained.history
             check(snapshot.scope == AuditHistoryScope(CborValue.Bytes(binding.macID), CborValue.Bytes(binding.accountID)))
             check(snapshot.storedBytes <= maximumBytes)
-            val history = AuditHistory.list(listOf(snapshot), AuditHistoryFilter(
-                categories = category?.let { setOf(it) }, outcomes = outcome?.let { setOf(it) },
-            )).single()
+            val history = AuditHistory.list(listOf(snapshot)) {
+                (category == null || it.category == category) && (outcome == null || auditResult(it)?.word == outcome)
+            }.single()
             return CachedAuditContent.Loaded(snapshot, history, retained.localTimes)
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { return CachedAuditContent.Unavailable }

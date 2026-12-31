@@ -14,6 +14,7 @@ import java.security.Signature
 import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import org.junit.Test
 import kotlin.test.*
 
@@ -77,8 +78,36 @@ class CommandConnectionTest {
         override fun close() { closed = true; end.complete(Unit) }
     }
     private fun owner(snapshot: (suspend (CoroutineScope, CommandRequestEnrollment) -> CommandConnectionWire)? = null,
+                      onDecision: (CommandRequestSession) -> Unit = {},
                       open: suspend (CoroutineScope, CommandRequestEnrollment) -> CommandConnectionWire) =
-        CommandConnection(record, limits, open, { time }, dispatcher = Dispatchers.Unconfined, openSnapshot = snapshot)
+        CommandConnection(record, limits, open, { time }, dispatcher = Dispatchers.Unconfined, openSnapshot = snapshot,
+            onDecision = onDecision)
+
+    @Test fun aConnectionSettlesOnlyAfterItWasOpenForAWhile() = runBlocking<Unit> {
+        val wires = mutableListOf<Wire>()
+        val owner = CommandConnection(record, limits, { _, _ -> Wire().also { wires += it } }, { time }, dispatcher = Dispatchers.Unconfined,
+            settleMillis = 50)
+        repeat(2) {
+            val running = async(start = CoroutineStart.UNDISPATCHED) { owner.run() }
+            assertEquals(CommandConnectionState.CONNECTED, owner.connectionState.value)
+            assertFalse(owner.settled.value)
+            withTimeout(5_000) { owner.settled.first { it } }
+            wires.last().end.complete(Unit)
+            running.await()
+            assertFalse(owner.settled.value)
+        }
+        owner.close()
+    }
+
+    @Test fun aConnectionThatEndsEarlyNeverSettles() = runBlocking<Unit> {
+        val wire = Wire()
+        val owner = CommandConnection(record, limits, { _, _ -> wire }, { time }, dispatcher = Dispatchers.Unconfined, settleMillis = 60_000)
+        val running = async(start = CoroutineStart.UNDISPATCHED) { owner.run() }
+        wire.end.complete(Unit)
+        withTimeout(5_000) { running.await() }
+        assertFalse(owner.settled.value)
+        owner.close()
+    }
 
     @Test fun biometricRecoveryReportsOnceOnTheNegotiatedForegroundWire() = runBlocking<Unit> {
         for (supported in listOf(false, true)) {
@@ -131,6 +160,30 @@ class CommandConnectionTest {
         }
     }
 
+    @Test fun aFailureIsReportedButACancelledAttemptIsNot() = runBlocking<Unit> {
+        val reports = mutableListOf<Pair<Boolean, String>>()
+        var opener: suspend () -> CommandConnectionWire = { throw java.io.IOException("192.0.2.1") }
+        CommandConnection(record, limits, { _, _ -> opener() }, { time }, dispatcher = Dispatchers.Unconfined,
+            onFailure = { wasOpen, failure -> reports += wasOpen to failure.javaClass.simpleName }).use { connection ->
+            assertFailsWith<java.io.IOException> { connection.run() }
+            opener = { withTimeout(1) { awaitCancellation() } }
+            assertFailsWith<java.io.IOException> { connection.run() }
+            opener = { object : CommandConnectionWire {
+                override suspend fun receive() { error("Synthetic loss") }
+                override suspend fun send(bytes: ByteArray) = Unit
+                override fun close() = Unit
+            } }
+            assertFailsWith<java.io.IOException> { connection.run() }
+            val expected = listOf(false to "IOException", false to "TimeoutCancellationException", true to "IllegalStateException")
+            assertEquals(expected, reports)
+            opener = { Wire() }
+            val running = launch { connection.run() }
+            withTimeout(5000) { connection.connectionState.first { it == CommandConnectionState.CONNECTED } }
+            running.cancelAndJoin()
+            assertEquals(expected, reports)
+        }
+    }
+
     @Test fun ordinaryCaptureWithAnExtraArgumentFitsTheProductionBudget() {
         val fields = (DeterministicCbor.decode(capture, bound) as CborValue.Fields).values
         val arguments = fields.getValue(2uL) as CborValue.ArrayValue
@@ -160,6 +213,85 @@ class CommandConnectionTest {
         owner.close(); running.cancelAndJoin()
         assertTrue(session.closed.value); assertTrue(wire.closed)
         assertEquals(CommandConnectionState.CLOSED, owner.connectionState.value)
+    }
+
+    @Test fun aDecisionIsReportedBeforeItsWriteAndAlsoWithoutAConnection() = runBlocking<Unit> {
+        val wire = Wire(); lateinit var session: CommandRequestSession; val writesBefore = mutableListOf<Int>()
+        val owner = owner(onDecision = { assertSame(session, it); writesBefore += wire.sent.size }) { _, enrollment -> wire.also { session = issued(enrollment) } }
+        val running = async(start = CoroutineStart.UNDISPATCHED) { runCatching { owner.run() } }
+        owner.approval(session).send(message(session))
+        assertEquals(listOf(0), writesBefore); assertEquals(1, wire.sent.size)
+        wire.end.complete(Unit); running.await()
+        assertFailsWith<CommandDecisionNotSent> { owner.approval(session).send(message(session)) }
+        assertEquals(listOf(0, 1), writesBefore); owner.close()
+    }
+
+    @Test fun aFailedDecisionReportDoesNotStopTheDecision() = runBlocking<Unit> {
+        val wire = Wire(); lateinit var session: CommandRequestSession
+        val owner = owner(onDecision = { error("Notification service unavailable") }) { _, enrollment -> wire.also { session = issued(enrollment) } }
+        val running = async(start = CoroutineStart.UNDISPATCHED) { owner.run() }
+        owner.approval(session).send(message(session))
+        assertEquals(1, wire.sent.size)
+        owner.close(); running.cancelAndJoin()
+    }
+
+    /** The connection still looks live in both cases. [stuck] false: the write ends, but the network drops it. */
+    private suspend fun sendAgainAfterALostConnection(stuck: Boolean) = coroutineScope {
+        val lost = Wire(); val fresh = Wire(); val wires = ArrayDeque(listOf(lost, fresh)); lateinit var session: CommandRequestSession
+        if (stuck) lost.write = { lost.end.await(); throw java.io.IOException("Closed") }
+        val owner = owner { _, enrollment -> wires.removeFirst().also { if (it === lost) session = issued(enrollment) } }
+        val stored = StoredCommandOwner(record.enrollment.recordID, record.enrollment.macID, record.enrollment.accountID, "Synthetic Mac", owner)
+        val runtime = ForegroundCommandConnections(reconnectDelayMillis = { 60_000L }) { listOf(stored) }
+        val foreground = launch(Dispatchers.Default) { runtime.runForeground() }
+        withTimeout(5_000) { owner.connectionState.first { it == CommandConnectionState.CONNECTED } }
+        val message = message(session); val approval = owner.approval(session) { runtime.reconnect(owner) }
+        val first = launch(Dispatchers.Default) { runCatching { approval.send(message) } }
+        if (stuck) withTimeout(5_000) { while (lost.sent.isEmpty()) delay(1) } else first.join()
+        assertEquals(CommandConnectionState.CONNECTED, owner.connectionState.value)
+        withTimeout(5_000) { approval.sendWithRefusal(message, true, null) }
+        assertTrue(lost.closed); assertEquals(1, lost.sent.size)
+        assertContentEquals(message.encode(bound.maxBytes), fresh.sent.single())
+        withTimeout(5_000) { first.join() }
+        foreground.cancelAndJoin(); owner.close()
+    }
+
+    @Test fun sendAgainReplacesAConnectionWithAStuckSend() = runBlocking<Unit> { sendAgainAfterALostConnection(stuck = true) }
+    @Test fun sendAgainReplacesAConnectionThatSilentlyDroppedTheSend() = runBlocking<Unit> { sendAgainAfterALostConnection(stuck = false) }
+
+    @Test fun sendAgainKeepsAConnectionThatCarriedNoWrite() = runBlocking<Unit> {
+        val wire = Wire(); lateinit var session: CommandRequestSession
+        val owner = owner { _, enrollment -> wire.also { session = issued(enrollment) } }
+        val running = async(start = CoroutineStart.UNDISPATCHED) { owner.run() }
+        owner.sendAgain(session, message(session), reconnect = { fail("Nothing was lost here") })
+        assertEquals(1, wire.sent.size)
+        owner.close(); running.cancelAndJoin()
+    }
+
+    @Test fun sendAgainWaitsForTheConnectionThatIsAlreadyOnItsWay() = runBlocking<Unit> {
+        val old = Wire(); val fresh = Wire(); val wires = ArrayDeque(listOf(old, fresh)); lateinit var session: CommandRequestSession
+        val owner = owner { _, enrollment -> wires.removeFirst().also { if (it === old) session = issued(enrollment) } }
+        val first = async(start = CoroutineStart.UNDISPATCHED) { runCatching { owner.run() } }
+        val message = message(session)
+        old.end.complete(Unit); first.await()
+        val send = async(start = CoroutineStart.UNDISPATCHED) { owner.sendAgain(session, message, reconnect = { fail("A second reconnect") }) }
+        assertFalse(send.isCompleted)
+        val second = async(start = CoroutineStart.UNDISPATCHED) { owner.run() }
+        send.await()
+        assertEquals(1, fresh.sent.size)
+        owner.close(); second.cancelAndJoin()
+    }
+
+    @Test fun sendAgainEndsWhenTheMacDoesNotComeBack() = runBlocking<Unit> {
+        val wire = Wire(); lateinit var session: CommandRequestSession; var reconnects = 0
+        val owner = owner { _, enrollment -> wire.also { session = issued(enrollment) } }
+        val running = async(start = CoroutineStart.UNDISPATCHED) { runCatching { owner.run() } }
+        val message = message(session)
+        owner.approval(session).send(message)
+        assertFailsWith<CommandDecisionNotSent> {
+            owner.sendAgain(session, message, reconnect = { reconnects++; wire.end.complete(Unit) }, timeoutMillis = 50)
+        }
+        assertEquals(1, reconnects); assertEquals(1, wire.sent.size)
+        running.await(); owner.close()
     }
 
     @Test fun legacyPairingCannotSendEvenAValidApproveButCanDecline() = runBlocking<Unit> {
@@ -271,6 +403,20 @@ class CommandConnectionTest {
         owner.close(); run.cancelAndJoin()
     }
 
+    @Test fun aStatusQuestionTellsAForgottenRequestFromABusyOrUnreachableMac() = runBlocking<Unit> {
+        val request = CborValue.Bytes(id(5)); val digest = CborValue.Bytes(id(9, 32))
+        val silent = owner(snapshot = { _, _ -> Wire().apply { end.complete(Unit) } }) { _, _ -> Wire() }
+        assertEquals(RequestAnswer.UNKNOWN, silent.askStatus(request, digest, 1000))
+        // The question does not stay behind.
+        assertEquals(RequestAnswer.UNKNOWN, silent.askStatus(request, digest, 1000)); silent.close()
+        val offline = owner(snapshot = { _, _ -> throw java.io.IOException("offline") }) { _, _ -> Wire() }
+        assertFails { offline.askStatus(request, digest, 1000) }; assertFails { offline.askStatus(request, digest, 1000) }; offline.close()
+        val busy = owner(snapshot = { _, _ -> error("No snapshot next to the open app") }) { _, _ -> Wire() }
+        val run = launch(start = CoroutineStart.UNDISPATCHED) { runCatching { busy.run() } }
+        withTimeout(5000) { while (busy.connectionState.value != CommandConnectionState.CONNECTED) yield() }
+        assertEquals(RequestAnswer.BUSY, busy.askStatus(request, digest, 1000)); busy.close(); run.cancelAndJoin()
+    }
+
     @Test fun snapshotRefusesAnActiveOrQueuedForegroundOwnerWithoutOpening() = runBlocking<Unit> {
         var snapshotOpens = 0
         val wires = mutableListOf<Wire>()
@@ -368,4 +514,23 @@ class CommandConnectionTest {
         owner.close()
     }
 
+    /** The Mac sends the same request on every route, so a slow local search neither renews nor doubles it. */
+    @Test fun aRequestKeepsItsIdentityAndItsEndWhileTheRouteChanges() = runBlocking<Unit> {
+        var search: CompletableDeferred<Unit>? = null
+        val wires = mutableListOf<Wire>()
+        val owner = owner { _, enrollment -> search?.await(); issued(enrollment); Wire().also { wires += it } }
+        val local = async(start = CoroutineStart.UNDISPATCHED) { owner.run() }
+        val request = owner.requests.value.single()
+        val left = { checkNotNull(request.snapshot { time }.status).timing.authorizationRemainingUpperBoundMs }
+        assertEquals(59_000uL, left())
+        wires.single().end.complete(Unit); local.await()
+        search = CompletableDeferred()
+        val relay = async(start = CoroutineStart.UNDISPATCHED) { owner.run() }
+        time = ElapsedInstant(0, 3_100u)
+        assertSame(request, owner.requests.value.single()); assertEquals(56_000uL, left())
+        search.complete(Unit)
+        assertEquals(CommandConnectionState.CONNECTED, owner.connectionState.value)
+        assertSame(request, owner.requests.value.single()); assertEquals(56_000uL, left())
+        owner.close(); relay.cancelAndJoin()
+    }
 }

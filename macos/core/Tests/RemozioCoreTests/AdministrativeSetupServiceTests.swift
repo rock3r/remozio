@@ -29,7 +29,7 @@ final class AdministrativeSetupServiceTests: XCTestCase {
     }
     private func configuration(_ release: SignedReleaseEvidence, policy: AuthorityCodePolicy? = nil) throws -> AdministrativeSetupConfiguration {
         try .init(machineDirectory: "/Library/Remozio/machine", macID: mac, installationID: installation,
-            releaseDigest: InstallationInventory.digest(release), codePolicy: policy ?? self.policy())
+            releaseDigest: InstallationInventory.digest(release), codePolicy: policy ?? self.policy(), pairingPolicy: .disabled)
     }
     private func inventory(_ release: SignedReleaseEvidence, installation: Data? = nil, setup: Bool = true, label: String = "dev.sebastiano.remozio.macos.setup") throws -> InstallationInventory {
         let account = try InstallationAccount(accountID: Data(repeating: 5, count: 16), ownerUID: 501)
@@ -46,6 +46,19 @@ final class AdministrativeSetupServiceTests: XCTestCase {
         XCTAssertNoThrow(try configuration.validate(inventory: inventory(release), release: release))
         XCTAssertFalse(configuration.description.contains("/Library"))
         XCTAssertFalse(configuration.description.contains("ABCDEFGHIJ"))
+    }
+
+    func testInstalledConnectionDeadlineUsesAThirtySecondFloorForRetainedConfigurations() throws {
+        let retained = try configuration(release())
+        let old = try AdministrativeSetupConfiguration.decode(retained.canonicalBytes)
+        XCTAssertEqual(old.handshakeTimeoutMilliseconds, 5_000)
+        XCTAssertEqual(old.installedConnectionTimeoutMilliseconds, 30_000)
+        XCTAssertEqual(old.canonicalBytes, retained.canonicalBytes)
+
+        let extended = try AdministrativeSetupConfiguration(machineDirectory: old.machineDirectory, macID: old.macID,
+            installationID: old.installationID, releaseDigest: old.releaseDigest, codePolicy: old.codePolicy,
+            handshakeTimeoutMilliseconds: 45_000, pairingPolicy: .disabled)
+        XCTAssertEqual(extended.installedConnectionTimeoutMilliseconds, 45_000)
     }
     func testUnknownVersionExtraFieldsAndOversizedInputsAreRejected() throws {
         let config = try configuration(release())
@@ -66,16 +79,15 @@ final class AdministrativeSetupServiceTests: XCTestCase {
         XCTAssertEqual(fields[0], .unsigned(1))
         XCTAssertEqual(Set(fields.keys), Set(UInt64(0)...7))
         XCTAssertEqual(try AdministrativeSetupConfiguration.decode(disabled.canonicalBytes).pairingPolicy, .disabled)
-        let lan = try PairingLANScope(interfaceName: "en0", family: .ipv6)
-        for scope in [nil, lan] as [PairingLANScope?] {
+        for usesLAN in [false, true] {
             let enabled = try AdministrativeSetupConfiguration(machineDirectory: disabled.machineDirectory,
                 macID: mac, installationID: installation, releaseDigest: disabled.releaseDigest, codePolicy: disabled.codePolicy,
-                pairingPolicy: .v2WithDecisionProof(lanScope: scope))
+                pairingPolicy: .v2WithDecisionProof(usesLAN: usesLAN))
             let decoded = try AdministrativeSetupConfiguration.decode(enabled.canonicalBytes)
-            XCTAssertEqual(decoded.pairingPolicy, .v2WithDecisionProof(lanScope: scope))
+            XCTAssertEqual(decoded.pairingPolicy, .v2WithDecisionProof(usesLAN: usesLAN))
             XCTAssertEqual(decoded.canonicalBytes, enabled.canonicalBytes)
         }
-        let incompleteValues: [CBORValue?] = [nil, .boolean(true), .array([.text("en0")])]
+        let incompleteValues: [CBORValue?] = [nil, .null, .array([.text("en0"), .unsigned(4)])]
         for incomplete in incompleteValues {
             var fields = fields; fields[0] = .unsigned(2); fields[8] = incomplete
             let bytes = try DeterministicCBOR.encode(.map(fields), limits: limits)
@@ -87,15 +99,15 @@ final class AdministrativeSetupServiceTests: XCTestCase {
         let release = try release(), digest = try InstallationInventory.digest(release)
         for policy in [try policy(active: false), try policy(app: false)] {
             XCTAssertThrowsError(try AdministrativeSetupConfiguration(machineDirectory: "/Library/Remozio/machine", macID: mac,
-                installationID: installation, releaseDigest: digest, codePolicy: policy))
+                installationID: installation, releaseDigest: digest, codePolicy: policy, pairingPolicy: .disabled))
         }
         for path in ["relative", "/", "/Library/../machine", "/Library//machine", "/Library/machine\0"] {
             XCTAssertThrowsError(try AdministrativeSetupConfiguration(machineDirectory: path, macID: mac, installationID: installation,
-                releaseDigest: digest, codePolicy: policy()))
+                releaseDigest: digest, codePolicy: policy(), pairingPolicy: .disabled))
         }
         for count in [0, 65] {
             XCTAssertThrowsError(try AdministrativeSetupConfiguration(machineDirectory: "/Library/Remozio/machine", macID: mac,
-                installationID: installation, releaseDigest: digest, codePolicy: policy(), maximumConnections: count))
+                installationID: installation, releaseDigest: digest, codePolicy: policy(), maximumConnections: count, pairingPolicy: .disabled))
         }
     }
     func testChangedInstallationMissingSetupAndWrongLabelCannotStart() throws {
@@ -131,7 +143,7 @@ final class AdministrativeSetupServiceTests: XCTestCase {
     }
     private func withRecoveryBinding(_ body: (AdministrativeSetupShutdown, SetupAccountOwner, SetupProcessLease,
         AdministrativeSetupLifecycle.Routing, (Bool, Int) throws -> AdministrativeSetupService.RecoveryBinding) throws -> Void) throws {
-        let source = try RuntimeAuditUpgradeOperationTests.Harness(), owner = try source.owner()
+        let source = try SetupAccountOwnerFixture(), owner = try source.owner()
         let placement = try ReleaseDestinationLease(anchor: source.activity.root.path, relativeDirectory: "Machine", owner: getuid())
         let lease = try SetupProcessLease.openOwned(directory: .init(anchor: source.activity.root.path, relativeDirectory: "Machine", owner: getuid()))
         let shutdown = AdministrativeSetupShutdown(owner: owner, placement: placement, processLease: lease)
@@ -142,7 +154,7 @@ final class AdministrativeSetupServiceTests: XCTestCase {
             let release = try self.release(recovery: supported)
             let configuration = try AdministrativeSetupConfiguration(machineDirectory: "/Library/Remozio/machine",
                 macID: self.mac, installationID: self.installation, releaseDigest: InstallationInventory.digest(release),
-                codePolicy: self.policy(), maximumConnections: maximum)
+                codePolicy: self.policy(), maximumConnections: maximum, pairingPolicy: .disabled)
             return try .owned(configuration: configuration, release: release, processLease: lease, shutdown: shutdown, routing: routing)
         })
     }
@@ -158,7 +170,7 @@ final class AdministrativeSetupServiceTests: XCTestCase {
     }
     func testRecoveryBindingRechecksTheOwnerAndAdmissionAtRegistration() throws {
         try withRecoveryBinding { shutdown, owner, _, routing, binding in
-            let value = try binding(true, 3), source = try RuntimeAuditUpgradeOperationTests.Harness(), foreign = try source.owner()
+            let value = try binding(true, 3), source = try SetupAccountOwnerFixture(), foreign = try source.owner()
             defer { try? foreign.close() }
             XCTAssertThrowsError(try value.registerSession(owner: foreign)) {
                 XCTAssertEqual($0 as? RuntimePreparationError, .changedScope)

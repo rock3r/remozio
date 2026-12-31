@@ -3,15 +3,48 @@ import Foundation
 import RemozioCore
 import SwiftUI
 
-enum SetupTargetUIDs {
-    static func parse(_ text: String) -> Set<UInt32>? {
-        let parts = text.split(separator: ",", omittingEmptySubsequences: false)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-        guard !parts.isEmpty, parts.count <= 64,
-              parts.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }) else { return nil }
-        let values = parts.compactMap(UInt32.init)
-        guard values.count == parts.count, Set(values).count == values.count else { return nil }
-        return Set(values)
+/// The users that approved commands may run as. It shows names, so nobody has to know a user ID.
+struct TargetUserPicker: View {
+    static let limit: LocalizedStringKey = "Choose between 1 and 64 users to continue."
+    let users: [MacTargetUser]
+    @Binding var selection: Set<UInt32>
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Commands may run as").accessibilityAddTraits(.isHeader)
+            ForEach(users.filter { !$0.isSystem }, content: row)
+            let system = users.filter(\.isSystem)
+            if !system.isEmpty {
+                DisclosureGroup("System users") {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 8) { ForEach(system, content: row) }
+                            .padding(.top, 4)
+                    }
+                    .frame(height: 150)
+                }
+            }
+        }
+    }
+
+    private func row(_ user: MacTargetUser) -> some View {
+        Toggle(isOn: Binding(get: { selection.contains(user.uid) }, set: { on in
+            if on { selection.insert(user.uid) } else { selection.remove(user.uid) }
+        })) {
+            HStack(spacing: 6) {
+                Text(verbatim: user.name)
+                Group {
+                    if user.uid == 0 { Text("Full control of this Mac") } else { Text(verbatim: user.fullName) }
+                }
+                .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// A user that was deleted after setup has no name any more.
+    static func names(_ uids: Set<UInt32>, among users: [MacTargetUser]) -> String {
+        let known = users.filter { uids.contains($0.uid) }
+        let missing = uids.subtracting(known.map(\.uid)).sorted().map { String(localized: "user ID \(String($0))") }
+        return (known.map(\.name) + missing).joined(separator: ", ")
     }
 }
 
@@ -19,7 +52,8 @@ struct OrdinarySetupSheet<Legacy: View>: View {
     let legacy: () -> Legacy
     @Environment(\.dismiss) private var dismiss
     @State private var controls = MacOrdinarySetupControls()
-    @State private var targets = "0"
+    @State private var users = [MacTargetUser.root]
+    @State private var targets: Set<UInt32> = [0]
     @State private var policyAccepted = false
     @State private var custodyAccepted = false
     @State private var work: Task<Void, Never>?
@@ -27,21 +61,30 @@ struct OrdinarySetupSheet<Legacy: View>: View {
     init(@ViewBuilder legacy: @escaping () -> Legacy) { self.legacy = legacy }
 
     private var request: AccountEnrollmentRequest? {
-        guard let selected = controls.progress.progress?.allowedTargetUIDs ?? SetupTargetUIDs.parse(targets) else { return nil }
+        let selected = controls.progress.progress?.allowedTargetUIDs ?? targets
+        guard !selected.isEmpty else { return nil }
         return try? .init(allowedTargetUIDs: selected, independentPolicyDisclosureAccepted: policyAccepted)
     }
 
     private var startBlockedReason: LocalizedStringKey? {
         switch controls.missingStartRequirement(policyAccepted: policyAccepted, custodyAccepted: custodyAccepted,
                                                 requestIsValid: request != nil) {
+        case .progressRead:
+            return OrdinarySetupContent.readingProgress
+        case .serviceReady:
+            return "Setup progress is not available yet. Remozio is trying again."
+        case .availableProgress:
+            return "Setup progress is unavailable. Refresh to try again."
         case .commandPolicyAndFileCustody:
-            return "Accept the command policy and allow private-file storage for the transport TLS key to start setup."
+            return "Turn on both choices above to start setup."
         case .commandPolicy:
-            return "Accept the command policy to continue."
+            return "Turn on the first choice above to continue."
         case .fileCustody:
-            return "Allow private-file storage for the transport TLS key to continue."
+            return "Turn on the second choice above to continue."
         case .validTargetUIDs:
-            return "Enter valid target UIDs to continue."
+            return TargetUserPicker.limit
+        case .setupFile:
+            return OrdinarySetupContent.importedSetup
         case nil:
             return nil
         }
@@ -52,9 +95,10 @@ struct OrdinarySetupSheet<Legacy: View>: View {
             switch controls.mode {
             case .legacy: legacy()
             case .compound:
-                OrdinarySetupContent(ownerName: NSFullUserName(), ownerUID: getuid(),
+                OrdinarySetupContent(ownerName: NSFullUserName(), users: users,
                     savedTargets: controls.progress.progress?.allowedTargetUIDs, rows: controls.rows,
-                    notice: controls.notice, working: controls.working, completed: controls.completed,
+                    notice: controls.notice, working: controls.working && !controls.retrying,
+                    retrying: controls.retrying, reading: controls.reading, completed: controls.completed,
                     continuing: controls.isContinuing, canStart: controls.canStart && request != nil && custodyAccepted,
                     startBlockedReason: startBlockedReason, canCancel: controls.canCancel, canClose: controls.canClose,
                     targets: $targets, policyAccepted: $policyAccepted,
@@ -81,7 +125,8 @@ struct OrdinarySetupSheet<Legacy: View>: View {
             }
         }
         .interactiveDismissDisabled(controls.mode == .compound && !controls.canClose)
-        .task { await controls.refresh() }
+        .task { await controls.load() }
+        .task { users = await MacTargetUser.current() }
         .onDisappear { work?.cancel() }
     }
 
@@ -92,19 +137,26 @@ struct OrdinarySetupSheet<Legacy: View>: View {
 }
 
 struct OrdinarySetupContent: View {
+    /// The setup service refuses to continue only an account that has a saved import.
+    static let importedSetup: LocalizedStringKey = "This setup started with a setup file. To continue, open the same file with Import setup file… in the Setup menu."
+
+    static let readingProgress: LocalizedStringKey = "Reading the setup progress. This can take a minute when the Mac is busy."
+
     let ownerName: String
-    let ownerUID: UInt32
+    let users: [MacTargetUser]
     let savedTargets: Set<UInt32>?
     let rows: [MacOrdinarySetupControls.Row]
     let notice: MacOrdinarySetupControls.Notice?
     let working: Bool
+    let retrying: Bool
+    let reading: Bool
     let completed: Bool
     let continuing: Bool
     let canStart: Bool
     let startBlockedReason: LocalizedStringKey?
     let canCancel: Bool
     let canClose: Bool
-    @Binding var targets: String
+    @Binding var targets: Set<UInt32>
     @Binding var policyAccepted: Bool
     @Binding var custodyAccepted: Bool
     let onRefresh: () -> Void
@@ -118,7 +170,7 @@ struct OrdinarySetupContent: View {
                 VStack(alignment: .leading, spacing: 20) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Set up command approvals")
-                            .font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                            .sheetTitle()
                         if !working {
                             Text(completed ? "Pair a phone to use command approvals." : "Review the choices below. macOS asks for administrator approval once for each setup run.")
                                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -144,53 +196,52 @@ struct OrdinarySetupContent: View {
                 .padding(24)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxHeight: 620)
+            .frame(maxHeight: SheetPlacement.scrollHeight(620))
             Divider()
             VStack(alignment: .trailing, spacing: 8) {
                 if let startBlockedReason {
-                    Text(startBlockedReason)
-                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        .accessibilityAddTraits(.updatesFrequently)
+                    HStack(spacing: 8) {
+                        if reading || retrying { ProgressView().controlSize(.small).accessibilityHidden(true) }
+                        Text(startBlockedReason)
+                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            .accessibilityAddTraits(.updatesFrequently)
+                    }
                 }
                 HStack(spacing: 10) {
-                    Button("Refresh", action: onRefresh).disabled(working)
+                    Button("Refresh", action: onRefresh).disabled(working || retrying)
                     Spacer()
                     if canClose && !completed { Button("Close", action: onClose).keyboardShortcut(.cancelAction) }
                     if canCancel {
                         Button("Cancel setup", action: onCancel)
                     } else if !completed && !working {
                         Button(continuing ? "Continue…" : "Start setup…", action: onStart)
-                            .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(!canStart)
+                            .mainAction().keyboardShortcut(.defaultAction).disabled(!canStart)
                     } else if completed && canClose {
-                        Button("Done", action: onClose).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                        Button("Done", action: onClose).mainAction().keyboardShortcut(.defaultAction)
                     }
                 }
             }
             .padding(.horizontal, 24).padding(.vertical, 16)
         }
-        .frame(minWidth: 500, idealWidth: 560)
+        .frame(width: 560)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private var choices: some View {
         VStack(alignment: .leading, spacing: 12) {
             LabeledContent("Account owner") { Text(verbatim: ownerName) }
-            LabeledContent("Setup target") { Text("This account (UID \(ownerUID))") }
             if let savedTargets {
-                LabeledContent("Allowed target UIDs") {
-                    Text(verbatim: savedTargets.sorted().map(String.init).joined(separator: ", "))
+                LabeledContent("Commands may run as") {
+                    Text(verbatim: TargetUserPicker.names(savedTargets, among: users))
                 }
             } else {
-                LabeledContent("Allowed target UIDs") {
-                    TextField("Allowed target UIDs", text: $targets).labelsHidden()
-                }
-                Text("0 is root. Separate multiple UIDs with commas.")
-                    .font(.caption).foregroundStyle(.secondary)
+                TargetUserPicker(users: users, selection: $targets)
             }
-            Toggle("Use Remozio’s separate command policy for these target users", isOn: $policyAccepted)
-            Text("This policy does not inherit sudoers restrictions.")
+            Toggle("Let a paired phone approve commands that run as these users", isOn: $policyAccepted)
+            Text("The limits in your sudoers file do not apply.")
                 .font(.caption).foregroundStyle(.secondary)
-            Toggle("Store the transport TLS key in a private file", isOn: $custodyAccepted)
-            Text("File access can expose the transport key. The authority key stays in hardware.")
+            Toggle("Keep this Mac’s connection key in a private file", isOn: $custodyAccepted)
+            Text("Anyone who can read the file can use this key. The key that signs requests stays in hardware.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         .controlSize(.regular)
@@ -201,7 +252,7 @@ struct OrdinarySetupContent: View {
             if row.state == .running {
                 ProgressView().controlSize(.small).frame(width: 16).accessibilityHidden(true)
             } else {
-                Image(systemName: icon(row.state)).foregroundStyle(row.state == .done ? Color.accentColor : Color.secondary)
+                Image(systemName: icon(row.state)).foregroundStyle(row.state == .done ? Look.accent : Color.secondary)
                     .frame(width: 16).accessibilityHidden(true)
             }
             Text(title(row.phase)).font(.body.weight(.medium))
@@ -222,6 +273,7 @@ struct OrdinarySetupContent: View {
     }
     private func detail(_ row: MacOrdinarySetupControls.Row) -> LocalizedStringKey {
         switch row.state {
+        case .unknown: return "Not checked"
         case .pending: return "Pending"
         case .running:
             if let elapsed = row.elapsedMilliseconds {
@@ -237,6 +289,7 @@ struct OrdinarySetupContent: View {
     }
     private func icon(_ state: MacOrdinarySetupControls.State) -> String {
         switch state {
+        case .unknown: "questionmark.circle"
         case .pending, .running: "circle"
         case .done: "checkmark.circle.fill"
         case .failed, .interrupted: "exclamationmark.circle"
@@ -252,8 +305,9 @@ struct OrdinarySetupContent: View {
         case .authorizationFailed: "macOS did not grant administrator approval."
         case .interrupted: "Setup was interrupted. Continue resumes from saved progress."
         case .incomplete: "This step needs more work. Continue resumes from saved progress."
-        case .retained: "This setup needs recovery. Open Setup recovery from the main window."
-        case .unavailable: "Setup progress is unavailable. Refresh to try again."
+        // Until setup completes, the footer shows these next to the disabled button.
+        case .retained: nil
+        case .unavailable: completed ? "Setup progress is unavailable. Refresh to try again." : nil
         case nil: nil
         }
     }

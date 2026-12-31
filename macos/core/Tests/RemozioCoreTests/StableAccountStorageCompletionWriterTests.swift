@@ -57,7 +57,7 @@ final class StableAccountStorageCompletionWriterTests: XCTestCase {
     }
     private func fixture(_ body: (Fixture, Pair) throws -> Void) throws {
         try MachineUpdateReplacementTests.withStableAccountReservationWriterFixture { f in
-            _ = try f.machine().beginStableAccountPreparation(owner: f.owner, allowedTargetUIDs: [0], disclosureAccepted: true,
+            _ = try f.machine().beginStableAccountPreparation(owner: f.owner, allowedTargetUIDs: [0], disclosureAccepted: true, pairingPolicy: .disabled,
                 expected: snapshot(f), candidate: f.candidate, directory: f.directory, admission: f.admission,
                 makeInitial: f.initial, verifyScoped: { _, _ in })
             let pinned = try f.machine().pinStableAccountPreparation(publicKey: P256.Signing.PrivateKey().publicKey.x963Representation,

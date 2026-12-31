@@ -20,7 +20,7 @@ flowchart TD
     K --> D
 ```
 
-The connection label does not claim Mac presence. Offline requests retain their last observed status, including the existing age and authorization countdown. Reconnect never resends a decision automatically. A replacement connection waits for the previous run to release its wire.
+The connection label does not claim Mac presence. Offline requests retain their last observed status, including the existing age and authorization countdown. Reconnect never resends an approval automatically. A denial needs no connection: the sheet closes at once, and the app sends the denial in the background until the Mac confirms it or the request runs out of time. The app shows a notification only when the Mac did not confirm the denial. A request that the user denied cannot be approved on that phone any more. A replacement connection waits for the previous run to release its wire.
 
 The screen uses the existing Material 3 controls and adaptive command inspector. It shows full command details in the inspector. List rows identify individual requests and display signed status. Prepared enrollments cannot open a connection.
 

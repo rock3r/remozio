@@ -28,7 +28,7 @@ final class AdministrativeSetupPublicationTests: XCTestCase {
             .init(role: .setupController, teamID: "ABCDEFGHIJ", identifier: "dev.sebastiano.remozio.macos.setup-controller", installedGeneration: 1,
                 minimumGeneration: 1, codeDirectoryHash: Data(repeating: 2, count: 20), active: true)])
         return try .init(machineDirectory: "/Library/Remozio/Machine", macID: Data(repeating: 1, count: 16),
-            installationID: Data(repeating: 2, count: 16), releaseDigest: Data(repeating: release, count: 32), codePolicy: policy)
+            installationID: Data(repeating: 2, count: 16), releaseDigest: Data(repeating: release, count: 32), codePolicy: policy, pairingPolicy: .disabled)
     }
     private func metadata(_ file: URL) throws -> stat {
         var value = stat(); guard lstat(file.path, &value) == 0 else { throw JournalLeaseError.system(errno) }; return value
@@ -119,6 +119,22 @@ final class AdministrativeSetupPublicationTests: XCTestCase {
             XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: f.directory.path), [])
         }
     }
+
+    func testFailedRuntimeBoundaryCheckLeavesNoFile() throws {
+        struct Refused: Error {}
+        try fixture { f in
+            XCTAssertThrowsError(try AdministrativeSetupPublication.publishRuntimeFile(Data([1]),
+                file: .commandConfiguration, directory: f.directory, owner: getuid(), verifyCurrent: {},
+                verifyBoundary: {
+                    let entries = try FileManager.default.contentsOfDirectory(atPath: f.directory.path)
+                    XCTAssertEqual(entries.count, 1)
+                    XCTAssertTrue(entries.allSatisfy { $0.hasPrefix(".remozio-setup-") })
+                    throw Refused()
+                })) { XCTAssertTrue($0 is Refused) }
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: f.directory.path), [])
+        }
+    }
+
 
     func testLostPublicationAcknowledgmentCanReadTheRetainedIdenticalFile() throws {
         struct LostAcknowledgment: Error {}

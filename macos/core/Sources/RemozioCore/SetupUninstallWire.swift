@@ -1,25 +1,19 @@
-import CryptoKit
 import Foundation
 import OSLog
 import RemozioProtocol
 
 /// The local app selects this lane through a peer-checked Setup connection.
 @objc public protocol SetupUninstallXPCProtocol {
-    func uninstallOffer(reply: @escaping @Sendable (Data) -> Void)
-    func uninstallBegin(_ request: Data, authorization: Data, reply: @escaping @Sendable (Data) -> Void)
+    func uninstallBegin(_ authorization: Data, reply: @escaping @Sendable (Data) -> Void)
     func uninstallStatus(reply: @escaping @Sendable (Data) -> Void)
-    func uninstallRemovalScope(reply: @escaping @Sendable (Data) -> Void)
-    func uninstallCancel(_ authorization: Data?, reply: @escaping @Sendable (Data) -> Void)
-    func uninstallPrepareFinalizer(_ previewDigest: Data, authorization: Data,
-                                   reply: @escaping @Sendable (Data, FileHandle?) -> Void)
+    func uninstallAdvance(reply: @escaping @Sendable (Data, FileHandle?) -> Void)
 }
 
 public enum SetupUninstallReplyError: UInt64, Error {
-    case offerExpired = 0
+    case activityTimedOut = 0
     case previewChanged = 1
     case wrongPeer = 2
     case authorizationDenied = 3
-    case invalidOffer = 4
     case invalidRequest = 5
     case alreadyStarted = 6
     case unavailable = 7
@@ -37,7 +31,7 @@ public enum SetupUninstallReplyError: UInt64, Error {
 
     init(_ error: any Error) {
         switch error {
-        case UninstallDrainError.offerExpired: self = .offerExpired
+        case UninstallDrainError.activityTimedOut: self = .activityTimedOut
         case UninstallDrainError.stalePreview: self = .previewChanged
         case UninstallDrainError.wrongPeer, XPCPeerPolicyError.wrongPeer, XPCPeerPolicyError.wrongConnection:
             self = .wrongPeer
@@ -45,7 +39,6 @@ public enum SetupUninstallReplyError: UInt64, Error {
             self = .invalidRequest
         case UninstallDrainError.authorizationRequired, is SetupAdministratorAuthorizationError:
             self = .authorizationDenied
-        case UninstallDrainError.invalidOffer: self = .invalidOffer
         case AdministrativeSetupChannelError.invalidMessage, is CBORError: self = .invalidRequest
         case UninstallDrainError.alreadyStarted: self = .alreadyStarted
         case UninstallDrainError.removalCommitted: self = .removalCommitted
@@ -61,23 +54,34 @@ public enum SetupUninstallReplyError: UInt64, Error {
 
 struct SetupUninstallDiagnostics {
     enum Operation: String {
-        case offer, status
+        case begin, status, drain
         case prepareFinalizer = "prepare_finalizer"
     }
 
     enum Stage: String {
         case connection, console, preview, response, client
+        case connectionLock = "connection_lock"
+        case ownerLock = "owner_lock"
+        case sessionPoll = "session_poll"
         case routePeer = "route_peer"
         case routeOwner = "route_owner"
         case routeLane = "route_lane"
         case routeDispatch = "route_dispatch"
         case routeReply = "route_reply"
         case verifyHost = "verify_host"
+        case hostConfiguration = "host_configuration"
+        case hostTreeWalk = "host_tree_walk"
+        case hostSignedRelease = "host_signed_release"
+        case hostExecutable = "host_executable"
         case openCoordinator = "open_coordinator"
         case readDrain = "read_drain"
         case operatorIdentity = "operator_identity"
+        case authorization
         case fullDiskAccess = "full_disk_access"
         case operatorRecheck = "operator_recheck"
+        case acquireAdmission = "acquire_admission"
+        case validateDrain = "validate_drain"
+        case publishDrain = "publish_drain"
         case fallbackHost = "fallback_host"
         case fallbackOperator = "fallback_operator"
         case fallbackFence = "fallback_fence"
@@ -119,6 +123,49 @@ struct SetupUninstallDiagnostics {
         Self.logger.notice("uninstall_lane_phase operation=\(operation.rawValue, privacy: .public) stage=\(stage.rawValue, privacy: .public) elapsed_ms=\(duration, privacy: .public)")
     }
 
+    static func recordStatus(_ status: UninstallDrainStatus, operation: Operation) {
+        logger.notice("uninstall_lane_status operation=\(operation.rawValue, privacy: .public) status_code=\(status.rawValue, privacy: .public)")
+    }
+
+    static func recordPreviewPhase(_ stage: PackageBootstrap.FailureStage, started: DispatchTime) {
+        let elapsed = (DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1_000_000
+        logger.notice("uninstall_preview_phase stage=\(stage.rawValue, privacy: .public) elapsed_ms=\(elapsed, privacy: .public)")
+    }
+
+    static func recordReleaseReuseScope(_ caller: String, opened: Bool, fresh: Bool, openScopes: Int) {
+        logger.notice("uninstall_release_reuse event=\(opened ? "scope_open" : "scope_close", privacy: .public) caller=\(caller, privacy: .public) fresh=\(fresh, privacy: .public) open_scopes=\(openScopes, privacy: .public)")
+    }
+
+    static func recordReleaseReuseLookup(miss: String?, openScopes: Int) {
+        logger.notice("uninstall_release_reuse event=lookup result=\(miss == nil ? "hit" : "miss", privacy: .public) reason=\(miss ?? "none", privacy: .public) open_scopes=\(openScopes, privacy: .public)")
+    }
+
+    static func recordReleaseReuseStore(stored: Bool) {
+        logger.notice("uninstall_release_reuse event=store stored=\(stored, privacy: .public)")
+    }
+
+    static func recordClientBeginSend() {
+        logger.notice("uninstall_ui event=begin_send")
+    }
+
+    static func recordEffect(_ effect: UninstallRemovalPlan.Effect, index: Int) {
+        logger.notice("uninstall_lane_effect effect=\(effectName(effect), privacy: .public) effect_index=\(index, privacy: .public)")
+    }
+
+    static func effectName(_ effect: UninstallRemovalPlan.Effect) -> String {
+        switch effect {
+        case .stopJob: "stop_job"
+        case .retireDomain: "retire_domain"
+        case .verifyServiceProcesses: "verify_service_processes"
+        case .deleteUser: "delete_user"
+        case .deleteGroup: "delete_group"
+        case .removePlist: "remove_plist"
+        case .forgetReceipt: "forget_receipt"
+        case .unregisterSetup: "unregister_setup"
+        case .removeProtectedFiles: "remove_protected_files"
+        }
+    }
+
     func failed(_ error: any Error, reply: SetupUninstallReplyError?, fallback: Bool = false) {
         let event = fallback ? "uninstall_lane_fallback" : "uninstall_lane_failed"
         let fields = Self.errorFields(error)
@@ -133,16 +180,62 @@ struct SetupUninstallDiagnostics {
         Self.logger.error("uninstall_lane_refused operation=\(operation.rawValue, privacy: .public) stage=\(stage.rawValue, privacy: .public) reply=\(reply.rawValue, privacy: .public) total_ms=\(total, privacy: .public)")
     }
 
+    static func finalizerFailure(_ step: UninstallFinalizerEntry.Step, _ error: any Error) -> String {
+        "uninstall_finalizer_failed step=\(step.rawValue) \(errorFields(error))"
+    }
+
+    static func recordFinalizerFailure(_ message: String) {
+        logger.error("\(message, privacy: .public)")
+    }
+
     static func errorFields(_ error: any Error) -> String {
         let type = String(describing: Swift.type(of: error))
         let safeType = !type.isEmpty && type.utf8.count <= 80 && type.utf8.allSatisfy {
             (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 95
         }
         let fields = "error_type=\(safeType ? type : "unknown")"
-        if case UninstallDrainError.wrongInstallation = error { return fields + " error_case=wrong_installation" }
+        // These errors have no associated values, so a case name cannot carry private data.
+        if error is UninstallDrainError || error is UninstallPreviewError || error is RuntimeActivationError
+            || error is UninstallFinalizerExecution.Failure {
+            let name = String(describing: error).map { $0.isUppercase ? "_" + $0.lowercased() : String($0) }.joined()
+            return fields + " error_case=" + name
+        }
         if case AdministrativeSetupChannelError.timedOut = error { return fields + " error_case=timed_out" }
         if case AdministrativeSetupChannelError.closed = error { return fields + " error_case=closed" }
         if case AdministrativeSetupChannelError.invalidMessage = error { return fields + " error_case=invalid_message" }
+        if let conflict = error as? UninstallDirectoryConflict {
+            switch conflict {
+            case .check(let check): return fields + " error_case=" + check.rawValue
+            case .indexes(let name, let number, let guid):
+                return fields + " error_case=directory_indexes name=\(name.rawValue) number=\(number.rawValue) guid=\(guid.rawValue)"
+            }
+        }
+        if let provisioning = error as? ServiceAccountProvisioningError {
+            let reason = switch provisioning {
+            case .invalidPlan: "invalid_plan"
+            case .conflictingRecord: "conflicting_record"
+            case .missingRecord: "missing_record"
+            case .changedScope: "changed_scope"
+            case .unavailable: "unavailable"
+            case .exhausted: "exhausted"
+            case .incomplete: "incomplete"
+            }
+            return fields + " error_case=" + reason
+        }
+        if let lease = error as? JournalLeaseError {
+            let reason = switch lease {
+            case .rootRequired: "root_required"
+            case .serviceIdentityRequired: "service_identity_required"
+            case .invalidPath: "invalid_path"
+            case .busy: "busy"
+            case .unsafeMetadata: "unsafe_metadata"
+            case .identityChanged: "identity_changed"
+            case .invalidated: "invalidated"
+            case .closed: "closed"
+            case .system(let code): "system errno=\(code)"
+            }
+            return fields + " error_case=" + reason
+        }
         if case .invalidResult(let code, let hasError)? = error as? UninstallNativeReceipts.QueryFailure {
             return fields + " exit_code=\(code) stderr_present=\(hasError)"
         }
@@ -155,21 +248,10 @@ struct SetupUninstallDiagnostics {
 }
 
 enum SetupUninstallWire {
-    struct Offer: Equatable, Sendable {
-        let request: UninstallDrainRequest
-        let preview: MacUninstallPreview
-    }
-    struct RemovalScope: Equatable, Sendable {
-        let previewDigest: Data
-        let preview: MacUninstallPreview
-    }
     enum FinalizerProgress: Equatable { case pending, ready(UUID) }
 
-    static let version: UInt64 = 1
-    static let offerLifetime: Duration = .seconds(120)
-    static let maximumPreviewBytes = 256 * 1024
+    static let version: UInt64 = 2
     private static let small = try! CBORLimits(maxBytes: 256, maxDepth: 1, maxItems: 9)
-    private static let offerLimits = try! CBORLimits(maxBytes: maximumPreviewBytes + 256, maxDepth: 1, maxItems: 11)
 
     static func finalizerProgress(_ progress: FinalizerProgress) throws -> Data {
         let attempt: CBORValue
@@ -209,48 +291,6 @@ enum SetupUninstallWire {
         return error
     }
 
-    static func begin(_ bytes: Data) throws -> UninstallDrainRequest {
-        guard case .map(let fields) = try DeterministicCBOR.decode(bytes, limits: small),
-              Set(fields.keys) == [0, 1, 2, 3], fields[0] == .unsigned(version), fields[1] == .text("setup.uninstall.begin"),
-              case .bytes(let offer) = fields[2], offer.count == 16,
-              case .bytes(let digest) = fields[3], digest.count == 32 else { throw AdministrativeSetupChannelError.invalidMessage }
-        let id = offer.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
-        let request = UninstallDrainRequest(offerID: id, previewDigest: digest)
-        guard try begin(request) == bytes else { throw AdministrativeSetupChannelError.invalidMessage }
-        return request
-    }
-
-    static func begin(_ request: UninstallDrainRequest) throws -> Data {
-        guard request.previewDigest.count == 32 else { throw AdministrativeSetupChannelError.invalidMessage }
-        return try DeterministicCBOR.encode(.map([0: .unsigned(version), 1: .text("setup.uninstall.begin"),
-            2: .bytes(ServiceAccountPlan.bytes(request.offerID)), 3: .bytes(request.previewDigest)]), limits: small)
-    }
-
-    static func offer(request: UninstallDrainRequest, preview: UninstallPreview) throws -> Data {
-        let bytes = try UninstallDrainRecord.previewBytes(preview)
-        guard bytes.count <= maximumPreviewBytes, try UninstallDrainRecord.digest(preview) == request.previewDigest else {
-            throw AdministrativeSetupChannelError.invalidMessage
-        }
-        return try DeterministicCBOR.encode(.map([0: .unsigned(version), 1: .text("setup.uninstall.offer"),
-            2: .bytes(ServiceAccountPlan.bytes(request.offerID)), 3: .bytes(request.previewDigest),
-            4: .bytes(bytes)]), limits: offerLimits)
-    }
-
-    static func decodeOffer(_ bytes: Data) throws -> Offer {
-        guard case .map(let fields) = try DeterministicCBOR.decode(bytes, limits: offerLimits),
-              Set(fields.keys) == [0, 1, 2, 3, 4], fields[0] == .unsigned(version),
-              fields[1] == .text("setup.uninstall.offer"),
-              case .bytes(let offerID) = fields[2], offerID.count == 16,
-              case .bytes(let digest) = fields[3], digest.count == 32,
-              case .bytes(let preview) = fields[4], preview.count <= maximumPreviewBytes,
-              Data(SHA256.hash(data: preview)) == digest else {
-            throw AdministrativeSetupChannelError.invalidMessage
-        }
-        let id = offerID.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
-        return Offer(request: .init(offerID: id, previewDigest: digest),
-                     preview: try JSONDecoder().decode(MacUninstallPreview.self, from: preview))
-    }
-
     static func status(_ status: UninstallDrainStatus) throws -> Data {
         return try DeterministicCBOR.encode(.map([0: .unsigned(version), 1: .text("setup.uninstall.status"),
             2: .unsigned(status.rawValue)]), limits: small)
@@ -266,63 +306,4 @@ enum SetupUninstallWire {
         return status
     }
 
-    static func removalScope(_ preview: UninstallPreview?) throws -> Data {
-        let fields: [UInt64: CBORValue]
-        if let preview {
-            let bytes = try UninstallDrainRecord.previewBytes(preview)
-            guard bytes.count <= maximumPreviewBytes else { throw AdministrativeSetupChannelError.invalidMessage }
-            fields = [0: .unsigned(version), 1: .text("setup.uninstall.scope"),
-                      2: .bytes(Data(SHA256.hash(data: bytes))), 3: .bytes(bytes)]
-        } else {
-            fields = [0: .unsigned(version), 1: .text("setup.uninstall.scope")]
-        }
-        return try DeterministicCBOR.encode(.map(fields), limits: offerLimits)
-    }
-
-    static func decodeRemovalScope(_ bytes: Data) throws -> RemovalScope? {
-        guard case .map(let fields) = try DeterministicCBOR.decode(bytes, limits: offerLimits),
-              fields[0] == .unsigned(version), fields[1] == .text("setup.uninstall.scope") else {
-            throw AdministrativeSetupChannelError.invalidMessage
-        }
-        if Set(fields.keys) == [0, 1] { return nil }
-        guard Set(fields.keys) == [0, 1, 2, 3], case .bytes(let digest) = fields[2],
-              case .bytes(let preview) = fields[3], preview.count <= maximumPreviewBytes,
-              Data(SHA256.hash(data: preview)) == digest else { throw AdministrativeSetupChannelError.invalidMessage }
-        return try RemovalScope(previewDigest: digest, preview: JSONDecoder().decode(MacUninstallPreview.self, from: preview))
-    }
-}
-
-/// Display fields from the authenticated offer. The request keeps the digest of the original bytes.
-public struct MacUninstallPreview: Decodable, Equatable, Sendable {
-    struct FileIdentity: Decodable, Equatable, Sendable {
-        let device: UInt32
-        let inode: UInt64
-    }
-
-    public struct Account: Decodable, Equatable, Sendable {
-        public let ownerUID: UInt32
-        public let enrolled: Bool
-    }
-
-    public struct DedicatedAccount: Decodable, Equatable, Sendable {
-        public let name: String
-        public let number: UInt32
-        public let userPresent: Bool
-        public let groupPresent: Bool
-    }
-
-    public struct Job: Decodable, Equatable, Sendable {
-        public let label: String
-        public let plistPath: String?
-    }
-
-    public let bundlePath: String
-    public let protectedRootPath: String
-    private let applicationEntryPath: String
-    private let applicationEntryIdentity: FileIdentity?
-    public var installedShortcutPath: String? { applicationEntryIdentity == nil ? nil : applicationEntryPath }
-    public let accounts: [Account]
-    public let dedicatedAccounts: [DedicatedAccount]
-    public let recordedJobs: [Job]
-    public let receiptIdentifiers: [String]
 }

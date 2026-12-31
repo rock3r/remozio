@@ -2,6 +2,9 @@ import Foundation
 import Security
 import RemozioProtocol
 
+/// Why a transport incarnation ended, for the service log. It holds no request, phone or key data.
+public enum DirectTransportStop: Error, Equatable { case closed, listenerFailed, authority(AuthorityXPCError) }
+
 /// Owns one transport incarnation. Authority reconnection requires a new service instance.
 public actor DirectApprovalTransportService {
     private let feed: AuthorityTrustFeed
@@ -18,7 +21,7 @@ public actor DirectApprovalTransportService {
                 maximumConnections: Int = 8, timeoutMilliseconds: UInt64 = 15_000,
                 authorityTimeoutMilliseconds: UInt64 = 5000, refreshMilliseconds: UInt64 = 5000,
                 maximumWaiting: Int = 8, requestDeliveryTimeoutMilliseconds: UInt64 = 30_000,
-                requestRefreshMilliseconds: UInt64 = 5000,
+                requestRefreshMilliseconds: UInt64 = 5000, phoneRelayPort: PhoneRelayPort? = nil,
                 handler: (@Sendable (DirectApprovalSession, NegotiatedNetworkChannel) async throws -> Void)? = nil) throws {
         guard (1...60_000).contains(requestDeliveryTimeoutMilliseconds),
               (1...60_000).contains(requestRefreshMilliseconds) else { throw DirectListenerError.invalidConfiguration }
@@ -26,12 +29,14 @@ public actor DirectApprovalTransportService {
         self.requestRefreshMilliseconds = requestRefreshMilliseconds
         let feed = try AuthorityTrustFeed(serviceName: authorityServiceName, peerPolicy: authorityPolicy,
             macID: macID, accountID: accountID, timeoutMilliseconds: authorityTimeoutMilliseconds,
-            refreshMilliseconds: refreshMilliseconds, maximumWaiting: maximumWaiting)
+            refreshMilliseconds: refreshMilliseconds,
+            // Relayed phones have their own connections, and all of them can ask Root at the same time.
+            maximumWaiting: phoneRelayPort == nil ? maximumWaiting : min(64, maximumWaiting + maximumConnections))
         self.feed = feed
         useDefaultDelivery = handler == nil
         host = try DirectApprovalTransportHost(macID: macID, accountID: accountID, identity: identity,
             binding: binding, maximumConnections: maximumConnections, timeoutMilliseconds: timeoutMilliseconds,
-            validatePeer: { try await feed.validatePeer($0, revision: $1) },
+            phoneRelayPort: phoneRelayPort, validatePeer: { try await feed.validatePeer($0, revision: $1) },
             handler: handler ?? { _, _ in throw DirectHostError.stopped })
     }
 
@@ -47,6 +52,33 @@ public actor DirectApprovalTransportService {
     }
 
     public var state: DirectHostState { get async { await host.state } }
+    /// Read this only after `state` shows that the service cannot continue.
+    public var stop: DirectTransportStop {
+        get async {
+            if let failure = await feed.failure { return .authority(failure) }
+            switch await host.state {
+            case .failed: return .listenerFailed
+            case .authorityUnavailable: return .authority(.closed)
+            default: return .closed
+            }
+        }
+    }
+
+    /// Fetches trust now instead of at the next periodic refresh, and waits until the listener accepts this phone.
+    /// This grants no trust: Root alone decides which phones the snapshot lists. False means the limit passed first.
+    /// The refresh belongs to the feed, so the limit or a cancelled caller never cancels an authority call.
+    @discardableResult
+    public func waitUntilAccepting(_ scope: ChannelScope, timeoutMilliseconds: UInt64) async -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int64(min(timeoutMilliseconds, 60_000))))
+        while started, !closed {
+            if await host.accepts(scope) { return true }
+            guard ContinuousClock.now < deadline else { return false }
+            // A refresh that was already running can hold a snapshot from before the pairing, so ask again.
+            if !(await host.trusts(scope)) { await feed.scheduleRefresh() }
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return false }
+        }
+        return false
+    }
 
     public func start() async throws {
         guard !started, !closed else { throw DirectHostError.stopped }
@@ -68,6 +100,8 @@ public actor DirectApprovalTransportService {
                         try await self.runPhonePushRegistration(for: session, over: channel, timeoutMilliseconds: timeout)
                     case .pushRecovery:
                         try await self.runPhonePushRecovery(for: session, over: channel, timeoutMilliseconds: timeout)
+                    case .relay:
+                        try await self.runPhoneRelay(for: session, over: channel, timeoutMilliseconds: timeout)
                     case .routing:
                         try await self.runPhoneRouting(for: session, over: channel, timeoutMilliseconds: timeout)
                     case .audit:
@@ -245,6 +279,21 @@ public actor DirectApprovalTransportService {
         let response: PhonePushRegistrationFrame
         do { response = try await feed.phonePushRegistration(session.peer, revision: session.revision, frame: frame) }
         catch AuthorityXPCError.unsupportedPhonePushRegistration { response = .outcome(correlationID: frame.correlationID, outcome: .incompatible) }
+        try await validate(session)
+        return response
+    }
+
+    /// The phone repeats the same request to learn when the relay accepted its secret, so a failure needs no repeat here.
+    func phoneRelay(for session: DirectApprovalSession, frame: PhoneRelayFrame) async throws -> PhoneRelayFrame {
+        let binding = AuthorityPeerBinding(peer: session.peer, revision: session.revision)
+        try AuthorityPhoneRelayExchange.request(frame)
+        try await validate(session)
+        let response: PhoneRelayFrame
+        do { response = try await feed.phoneRelay(session.peer, revision: session.revision, frame: frame) }
+        catch AuthorityXPCError.unsupportedPhoneRelay { response = .failure(correlationID: frame.correlationID, failure: .incompatible) }
+        catch is CancellationError { throw CancellationError() }
+        catch { response = .failure(correlationID: frame.correlationID, failure: .unavailable) }
+        try AuthorityPhoneRelayExchange.response(response, to: frame, binding: binding)
         try await validate(session)
         return response
     }

@@ -14,6 +14,16 @@ struct InstalledAccountJobManifest: Sendable {
     let machServices: Set<String>
     var path: String { Self.directory + "/" + declaration.plistName! }
 
+    /// Where the job of an account is, without the setup state that only root can read.
+    static func path(accountID: Data, role: AuthorityCodeRole) throws -> String {
+        directory + "/" + label(try RuntimePreparationPaths(accountID: accountID), role) + ".plist"
+    }
+    private static func label(_ paths: RuntimePreparationPaths, _ role: AuthorityCodeRole) -> String {
+        paths.namespace + (role == .authority ? ".authority" : role == .notificationGateway ? ".gateway" : ".transport")
+    }
+
+    /// `gatewaySettingsControlEnabled` adds the gateway settings control Mach service to the Root job. Setup still uses it
+    /// for the gateway settings fence, so it stays until Setup stops installing the gateway (#1185).
     init(accountID: Data, role: AuthorityCodeRole, executionUID: UInt32, userName: String,
          bundlePath: String, gatewaySettingsControlEnabled: Bool = false, settingsConsumerHostEnabled: Bool = false,
          installedReadinessEnabled: Bool = false, retainedSetupHealthEnabled: Bool = false) throws {
@@ -30,7 +40,7 @@ struct InstalledAccountJobManifest: Sendable {
               bundlePath.dropFirst().split(separator: "/", omittingEmptySubsequences: false).allSatisfy({
                   !$0.isEmpty && $0 != "." && $0 != ".." && !$0.utf8.contains(0) && $0.utf8.count <= 255
               }) else { throw InstallationServiceManifestError.invalidExpectation }
-        let label = paths.namespace + (role == .authority ? ".authority" : role == .notificationGateway ? ".gateway" : ".transport")
+        let label = Self.label(paths, role)
         declaration = try .init(role: role, kind: .daemon, domainUID: nil, executionUID: executionUID,
             label: label, plistName: label + ".plist", accountID: accountID)
         self.bundlePath = bundlePath; self.userName = userName
@@ -42,7 +52,8 @@ struct InstalledAccountJobManifest: Sendable {
             role == .notificationGateway ? (settingsConsumerHostEnabled
                 ? paths.serviceDirectory + "/" + GatewaySettingsConsumerHostConfiguration.gatewayFileName : paths.gatewayConfiguration) : paths.transportConfiguration
         arguments = [executablePath, role == .authority ? "--command-configuration" :
-            settingsConsumerHostEnabled ? "--settings-host" : role == .notificationGateway ? "--configuration" : "--pairing-configuration", configurationPath]
+            role == .notificationGateway ? (settingsConsumerHostEnabled ? "--settings-host" : "--configuration") :
+            settingsConsumerHostEnabled ? "--host" : "--pairing-configuration", configurationPath]
         machServices = role == .authority ? Set([paths.authorityService, paths.commandService, paths.presenceService]
             + (gatewaySettingsControlEnabled ? [paths.gatewaySettingsControlService] : [])
             + (installedReadinessEnabled ? [try MachineUpdateAuthorityReadinessDeclaration.serviceName(accountID: accountID)] : [])

@@ -36,7 +36,7 @@ final class RuntimeMaterialAuditCodecTests: XCTestCase {
         try machine.retainServiceAccountPlan(services)
         try machine.completeServiceAccountPlan(services)
         let activity: ServiceReleaseActivityReference? = native ? try .init(services: services,
-            identities: [.transport: .init(device: 1, inode: 100), .gateway: .init(device: 1, inode: 101)]) : nil
+            identities: [.transport: .init(testVolume: 1, fileID: 100), .gateway: .init(testVolume: 1, fileID: 101)]) : nil
         let now = Date()
         let material = try RuntimePreparationMaterial.create(services: services,
             notValidBefore: now.addingTimeInterval(-60), notValidAfter: now.addingTimeInterval(600),

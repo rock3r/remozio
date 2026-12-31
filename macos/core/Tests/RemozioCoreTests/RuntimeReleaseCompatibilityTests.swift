@@ -9,6 +9,28 @@ final class RuntimeReleaseCompatibilityTests: XCTestCase {
     private func signature(_ f: RuntimeActivationFixture, edit: (ReleaseComponent) throws -> ReleaseComponent = { $0 }) throws -> SignedReleaseEvidence {
         try NativeHostReleaseFixture.make(policy: f.plan.host.codePolicy, edit: edit)
     }
+    func testExternalSourceDigestNamesTheVolumeAndNotItsDeviceNumber() throws {
+        func digest(device: dev_t, volume: UInt8 = 1, inode: ino_t = 30, recordInode: ino_t = 40, databaseDevice: dev_t? = nil) throws -> Data {
+            typealias Identity = ProtectedStorageLease.DirectoryIdentity
+            let record = SharedSetupImportCompatibilitySnapshot.Record(accountID: Data([1]), operationID: Data([2]), revision: Data([3]),
+                phase: 1, digest: Data([4]), portableVersion: 1, settingsVersion: 1,
+                relay: .init(identity: Identity(device: device, inode: recordInode), digest: Data([5])),
+                relayProvisioning: nil, accessApplication: nil, dnsRecord: nil)
+            return try Snapshot.externalSourceDigest(sharedImport: .init(
+                directories: [2, 10, 20].map { Identity(device: device, inode: $0) },
+                storedDirectories: [.init(testVolume: volume, fileID: 10), .init(testVolume: volume, fileID: 20)],
+                database: Identity(device: databaseDevice ?? device, inode: inode), writer: Identity(device: device, inode: 31),
+                records: [record]))
+        }
+        let original = try digest(device: 0x0100000f)
+        XCTAssertEqual(try digest(device: 0x01000013), original)
+        XCTAssertNotEqual(try digest(device: 0x0100000f, volume: 2), original)
+        XCTAssertNotEqual(try digest(device: 0x0100000f, inode: 32), original)
+        XCTAssertNotEqual(try digest(device: 0x0100000f, recordInode: 41), original)
+        XCTAssertThrowsError(try digest(device: 0x0100000f, databaseDevice: 7)) {
+            XCTAssertEqual($0 as? JournalLeaseError, .identityChanged)
+        }
+    }
     private func without(_ f: RuntimeActivationFixture, role: AuthorityCodeRole, format: String) throws -> SignedReleaseEvidence {
         try signature(f) { component in
             guard component.role == role else { return component }
@@ -25,14 +47,14 @@ final class RuntimeReleaseCompatibilityTests: XCTestCase {
     }
     private func recordedCopy(_ f: RuntimeActivationFixture, _ destination: ReleaseDestinationLease,
                               signed: SignedReleaseEvidence) throws -> PreparationIntentRecord {
-        let intent = try f.machine.begin(parent: destination.path, ancestry: destination.preparationAncestry())
+        let intent = try f.machine.begin(parent: destination.path, ancestry: destination.storedAncestry())
         let copy = URL(fileURLWithPath: destination.path).appendingPathComponent(intent.bundleName)
         try FileManager.default.createDirectory(at: copy, withIntermediateDirectories: false)
         XCTAssertEqual(chmod(copy.path, 0o755), 0)
         let file = copy.appendingPathComponent("owned-file"); try Data("fixture".utf8).write(to: file)
         XCTAssertEqual(chmod(file.path, 0o644), 0)
         return try f.machine.recordCopy(id: intent.id, expectedRevision: intent.revision,
-            identity: destination.preparationCopyIdentity(name: intent.bundleName), digest: DurableReleasePreparation.digest(signed))
+            identity: destination.storedCopyIdentity(name: intent.bundleName), digest: DurableReleasePreparation.digest(signed))
     }
     func testUnpublishedAndUnenrolledNativeReferencesStillRequireTheCompleteNativeReaderFamily() throws {
         let f = try RuntimeActivationFixture(nativeConsumerHosts: true)

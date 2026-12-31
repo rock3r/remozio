@@ -73,7 +73,6 @@ public final class AuthorityService: @unchecked Sendable {
 
     static func openJournal(configuration: AuthorityServiceConfiguration, routingPolicy: RoutingJournalPolicy? = nil, gatewayPolicy: GatewayAuthorityPolicy? = nil) throws -> AuthorityJournal {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
-        try RuntimeAuditUpgradeStartupFence.requireOpen(macID: configuration.macID, accountID: configuration.accountID)
         let journal: AuthorityJournal
         if configuration.continuityDirectory != nil {
             journal = try AuthorityJournal(recovering: AuthorityStorage.open(configuration: configuration, routingPolicy: routingPolicy, gatewayPolicy: gatewayPolicy),
@@ -133,8 +132,7 @@ public final class AuthorityService: @unchecked Sendable {
          phonePushRegistration: AuthorityPhonePushRegistrationProvider? = nil,
          phonePushRecovery: AuthorityPhonePushRecoveryProvider? = nil,
          phoneUpdateScheduling: AuthorityPhoneUpdateSchedulingProvider? = nil,
-         wakeHintFeed: AuthorityWakeHintFeed? = nil,
-         wakeHints: (@Sendable () throws -> AuthorityWakeHints)? = nil,
+         pushRelay: PushRelayRoot? = nil,
          reconcileExpired: (@Sendable ([ApprovalRequestState]) throws -> Void)? = nil,
          auditExecutionIsIdle: @escaping @Sendable () -> Bool = { true },
          onMaintenanceFailure: @escaping @Sendable () -> Void = {},
@@ -179,11 +177,6 @@ public final class AuthorityService: @unchecked Sendable {
             if let selectedRouting = requestProviders?.phoneRouting {
                 routingHandler = { owner, binding, frame in try selectedRouting(owner, binding, frame, frameClock) }
             } else { routingHandler = nil }
-            let hintHandler: (@Sendable () throws -> AuthorityWakeHints)?
-            guard wakeHintFeed == nil || wakeHints == nil else { throw AuthorityServiceConfigurationError.invalidConfiguration }
-            if let wakeHints { hintHandler = wakeHints }
-            else if let wakeHintFeed { hintHandler = { try wakeHintFeed.current() } }
-            else { hintHandler = nil }
             listener = try AuthorityXPCListener(serviceName: configuration.serviceName,
                 peerPolicy: configuration.transportPolicy, macID: configuration.macID,
                 accountID: configuration.accountID, journal: journal,
@@ -196,7 +189,7 @@ public final class AuthorityService: @unchecked Sendable {
                 exchangeRequest: exchangeHandler, pairingReceipt: requestProviders?.pairingReceipt,
                 pairingLookup: requestProviders?.pairingLookupProvider(clock: self.requestClock),
                 phonePushRegistration: phonePushRegistration, phonePushRecovery: phonePushRecovery, phoneAudit: auditHandler, phoneRouting: routingHandler,
-                phoneUpdateScheduling: phoneUpdateScheduling, wakeHints: hintHandler, onCommandAuthorized: onCommandAuthorized)
+                phoneUpdateScheduling: phoneUpdateScheduling, pushRelay: pushRelay, onCommandAuthorized: onCommandAuthorized)
             let requestEpoch = try self.requestClock().epoch
             try journal.prepareRequests(clockEpoch: requestEpoch, maximumPayloadBytes: configuration.maximumPayloadBytes)
             if let requestProviders, let reconcileExpired {

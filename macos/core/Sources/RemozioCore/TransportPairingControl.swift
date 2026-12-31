@@ -26,7 +26,7 @@ public struct TransportPairingControlConfiguration: Sendable, CustomStringConver
                 setupTimeoutMilliseconds: UInt64 = 300_000, maximumCandidates: Int = 2) throws {
         guard macID.count == 16, accountID.count == 16, ownerUID > 0, ownerUID < UInt32.max,
               transportUID > 0, transportUID < UInt32.max, ownerUID != transportUID,
-              GatewayWakeEndpointConfiguration.validServiceName(serviceName), (1...60_000).contains(timeoutMilliseconds),
+              MacServiceNamespace.validServiceName(serviceName), (1...60_000).contains(timeoutMilliseconds),
               (1...300_000).contains(setupTimeoutMilliseconds), (1...8).contains(maximumCandidates) else {
             throw TransportPairingControlError.invalidConfiguration
         }

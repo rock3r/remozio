@@ -43,19 +43,21 @@ public final class AuthorityXPCEndpoint: NSObject, TransportAuthorityXPCProtocol
     private let auditExchange: (@Sendable (AuthorityPeerBinding, PhoneAuditFrame) throws -> PhoneAuditFrame)?
     private let pushRecovery: (@Sendable (AuthorityPeerBinding, PhonePushRecoveryFrame) throws -> PhonePushRecoveryFrame)?
     private let pushRegistration: (@Sendable (AuthorityPeerBinding, PhonePushRegistrationFrame) throws -> PhonePushRegistrationFrame)?
-    private let wakeHints: (@Sendable () throws -> AuthorityWakeHints)?
+    private let relayAccess: (@Sendable (AuthorityPeerBinding, PhoneRelayFrame) throws -> PhoneRelayFrame)?
+    private let pushRelay: PushRelayRoot?
+    private var pushRelayReady = false
     private var routingReady = false
     private var updateSchedulingReady = false
     private var auditReady = false
     private var recoveryReady = false
     private var registrationReady = false
+    private var relayAccessReady = false
     private let pairingLookupHandler: AuthorityPairingLookupHandler?
     private var pairingLookupReady = false
     private let pairingLookupBudget: AuthorityXPCWorkBudget?
     private var pairingLookupAdmitted = false
     private var pairingLookupState = PairingRecoveryLookup()
     private var receiptReady = false
-    private var wakeReady = false
     private var exchangeReady = false
     private var discoveryReady = false
     private var deliveryReady = false
@@ -82,7 +84,8 @@ public final class AuthorityXPCEndpoint: NSObject, TransportAuthorityXPCProtocol
          phoneAudit: (@Sendable (AuthorityPeerBinding, PhoneAuditFrame) throws -> PhoneAuditFrame)? = nil,
          phoneRouting: (@Sendable (AuthorityPeerBinding, PhoneRoutingFrame) throws -> PhoneRoutingFrame)? = nil,
          phoneUpdateScheduling: (@Sendable (AuthorityPeerBinding, PhoneUpdateSchedulingFrame) throws -> PhoneUpdateSchedulingFrame)? = nil,
-         wakeHints: (@Sendable () throws -> AuthorityWakeHints)? = nil) throws {
+         phoneRelay: (@Sendable (AuthorityPeerBinding, PhoneRelayFrame) throws -> PhoneRelayFrame)? = nil,
+         pushRelay: PushRelayRoot? = nil) throws {
         guard peerPolicy.expectedUserID != 0, macID.count == 16, accountID.count == 16 else { throw AuthorityXPCEndpointError.invalidConfiguration }
         _ = try peerPolicy.verifyCredentials(connection)
         let invocation = XPCInvocationGuard(connection: connection, policy: peerPolicy)
@@ -90,7 +93,7 @@ public final class AuthorityXPCEndpoint: NSObject, TransportAuthorityXPCProtocol
             verify: { _ = try invocation.verifyInvocation() },
             verifyProofPeer: { try invocation.verifyInvocation() }, verifyHandshakePolicy: verifyHandshakePolicy, invalidate: { [weak connection] in connection?.invalidate(); onClose() }, onHandshake: onHandshake,
             snapshot: snapshot, validate: validate, requestFrame: requestFrame, pendingRequestIDs: pendingRequestIDs,
-            exchangeRequest: exchangeRequest, recordPhoneRepairNotice: recordPhoneRepairNotice, pairingReceipt: pairingReceipt, pairingLookup: pairingLookup, pairingLookupBudget: pairingLookupBudget, phonePushRegistration: phonePushRegistration, phonePushRecovery: phonePushRecovery, phoneAudit: phoneAudit, phoneRouting: phoneRouting, phoneUpdateScheduling: phoneUpdateScheduling, wakeHints: wakeHints)
+            exchangeRequest: exchangeRequest, recordPhoneRepairNotice: recordPhoneRepairNotice, pairingReceipt: pairingReceipt, pairingLookup: pairingLookup, pairingLookupBudget: pairingLookupBudget, phonePushRegistration: phonePushRegistration, phonePushRecovery: phonePushRecovery, phoneAudit: phoneAudit, phoneRouting: phoneRouting, phoneUpdateScheduling: phoneUpdateScheduling, phoneRelay: phoneRelay, pushRelay: pushRelay)
         peerPolicy.configure(connection)
         connection.exportedInterface = NSXPCInterface(with: TransportAuthorityXPCProtocol.self)
         connection.exportedObject = self
@@ -116,7 +119,8 @@ public final class AuthorityXPCEndpoint: NSObject, TransportAuthorityXPCProtocol
          phoneAudit: (@Sendable (AuthorityPeerBinding, PhoneAuditFrame) throws -> PhoneAuditFrame)? = nil,
          phoneRouting: (@Sendable (AuthorityPeerBinding, PhoneRoutingFrame) throws -> PhoneRoutingFrame)? = nil,
          phoneUpdateScheduling: (@Sendable (AuthorityPeerBinding, PhoneUpdateSchedulingFrame) throws -> PhoneUpdateSchedulingFrame)? = nil,
-         wakeHints: (@Sendable () throws -> AuthorityWakeHints)? = nil) {
+         phoneRelay: (@Sendable (AuthorityPeerBinding, PhoneRelayFrame) throws -> PhoneRelayFrame)? = nil,
+         pushRelay: PushRelayRoot? = nil) {
         self.activityJournal = activityJournal
         self.pairingProofs = pairingProofs
         self.verifyProofPeer = verifyProofPeer
@@ -125,7 +129,7 @@ public final class AuthorityXPCEndpoint: NSObject, TransportAuthorityXPCProtocol
         self.macID = macID; self.accountID = accountID; self.budget = budget
         self.verify = verify; self.verifyHandshakePolicy = verifyHandshakePolicy; self.invalidate = invalidate; self.onHandshake = onHandshake; self.snapshot = snapshot; self.validate = validate; self.frame = requestFrame; self.pendingRequests = pendingRequestIDs; self.exchange = exchangeRequest
         self.phoneRepairNotice = recordPhoneRepairNotice
-        self.wakeHints = wakeHints; self.receipt = pairingReceipt; self.pushRegistration = phonePushRegistration; self.pushRecovery = phonePushRecovery; self.auditExchange = phoneAudit; self.routingExchange = phoneRouting; self.updateSchedulingExchange = phoneUpdateScheduling
+        self.relayAccess = phoneRelay; self.pushRelay = pushRelay; self.receipt = pairingReceipt; self.pushRegistration = phonePushRegistration; self.pushRecovery = phonePushRecovery; self.auditExchange = phoneAudit; self.routingExchange = phoneRouting; self.updateSchedulingExchange = phoneUpdateScheduling
     }
     deinit {
         pairingProofBootstrap.close()
@@ -466,26 +470,75 @@ public final class AuthorityXPCEndpoint: NSObject, TransportAuthorityXPCProtocol
             send { reply(completed.value) }
         } catch { close(); reply(nil) }
     }
-    public func requestWakeVersion(reply: @escaping @Sendable (UInt64) -> Void) {
+    public func phoneRelayVersion(reply: @escaping @Sendable (UInt64) -> Void) {
         do {
             let completed = try work {
                 try verifyHandshakePolicy()
-                let supported = wakeHints != nil
-                lock.withLock { wakeReady = supported }
+                let supported = relayAccess != nil
+                lock.withLock { relayAccessReady = supported }
                 return supported ? UInt64(1) : UInt64(0)
             }
             defer { completed.activity?.close() }
             send { reply(completed.value) }
         } catch { close(); reply(0) }
     }
-    public func wakeDeliveryHints(reply: @escaping @Sendable (Data?) -> Void) {
+    public func phoneRelay(_ binding: Data, frame: Data, reply: @escaping @Sendable (Data?) -> Void) {
+        do {
+            let completed = try work {
+                guard lock.withLock({ relayAccessReady }), let relayAccess else { throw AuthorityXPCEndpointError.unavailable }
+                let peer = try AuthorityTrustCodec.decodeBinding(binding, expectedMacID: macID, expectedAccountID: accountID)
+                let request = try PhoneRelayFrame.decode(frame)
+                try AuthorityPhoneRelayExchange.request(request)
+                let result = try relayAccess(peer, request)
+                try AuthorityPhoneRelayExchange.response(result, to: request, binding: peer)
+                return try result.encode()
+            }
+            defer { completed.activity?.close() }
+            send { reply(completed.value) }
+        } catch { close(); reply(nil) }
+    }
+    /// Push relay forwarding. Transport negotiates it on its own connection.
+    public func pushRelayVersion(reply: @escaping @Sendable (UInt64) -> Void) {
         do {
             let completed = try work {
                 try verifyHandshakePolicy()
-                guard lock.withLock({ wakeReady }), let wakeHints else { throw AuthorityXPCEndpointError.unavailable }
-                let hints = try wakeHints()
-                guard hints.binding.macID == macID, hints.binding.accountID == accountID else { throw AuthorityWakeHintError.invalidMessage }
-                return try hints.encode()
+                let supported = pushRelay != nil
+                lock.withLock { pushRelayReady = supported }
+                return supported ? PushRelayForwarder.version : UInt64(0)
+            }
+            defer { completed.activity?.close() }
+            send { reply(completed.value) }
+        } catch { close(); reply(0) }
+    }
+    public func pushRelayWork(reply: @escaping @Sendable (Data?) -> Void) {
+        do {
+            let completed = try work {
+                try verifyHandshakePolicy()
+                guard lock.withLock({ pushRelayReady }), let pushRelay else { throw AuthorityXPCEndpointError.unavailable }
+                return try pushRelay.work().encode()
+            }
+            defer { completed.activity?.close() }
+            send { reply(completed.value) }
+        } catch { close(); reply(nil) }
+    }
+    public func pushRelayResult(_ result: Data, reply: @escaping @Sendable (Bool) -> Void) {
+        do {
+            let completed = try work {
+                try verifyHandshakePolicy()
+                guard lock.withLock({ pushRelayReady }), let pushRelay else { throw AuthorityXPCEndpointError.unavailable }
+                try pushRelay.result(PushRelayWorkResult.decode(result))
+                return true
+            }
+            defer { completed.activity?.close() }
+            send { reply(completed.value) }
+        } catch { close(); reply(false) }
+    }
+    public func phoneRelayUpgrade(_ connection: Data, reply: @escaping @Sendable (Data?) -> Void) {
+        do {
+            let completed = try work {
+                try verifyHandshakePolicy()
+                guard lock.withLock({ pushRelayReady }), let pushRelay else { throw AuthorityXPCEndpointError.unavailable }
+                return try pushRelay.phoneRelayUpgrade(connection: connection.isEmpty ? nil : connection)?.encode() ?? Data()
             }
             defer { completed.activity?.close() }
             send { reply(completed.value) }

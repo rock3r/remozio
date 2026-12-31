@@ -54,16 +54,15 @@ public final class SetupAccountOwner: @unchecked Sendable {
     private let verifyHost: (InstallationInventory) throws -> Void
     private let accountCodePolicy: AuthorityCodePolicy?
     private let pairingPolicy: SetupPairingPolicy
-    private let verifyAccountStartup: (Data, Data) throws -> Void
     private let lookupAccount: (uid_t) throws -> LocalAccountIdentity
-    private let prepareAccount: (PreparationIntentStore, AccountPreparationIntent, () throws -> Void) throws -> AccountPreparationIntent
-    private let prepareServices: (PreparationIntentStore, AccountPreparationIntent, () throws -> Void) throws -> ServiceAccountPlanStorage.State
+    private let prepareAccount: (PreparationIntentStore, AccountPreparationIntent, () throws -> Void, () throws -> Void) throws -> AccountPreparationIntent
+    private let prepareServices: (PreparationIntentStore, AccountPreparationIntent, () throws -> Void, () throws -> Void) throws -> ServiceAccountPlanStorage.State
     private let prepareRuntime: (PreparationIntentStore, AccountPreparationIntent, RuntimePreparationState, Bool, () throws -> Void) throws -> RuntimePreparationState
     typealias RuntimeHostCheck = (InstallationInventory, RuntimePublicationController.HostCheck.Kind) throws -> Void
     private let makeRuntimeHostCheck: (() -> RuntimeHostCheck)?
     struct RuntimeFilePreparation {
         let prepare: (PreparationIntentStore, AccountPreparationIntent, RuntimePreparationState, Bool,
-            () throws -> Void, () throws -> Void) throws -> RuntimePreparationState
+            SetupRuntimePreparationTimings, () throws -> Void, () throws -> Void) throws -> RuntimePreparationState
     }
     private let runtimeFilePreparation: RuntimeFilePreparation?
     private let activationOperations: RuntimeActivationOperations
@@ -71,6 +70,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
     private let setupReplyWork = SetupOwnerAsyncWork()
     private let retainedStatus = SetupRetainedInvocationStatus.Reader()
     private let phaseStatus = SetupPhaseStatus.Reader()
+    private let inspectService: (InstalledAccountJobManifest) throws -> SetupServiceStatus.State
     private let setupRunAdmission = SetupRunAdmission()
     private var retainedApplicabilityRelease: SignedReleaseEvidence?
     private var retainedQuiescenceTask: Task<Void, Never>?
@@ -83,8 +83,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
     /// Owned-only test observer for the moment a hold decides to release. Root cannot set it.
     private var ownedHoldEndObserver: (@Sendable () -> Void)?
     private var recoverySignal: (@Sendable () -> Void)?
-    private let auditUpgradeCleanup: SetupAuditUpgradeCleanupOwner
-    private let auditUpgradeExecutor = SetupAuditUpgradeWorkExecutor()
+    private let maintenanceExecutor = SetupMaintenanceWorkExecutor()
     private let gatewayJournalOperation: GatewaySetupJournalOperations?
     private let gatewayActivationOperation: GatewaySetupActivationOperations?
     private let gatewaySettingsOperation: GatewaySetupSettingsOperations?
@@ -92,41 +91,41 @@ public final class SetupAccountOwner: @unchecked Sendable {
     private var closing = false
     private var closed = false
 
-    public static func open(machineDirectory: String, macID: Data, expectedReleaseDigest: Data) throws -> SetupAccountOwner {
+    public static func open(machineDirectory: String, macID: Data, expectedReleaseDigest: Data,
+                            pairingPolicy: SetupPairingPolicy) throws -> SetupAccountOwner {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         let activity = try ReleaseActivityBarrier.open(machineDirectory: machineDirectory)
         return try .init(openMachine: { try PreparationIntentStore.open(directoryPath: machineDirectory, macID: macID) },
             expectedReleaseDigest: expectedReleaseDigest,
-            resume: { try AuthorityAccountInitialization.resume(machine: $0, expected: $1) }, releaseActivity: activity,
+            resume: { try AuthorityAccountInitialization.resume(machine: $0, expected: $1) }, pairingPolicy: pairingPolicy,
+            releaseActivity: activity,
             gatewayJournalOperation: .native(machineDirectory: machineDirectory, macID: macID),
             gatewayActivationOperation: .native(machineDirectory: machineDirectory, macID: macID),
             gatewaySettingsOperation: .native(machineDirectory: machineDirectory, macID: macID),
-            importedGatewayOperation: .native(machineDirectory: machineDirectory, macID: macID),
-            verifyAccountStartup: RuntimeAuditUpgradeStartupFence.requireOpen)
+            importedGatewayOperation: .native(machineDirectory: machineDirectory, macID: macID))
     }
     // Same-owner lifecycle fixtures use the same scoped factory as production.
     convenience init(openMachine: @escaping () throws -> PreparationIntentStore, expectedReleaseDigest: Data,
          resume: @escaping (PreparationIntentStore, AuthorityInitializationIntent) throws -> AuthorityInitializationIntent,
          verifyHost: @escaping (InstallationInventory) throws -> Void = { _ in },
-         accountCodePolicy: AuthorityCodePolicy? = nil, pairingPolicy: SetupPairingPolicy = .disabled,
+         accountCodePolicy: AuthorityCodePolicy? = nil, pairingPolicy: SetupPairingPolicy,
          lookupAccount: @escaping (uid_t) throws -> LocalAccountIdentity = LocalAccountDirectory.lookup,
-         prepareAccount: @escaping (PreparationIntentStore, AccountPreparationIntent, () throws -> Void) throws -> AccountPreparationIntent = {
-             try AccountPreparationController.resume(machine: $0, expected: $1, verifyCurrent: $2)
-         }, prepareServices: @escaping (PreparationIntentStore, AccountPreparationIntent, () throws -> Void) throws -> ServiceAccountPlanStorage.State = {
-             try ServiceAccountPreparation.prepare(machine: $0, account: $1, verifyCurrent: $2)
+         prepareAccount: @escaping (PreparationIntentStore, AccountPreparationIntent, () throws -> Void, () throws -> Void) throws -> AccountPreparationIntent = {
+             try AccountPreparationController.resume(machine: $0, expected: $1, verifyCurrent: $2, verifyBoundary: $3)
+         }, prepareServices: @escaping (PreparationIntentStore, AccountPreparationIntent, () throws -> Void, () throws -> Void) throws -> ServiceAccountPlanStorage.State = {
+             try ServiceAccountPreparation.prepare(machine: $0, account: $1, verifyCurrent: $2, verifyBoundary: $3)
          }, prepareRuntime: @escaping (PreparationIntentStore, AccountPreparationIntent, RuntimePreparationState, Bool, () throws -> Void) throws -> RuntimePreparationState = {
              try RuntimePublicationController.prepare(machine: $0, account: $1, expected: $2, fileCustodyAccepted: $3, verifyCurrent: $4)
          }, activationOperations: RuntimeActivationOperations = .native, releaseActivity: ReleaseActivityBarrier? = nil,
          gatewayJournalOperation: GatewaySetupJournalOperations? = nil, gatewayActivationOperation: GatewaySetupActivationOperations? = nil,
          gatewaySettingsOperation: GatewaySetupSettingsOperations? = nil,
          importedGatewayOperation: GatewaySetupImportedRuntimeOperations? = nil,
-         verifyAccountStartup: @escaping (Data, Data) throws -> Void = { _, _ in },
          makeRuntimeHostCheck: (() -> RuntimeHostCheck)? = nil,
          runtimeFilePreparation: RuntimeFilePreparation? = nil,
-         auditUpgradeCleanup: SetupAuditUpgradeCleanupOwner = .init()) throws {
+         inspectService: @escaping (InstalledAccountJobManifest) throws -> SetupServiceStatus.State = SetupServiceStatus.inspect) throws {
         try self.init(machines: .scoped(openMachine), expectedReleaseDigest: expectedReleaseDigest, resume: resume, verifyHost: verifyHost,
-            accountCodePolicy: accountCodePolicy, pairingPolicy: pairingPolicy, lookupAccount: lookupAccount, prepareAccount: prepareAccount, prepareServices: prepareServices, prepareRuntime: prepareRuntime, activationOperations: activationOperations, releaseActivity: releaseActivity, gatewayJournalOperation: gatewayJournalOperation, gatewayActivationOperation: gatewayActivationOperation, gatewaySettingsOperation: gatewaySettingsOperation, importedGatewayOperation: importedGatewayOperation, verifyAccountStartup: verifyAccountStartup,
-            makeRuntimeHostCheck: makeRuntimeHostCheck, runtimeFilePreparation: runtimeFilePreparation, auditUpgradeCleanup: auditUpgradeCleanup)
+            accountCodePolicy: accountCodePolicy, pairingPolicy: pairingPolicy, lookupAccount: lookupAccount, prepareAccount: prepareAccount, prepareServices: prepareServices, prepareRuntime: prepareRuntime, activationOperations: activationOperations, releaseActivity: releaseActivity, gatewayJournalOperation: gatewayJournalOperation, gatewayActivationOperation: gatewayActivationOperation, gatewaySettingsOperation: gatewaySettingsOperation, importedGatewayOperation: importedGatewayOperation,
+            makeRuntimeHostCheck: makeRuntimeHostCheck, runtimeFilePreparation: runtimeFilePreparation, inspectService: inspectService)
     }
     // Logical endpoint fixtures retain actual protected storage. They do not prove production lease lifetime.
     convenience init(machine: PreparationIntentStore, expectedReleaseDigest: Data,
@@ -134,37 +133,35 @@ public final class SetupAccountOwner: @unchecked Sendable {
          verifyHost: @escaping (InstallationInventory) throws -> Void = { _ in },
          accountCodePolicy: AuthorityCodePolicy? = nil,
          lookupAccount: @escaping (uid_t) throws -> LocalAccountIdentity = LocalAccountDirectory.lookup,
-         prepareAccount: @escaping (PreparationIntentStore, AccountPreparationIntent, () throws -> Void) throws -> AccountPreparationIntent = {
-             try AccountPreparationController.resume(machine: $0, expected: $1, verifyCurrent: $2)
-         }, prepareServices: @escaping (PreparationIntentStore, AccountPreparationIntent, () throws -> Void) throws -> ServiceAccountPlanStorage.State = {
-             try ServiceAccountPreparation.prepare(machine: $0, account: $1, verifyCurrent: $2)
+         prepareAccount: @escaping (PreparationIntentStore, AccountPreparationIntent, () throws -> Void, () throws -> Void) throws -> AccountPreparationIntent = {
+             try AccountPreparationController.resume(machine: $0, expected: $1, verifyCurrent: $2, verifyBoundary: $3)
+         }, prepareServices: @escaping (PreparationIntentStore, AccountPreparationIntent, () throws -> Void, () throws -> Void) throws -> ServiceAccountPlanStorage.State = {
+             try ServiceAccountPreparation.prepare(machine: $0, account: $1, verifyCurrent: $2, verifyBoundary: $3)
          }, prepareRuntime: @escaping (PreparationIntentStore, AccountPreparationIntent, RuntimePreparationState, Bool, () throws -> Void) throws -> RuntimePreparationState = {
              try RuntimePublicationController.prepare(machine: $0, account: $1, expected: $2, fileCustodyAccepted: $3, verifyCurrent: $4)
          }, activationOperations: RuntimeActivationOperations = .native, releaseActivity: ReleaseActivityBarrier? = nil,
          gatewayJournalOperation: GatewaySetupJournalOperations? = nil, gatewayActivationOperation: GatewaySetupActivationOperations? = nil,
          gatewaySettingsOperation: GatewaySetupSettingsOperations? = nil,
-         importedGatewayOperation: GatewaySetupImportedRuntimeOperations? = nil,
-         verifyAccountStartup: @escaping (Data, Data) throws -> Void = { _, _ in }) throws {
+         importedGatewayOperation: GatewaySetupImportedRuntimeOperations? = nil) throws {
         try self.init(machines: .retained(machine), expectedReleaseDigest: expectedReleaseDigest, resume: resume, verifyHost: verifyHost,
-            accountCodePolicy: accountCodePolicy, pairingPolicy: .disabled, lookupAccount: lookupAccount, prepareAccount: prepareAccount, prepareServices: prepareServices, prepareRuntime: prepareRuntime, activationOperations: activationOperations, releaseActivity: releaseActivity, gatewayJournalOperation: gatewayJournalOperation, gatewayActivationOperation: gatewayActivationOperation, gatewaySettingsOperation: gatewaySettingsOperation, importedGatewayOperation: importedGatewayOperation, verifyAccountStartup: verifyAccountStartup)
+            accountCodePolicy: accountCodePolicy, pairingPolicy: .disabled, lookupAccount: lookupAccount, prepareAccount: prepareAccount, prepareServices: prepareServices, prepareRuntime: prepareRuntime, activationOperations: activationOperations, releaseActivity: releaseActivity, gatewayJournalOperation: gatewayJournalOperation, gatewayActivationOperation: gatewayActivationOperation, gatewaySettingsOperation: gatewaySettingsOperation, importedGatewayOperation: importedGatewayOperation)
     }
     private init(machines: Machines, expectedReleaseDigest: Data,
          resume: @escaping (PreparationIntentStore, AuthorityInitializationIntent) throws -> AuthorityInitializationIntent,
          verifyHost: @escaping (InstallationInventory) throws -> Void,
          accountCodePolicy: AuthorityCodePolicy?, pairingPolicy: SetupPairingPolicy, lookupAccount: @escaping (uid_t) throws -> LocalAccountIdentity,
-         prepareAccount: @escaping (PreparationIntentStore, AccountPreparationIntent, () throws -> Void) throws -> AccountPreparationIntent,
-         prepareServices: @escaping (PreparationIntentStore, AccountPreparationIntent, () throws -> Void) throws -> ServiceAccountPlanStorage.State,
+         prepareAccount: @escaping (PreparationIntentStore, AccountPreparationIntent, () throws -> Void, () throws -> Void) throws -> AccountPreparationIntent,
+         prepareServices: @escaping (PreparationIntentStore, AccountPreparationIntent, () throws -> Void, () throws -> Void) throws -> ServiceAccountPlanStorage.State,
          prepareRuntime: @escaping (PreparationIntentStore, AccountPreparationIntent, RuntimePreparationState, Bool, () throws -> Void) throws -> RuntimePreparationState,
          activationOperations: RuntimeActivationOperations, releaseActivity: ReleaseActivityBarrier?,
          gatewayJournalOperation: GatewaySetupJournalOperations?, gatewayActivationOperation: GatewaySetupActivationOperations?, gatewaySettingsOperation: GatewaySetupSettingsOperations?,
-         importedGatewayOperation: GatewaySetupImportedRuntimeOperations?, verifyAccountStartup: @escaping (Data, Data) throws -> Void,
+         importedGatewayOperation: GatewaySetupImportedRuntimeOperations?,
          makeRuntimeHostCheck: (() -> RuntimeHostCheck)? = nil,
          runtimeFilePreparation: RuntimeFilePreparation? = nil,
-         auditUpgradeCleanup: SetupAuditUpgradeCleanupOwner = .init()) throws {
+         inspectService: @escaping (InstalledAccountJobManifest) throws -> SetupServiceStatus.State = SetupServiceStatus.inspect) throws {
+        self.inspectService = inspectService
         self.makeRuntimeHostCheck = makeRuntimeHostCheck
         self.runtimeFilePreparation = runtimeFilePreparation
-        self.verifyAccountStartup = verifyAccountStartup
-        self.auditUpgradeCleanup = auditUpgradeCleanup
         self.releaseActivity = releaseActivity; self.gatewayJournalOperation = gatewayJournalOperation
         self.gatewayActivationOperation = gatewayActivationOperation; self.gatewaySettingsOperation = gatewaySettingsOperation
         self.importedGatewayOperation = importedGatewayOperation
@@ -191,11 +188,6 @@ public final class SetupAccountOwner: @unchecked Sendable {
     }
     func closeWhenIdle() async throws {
         beginClosing()
-        // A retained maintenance invocation keeps both admissions. Its cleanup needs no rights and no new connection,
-        // so shutdown retries it here until it settles. No other path releases that admission.
-        while !(retryAuditUpgradeCleanup(reportShutdownWait: true) && asynchronousWork.isIdle && setupReplyWork.isIdle) {
-            await Self.pauseBeforeCleanupRetry()
-        }
         await setupReplyWork.waitUntilIdle()
         await asynchronousWork.waitUntilIdle()
         try close()
@@ -211,21 +203,16 @@ public final class SetupAccountOwner: @unchecked Sendable {
         task?.cancel()
     }
 
-    private static func pauseBeforeCleanupRetry() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(50)) { continuation.resume() }
-        }
-    }
     // On success, invalidate while the owner lock still prevents work from using the new token.
-    private func admitSetupMutation(holdSharedActivity: Bool = true) throws -> SetupOwnerAsyncWork.Token {
-        let token = try asynchronousWork.admit(activity: holdSharedActivity ? releaseActivity?.acquireShared() : nil)
+    private func admitSetupMutation() throws -> SetupOwnerAsyncWork.Token {
+        let token = try asynchronousWork.admit(activity: releaseActivity?.acquireShared())
         retainedStatus.invalidateApplicability()
         ownedStatusAccessCounts?.admittedTokens += 1
         return token
     }
 
-    private func admitSetupReply(holdSharedActivity: Bool = true) throws -> SetupOwnerAsyncWork.Token {
-        let token = try setupReplyWork.admit(activity: holdSharedActivity ? releaseActivity?.acquireShared() : nil)
+    private func admitSetupReply() throws -> SetupOwnerAsyncWork.Token {
+        let token = try setupReplyWork.admit(activity: releaseActivity?.acquireShared())
         retainedStatus.invalidateApplicability()
         ownedStatusAccessCounts?.admittedTokens += 1
         return token
@@ -243,22 +230,6 @@ public final class SetupAccountOwner: @unchecked Sendable {
             guard !closed, !closing else { throw AdministrativeSetupError.unavailable }
             guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
             return try releaseActivity?.acquireShared()
-        }
-    }
-
-    /// Capability discovery checks the installed signed release and never changes the account startup fence.
-    func requireAuditUpgradeSupport() throws {
-        guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
-        try withMachine { machine in
-            let inventory = try currentInventory(machine)
-            guard let policy = accountCodePolicy, let app = policy.entries.first(where: { $0.role == .app && $0.active }) else {
-                throw AdministrativeSetupError.unavailable
-            }
-            let release = try SignedReleaseInspection.inspect(URL(fileURLWithPath: inventory.bundlePath),
-                teamID: app.teamID, appIdentifier: app.identifier)
-            try inventory.compareRelease(release)
-            try SetupAuditUpgradeLocalContract.validate(release, policy: policy)
-            _ = try currentInventory(machine)
         }
     }
 
@@ -334,27 +305,27 @@ public final class SetupAccountOwner: @unchecked Sendable {
         observation: SetupMaintenanceRecoverySupervisor.Observation) {
         retainedStatus.publishRecovery(request: request, observation: observation)
     }
-    func observeMaintenanceRecoveryExecutorOwned() throws -> SetupAuditUpgradeWorkExecutor.OwnedAttempts {
+    func observeMaintenanceRecoveryExecutorOwned() throws -> SetupMaintenanceWorkExecutor.OwnedAttempts {
         try RuntimeMaintenanceOwnedControl.require()
-        return try auditUpgradeExecutor.observeAttemptsOwned()
+        return try maintenanceExecutor.observeAttemptsOwned()
     }
     final class MaintenanceRecoveryPhasePermit: @unchecked Sendable {
-        let executor: SetupAuditUpgradeWorkExecutor
+        let executor: SetupMaintenanceWorkExecutor
         let held: ExecutorAdmission
-        fileprivate init(executor: SetupAuditUpgradeWorkExecutor, held: ExecutorAdmission) {
+        fileprivate init(executor: SetupMaintenanceWorkExecutor, held: ExecutorAdmission) {
             self.executor = executor; self.held = held
         }
     }
     /// A permit retains the held scope's admission. Each phase checks that the hold is still live before entry.
     func maintenanceRecoveryPhases(scope: MaintenanceRecoveryScope, until deadline: ContinuousClock.Instant? = nil,
-        cancellation: SetupAuditUpgradeCancellation? = nil,
+        cancellation: SetupMaintenanceCancellation? = nil,
         validate: @escaping @Sendable () throws -> Void = {}) throws -> SetupRetainedInvocationReservation.RestorationPhases {
         try lock.withLock {
             guard getpid() == processID, scope.belongs(to: self), asynchronousWork.permits(scope.held.admission),
                   setupReplyWork.permits(scope.held.reply), scope.held.recordIsHeld else {
                 throw AdministrativeSetupError.unavailable
             }
-            return .maintenanceRecovery(permit: .init(executor: auditUpgradeExecutor, held: scope.held),
+            return .maintenanceRecovery(permit: .init(executor: maintenanceExecutor, held: scope.held),
                 deadline: deadline, cancellation: cancellation, validate: validate)
         }
     }
@@ -365,7 +336,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
 
     /// The two Setup admission tokens of one holder, its shared release activity, and the holds that keep them open.
     /// Each executor run adds a worker hold before the executor starts and ends it after the body has returned.
-    /// One scope, or one durable record (restart record, retained reservation), can add one more hold.
+    /// One durable record (restart record, retained reservation) can add one more hold.
     /// The tokens and the activity close only when no hold is left. So no executor body runs after they closed,
     /// and `closeWhenIdle` cannot see idle admission while a body still runs.
     final class ExecutorAdmission: @unchecked Sendable, CustomStringConvertible, CustomReflectable {
@@ -373,7 +344,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
         struct Released: Error { fileprivate init() {} }
         let admission: SetupOwnerAsyncWork.Token, reply: SetupOwnerAsyncWork.Token
         private let lock = NSLock()
-        private var workers = 0, scope = false, adopted = false, closed = false
+        private var workers = 0, closed = false
         private var record: Bool
         private let ownedFixture: Bool
         private var activity: ReleaseActivityToken?
@@ -414,10 +385,10 @@ public final class SetupAccountOwner: @unchecked Sendable {
         func requireFreshOwnedPhaseFixture() throws {
             try RuntimeMaintenanceOwnedControl.require()
             try lock.withLock {
-                guard ownedFixture, record, !closed, workers == 0, !scope else { throw AdministrativeSetupError.unavailable }
+                guard ownedFixture, record, !closed, workers == 0 else { throw AdministrativeSetupError.unavailable }
             }
         }
-        /// Adds one worker hold for an audit run or a fresh claim. The returned closure ends it, once.
+        /// Adds one worker hold for a fresh claim. The returned closure ends it, once.
         fileprivate func beginWorker() throws -> @Sendable () -> Void { try addWorker(requireRecord: false) }
         /// Adds one worker hold for a phase or a reclaim of a durable record. Refuses once the record released,
         /// so no phase can join a released record and keep its tokens after the releasing caller returned.
@@ -430,24 +401,16 @@ public final class SetupAccountOwner: @unchecked Sendable {
             let once = Once()
             return { [self] in if once.take() { end { $0.workers -= 1 } } }
         }
-        /// One scope, once, while a worker runs and no record owns the tokens.
-        fileprivate func adoptForScope() throws {
-            try lock.withLock {
-                guard !closed, workers > 0, !adopted, !record else { throw AdministrativeSetupError.unavailable }
-                adopted = true; scope = true
-            }
-        }
         /// A new restart record now owns these tokens and its activity. It releases them with `releaseRecord()`.
         fileprivate func transferToRecord(activity: ReleaseActivityToken?) throws {
             try lock.withLock {
-                guard !closed, workers > 0, !adopted, !record else { throw AdministrativeSetupError.unavailable }
+                guard !closed, workers > 0, !record else { throw AdministrativeSetupError.unavailable }
                 record = true; self.activity = activity
             }
         }
         /// True while only executor runs hold the tokens, or while the last hold has ended and the release is
         /// in progress. Nothing can reopen the tokens of a closed value, so both cases end on their own.
         fileprivate var isTransientOrEnding: Bool { lock.withLock { closed || (!record && workers > 0) } }
-        fileprivate func endScope() { end { $0.scope = false } }
         /// The record's release. A running executor body keeps the tokens until it returns.
         func releaseRecord() { markRecordReleased()() }
         /// Mark under the record lock. Always invoke the returned closure after releasing that lock.
@@ -476,15 +439,15 @@ public final class SetupAccountOwner: @unchecked Sendable {
             lock.withLock { closeWaiters.removeAll { $0 === waiter } }
         }
         /// Runs one restoration phase under a new phase hold. `BusyBeforeBody` keeps its meaning. Throws `Released`.
-        func runRestorationPhase<Value: Sendable>(on executor: SetupAuditUpgradeWorkExecutor,
-            cancellation: SetupAuditUpgradeCancellation = .init(),
-            _ body: @escaping @Sendable (SetupAuditUpgradeCancellation) throws -> Value) async throws -> Value {
+        func runRestorationPhase<Value: Sendable>(on executor: SetupMaintenanceWorkExecutor,
+            cancellation: SetupMaintenanceCancellation = .init(),
+            _ body: @escaping @Sendable (SetupMaintenanceCancellation) throws -> Value) async throws -> Value {
             let endWorker = try beginPhase()
             return try await executor.runRestorationPhase(cancellation: cancellation, afterReturn: endWorker, body)
         }
         /// Runs one blocking body under a new phase hold. A busy executor is `unavailable`, as before. Throws `Released`.
-        func run<Value: Sendable>(on executor: SetupAuditUpgradeWorkExecutor,
-            _ body: @escaping @Sendable (SetupAuditUpgradeCancellation) throws -> Value) async throws -> Value {
+        func run<Value: Sendable>(on executor: SetupMaintenanceWorkExecutor,
+            _ body: @escaping @Sendable (SetupMaintenanceCancellation) throws -> Value) async throws -> Value {
             let endWorker = try beginPhase()
             return try await executor.run(afterReturn: endWorker, body)
         }
@@ -493,7 +456,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
             let last = lock.withLock { () -> (activity: ReleaseActivityToken?, close: Bool) in
                 guard !closed else { return (nil, false) }
                 change(self)
-                guard workers == 0, !scope, !record else { return (nil, false) }
+                guard workers == 0, !record else { return (nil, false) }
                 closed = true; let activity = self.activity; self.activity = nil; return (activity, true)
             }
             guard last.close else { return {} }
@@ -531,14 +494,12 @@ public final class SetupAccountOwner: @unchecked Sendable {
         }
     }
     /// Takes both admissions together with one worker hold. Callers hand `endWorker` to the executor at once.
-    private func admitExecutorWork(holdSharedActivity: Bool = true) throws -> (held: ExecutorAdmission, endWorker: @Sendable () -> Void) {
+    private func admitExecutorWork() throws -> (held: ExecutorAdmission, endWorker: @Sendable () -> Void) {
         try lock.withLock {
             guard !closed, !closing, getpid() == processID else { throw AdministrativeSetupError.unavailable }
-            // Audit needs exclusive Root activity. Keep its Setup reservation and check the uninstall fence here.
-            if !holdSharedActivity { try releaseActivity?.requireOrdinaryAdmission() }
-            let reply = try admitSetupReply(holdSharedActivity: holdSharedActivity)
+            let reply = try admitSetupReply()
             let admission: SetupOwnerAsyncWork.Token
-            do { admission = try admitSetupMutation(holdSharedActivity: holdSharedActivity) }
+            do { admission = try admitSetupMutation() }
             catch { reply.close(); throw error }
             let held = ExecutorAdmission.forExecutorRun(admission: admission, reply: reply, endObserver: ownedHoldEndObserver)
             let endWorker = try held.beginWorker()
@@ -547,135 +508,25 @@ public final class SetupAccountOwner: @unchecked Sendable {
         }
     }
     /// True when every held Setup admission belongs to executor runs only, or to a holder whose release is in
-    /// progress. Durable records, scopes kept by failed cleanup, and other setup work return false.
+    /// progress. Durable records and other setup work return false.
     private func admissionHeldByExecutorRunsOnly() -> Bool {
         guard let holder = admissionHolder, holder.isTransientOrEnding else { return false }
         return asynchronousWork.isIdleOrPermits(holder.admission) && setupReplyWork.isIdleOrPermits(holder.reply)
     }
 
-    /// Blocking maintenance uses the cancellation token of the authorization imported on the exported invocation.
-    /// Both Setup admissions are taken before the executor starts. The body receives them for its single scope.
-    func performAuditUpgradeWork<Value: Sendable>(authorization: SetupAuditUpgradeAuthorization,
-        _ body: @escaping @Sendable (SetupAuditUpgradeCancellation, ExecutorAdmission) throws -> Value) async throws -> Value {
-        guard getpid() == processID else { throw AdministrativeSetupError.unavailable }
-        try Task.checkCancellation(); try authorization.cancellationToken.check()
-        let (held, endWorker) = try admitExecutorWork(holdSharedActivity: false)
-        return try await auditUpgradeExecutor.run(cancellation: authorization.cancellationToken,
-            afterReturn: endWorker) { try body($0, held) }
-    }
-    /// Owned-only fixture. It is a transient executor run like an audit: it takes both Setup admissions and a
+    /// Owned-only fixture. It is a transient executor run: it takes both Setup admissions and a
     /// worker hold before the executor starts, and keeps them until the body returns. Root refuses it.
     func occupyExecutorOwned<Value: Sendable>(_ body: @escaping @Sendable () throws -> Value) async throws -> Value {
         try RuntimeMaintenanceOwnedControl.require()
         guard getpid() == processID else { throw AdministrativeSetupError.unavailable }
         let (_, endWorker) = try admitExecutorWork()
-        return try await auditUpgradeExecutor.run(afterReturn: endWorker) { _ in try body() }
+        return try await maintenanceExecutor.run(afterReturn: endWorker) { _ in try body() }
     }
     /// Owned-only. Calls `observer` each time a hold made by this owner has decided to release, before the activity
     /// and tokens close. The observer can only delay or record; it cannot change a result. Root refuses it.
     func observeHoldEndOwned(_ observer: (@Sendable () -> Void)?) throws {
         try RuntimeMaintenanceOwnedControl.require()
         lock.withLock { ownedHoldEndObserver = observer }
-    }
-
-    /// The endpoint transfers failed cleanup here before releasing its invocation reference.
-    func settleAuditUpgradeInvocation(_ invocation: SetupAuditUpgradeInvocation) -> Bool {
-        guard getpid() == processID else { return false }
-        return auditUpgradeCleanup.settle(invocation)
-    }
-    func retryAuditUpgradeCleanup(reportShutdownWait: Bool = false) -> Bool {
-        guard getpid() == processID else { return false }
-        return auditUpgradeCleanup.retry(reportShutdownWait: reportShutdownWait)
-    }
-
-    /// Recovery observations bypass only the account startup fence. Ordinary setup keeps its existing admission checks.
-    func auditUpgradeProgress(callerUID: uid_t) throws -> SetupAuditUpgradeProgress? {
-        try withMachine { machine in
-            let inventory = try currentInventory(machine)
-            guard let account = try machine.accountPreparation(ownerUID: callerUID) else { return nil }
-            guard account.ownerUID == callerUID, account.storagePrepared,
-                  account.macID == inventory.macID, account.installationID == inventory.installationID,
-                  account.releaseDigest == inventory.releaseDigest,
-                  let policy = accountCodePolicy, try account.initialAuthority.codePolicy.bytes == policy.bytes,
-                  let initialization = try machine.initialization(accountID: account.accountID), initialization.complete else {
-                throw AdministrativeSetupError.wrongAccount
-            }
-            try LocalAccountDirectory.validateOwnership(lookupAccount(callerUID), uid: callerUID, directoryID: account.directoryID)
-            try machine.validateAccountPreparation(account)
-            let progress = try SetupAuditUpgradeProgress.capture(machine: machine, account: account,
-                inventory: inventory, initialization: initialization)
-            _ = try currentInventory(machine)
-            return progress
-        }
-    }
-
-    /// The exported endpoint must mint this authorization on its authenticated invocation, before task dispatch.
-    /// Recovery checks the account independently; normal setup continues to enforce its startup fence.
-    /// The scope adopts the admissions that `performAuditUpgradeWork` took before its executor started.
-    func acquireAuditUpgradeScope(authorization: SetupAuditUpgradeAuthorization,
-                                  admission held: ExecutorAdmission) throws -> SetupAuditUpgradeScope {
-        guard getpid() == processID else { throw AdministrativeSetupError.unavailable }
-        return try lock.withLock {
-            guard !closed, !closing, getpid() == processID, asynchronousWork.permits(held.admission),
-                  setupReplyWork.permits(held.reply) else { throw AdministrativeSetupError.unavailable }
-            try authorization.validate()
-            try held.adoptForScope()
-            let admission = held.admission, reply = held.reply
-            do {
-                let values = try machines.use { machine -> (AccountPreparationIntent, InstallationInventory, AuthorityInitializationIntent) in
-                    let inventory = try currentInventory(machine)
-                    guard let account = try machine.accountPreparation(ownerUID: authorization.callerUID),
-                          account.ownerUID == authorization.callerUID, account.storagePrepared,
-                          account.macID == inventory.macID, account.installationID == inventory.installationID,
-                          account.releaseDigest == inventory.releaseDigest,
-                          let policy = accountCodePolicy, try account.initialAuthority.codePolicy.bytes == policy.bytes,
-                          let initialization = try machine.initialization(accountID: account.accountID), initialization.complete else {
-                        throw AdministrativeSetupError.wrongAccount
-                    }
-                    try LocalAccountDirectory.validateOwnership(lookupAccount(authorization.callerUID),
-                        uid: authorization.callerUID, directoryID: account.directoryID)
-                    try machine.validateAccountPreparation(account)
-                    return (account, inventory, initialization)
-                }
-                let (account, inventory, initialization) = values
-                func verify() throws {
-                    try self.lock.withLock {
-                        guard !self.closed, !self.closing, getpid() == self.processID,
-                              self.asynchronousWork.permits(admission), self.setupReplyWork.permits(reply) else {
-                            throw AdministrativeSetupError.unavailable
-                        }
-                        try authorization.validate(); try self.releaseActivity?.validate()
-                        try self.verifyHost(inventory)
-                        try LocalAccountDirectory.validateOwnership(self.lookupAccount(authorization.callerUID),
-                            uid: authorization.callerUID, directoryID: account.directoryID)
-                    }
-                }
-                try verify()
-                return SetupAuditUpgradeScope(account: account, inventory: inventory, initialization: initialization,
-                    authorization: authorization, verifyLease: verify, access: { body in
-                        try self.lock.withLock {
-                            try verify()
-                            try self.machines.use { machine in
-                                guard let current = try machine.inventory(), current.installationID == inventory.installationID,
-                                      current.macID == inventory.macID, current.releaseDigest == inventory.releaseDigest,
-                                      current.bundlePath == inventory.bundlePath,
-                                      try machine.accountPreparation(ownerUID: authorization.callerUID) == account,
-                                      try machine.initialization(accountID: account.accountID) == initialization else {
-                                    throw AdministrativeSetupError.changedInstallation
-                                }
-                                try verify(); try body(machine); try verify()
-                            }
-                        }
-                    }, closeAdmission: { held.endScope() })
-            } catch { held.endScope(); throw error }
-        }
-    }
-    /// Owned-only fixture for scope tests that use no executor. The scope is the only hold. Root refuses it.
-    func acquireAuditUpgradeScope(authorization: SetupAuditUpgradeAuthorization) throws -> SetupAuditUpgradeScope {
-        try RuntimeMaintenanceOwnedControl.require()
-        let (held, endWorker) = try admitExecutorWork(holdSharedActivity: false)
-        defer { endWorker() }
-        return try acquireAuditUpgradeScope(authorization: authorization, admission: held)
     }
 
     private func withMachine<Value>(admission: SetupOwnerAsyncWork.Token? = nil,
@@ -751,6 +602,29 @@ public final class SetupAccountOwner: @unchecked Sendable {
         return phaseStatus.read(peer: authenticatedPeer, owner: account)
     }
 
+    /// Reads only the services registered for the authenticated peer's own account. Another account, an unfinished
+    /// setup and busy setup work all answer nil. It never waits for the owner lock or borrows an admission.
+    func serviceStatus(authenticatedPeer: XPCPeerCredentials) -> [SetupServiceStatus.Observation]? {
+        guard getpid() == processID, lock.try() else { return nil }
+        let jobs: [(SetupServiceStatus.Service, InstalledAccountJobManifest)]?
+        do { defer { lock.unlock() }; jobs = try? registeredServices(callerUID: authenticatedPeer.userID) }
+        // launchd is read after the lock and the store are released, so a slow reply cannot hold up setup work.
+        // One service that cannot be read must not hide the others.
+        return jobs?.map { .init(service: $0, state: (try? inspectService($1)) ?? .unknown) }
+    }
+    private func registeredServices(callerUID: uid_t) throws -> [(SetupServiceStatus.Service, InstalledAccountJobManifest)]? {
+        guard !closing, asynchronousWork.isIdle else { return nil }
+        return try withMachine { machine in
+            guard let account = try machine.accountPreparation(ownerUID: callerUID) else { return nil }
+            try verifyEnrollment(account, callerUID: callerUID, machine: machine)
+            let runtime = try machine.runtimeActivation(accountID: account.accountID)
+            guard runtime.jobsRegistered, let plan = runtime.plan else { return nil }
+            let gateway = try machine.gatewayRuntimeActivation(accountID: account.accountID)
+            return try [(.authority, plan.authorityJob), (.transport, plan.transportJob)]
+                + (gateway.jobRegistered ? gateway.plan.map { [(.gateway, try $0.gatewayJob)] } ?? [] : [])
+        }
+    }
+
     func retainedInvocationState() throws -> SetupRetainedInvocationReservation.State? {
         guard getpid() == processID else { throw AdministrativeSetupError.unavailable }
         let reservation = lock.withLock { retainedInvocationReservation }
@@ -787,7 +661,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
             guard let record = retainedInvocationReservation else { throw AdministrativeSetupError.unavailable }
             return record.hold
         }
-        try await hold.run(on: auditUpgradeExecutor) { _ in try body() }
+        try await hold.run(on: maintenanceExecutor) { _ in try body() }
     }
 
     /// Exercises the owner admission boundary with a seeded hint. Root cannot release a record through this fixture.
@@ -920,7 +794,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
         guard let (release, generation, evidence) = pending else { return .complete }
         withExtendedLifetime(evidence.retiredJoin) {}
         do { try await evidence.joined.value }
-        catch is SetupAuditUpgradeWorkExecutor.BusyBeforeBody { return .retryBusy(joinCompleted: false) }
+        catch is SetupMaintenanceWorkExecutor.BusyBeforeBody { return .retryBusy(joinCompleted: false) }
         catch { return .retryJoin }
         guard !Task.isCancelled else { return .complete }
         // After abandonment, observe actual return. A successful unsettled restoration is never another Restore hint.
@@ -929,7 +803,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
         }
         guard !Task.isCancelled else { return .complete }
         do {
-            let row = try await record.hold.runRestorationPhase(on: auditUpgradeExecutor) { _ in
+            let row = try await record.hold.runRestorationPhase(on: maintenanceExecutor) { _ in
                 try self.withMachine(admission: record.admission) { machine in
                     _ = try self.currentInventory(machine)
                     let frame = try machine.runtimeMaintenanceStartupFrame(
@@ -952,7 +826,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
                 case .retry: return .retryBusy(joinCompleted: true)
                 }
             }
-        } catch is SetupAuditUpgradeWorkExecutor.BusyBeforeBody {
+        } catch is SetupMaintenanceWorkExecutor.BusyBeforeBody {
             return .retryBusy(joinCompleted: true)
         } catch JournalLeaseError.busy {
             return .retryBusy(joinCompleted: true)
@@ -977,7 +851,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
             do {
                 let activity = try admission.retainActivity()
                 let record = try SetupRetainedInvocationReservation(authenticatedPeer: authenticatedPeer, incarnation: incarnation, admission: admission, reply: reply,
-                    activity: activity, authenticatedOwner: authenticatedOwner, recoveryExecutor: auditUpgradeExecutor,
+                    activity: activity, authenticatedOwner: authenticatedOwner, recoveryExecutor: maintenanceExecutor,
                     hold: .durable(admission: admission, reply: reply, activity: activity, endObserver: ownedHoldEndObserver),
                     recoverySignal: { [weak self] in self?.signalMaintenanceRecovery() },
                     quiescenceSignal: { [weak self] record in self?.publishRetainedQuiescence(record) })
@@ -1001,9 +875,9 @@ public final class SetupAccountOwner: @unchecked Sendable {
         let admission: SetupOwnerAsyncWork.Token, reply: SetupOwnerAsyncWork.Token
         /// Owns both tokens. The record releases them through this value, never by closing a token.
         let hold: ExecutorAdmission
-        let activity: ReleaseActivityToken?, executor: SetupAuditUpgradeWorkExecutor
+        let activity: ReleaseActivityToken?, executor: SetupMaintenanceWorkExecutor
         fileprivate init(owner: SetupAccountOwner, accountID: Data, accountOwner: LocalAccountIdentity, native: Bool,
-            hold: ExecutorAdmission, activity: ReleaseActivityToken?, executor: SetupAuditUpgradeWorkExecutor) {
+            hold: ExecutorAdmission, activity: ReleaseActivityToken?, executor: SetupMaintenanceWorkExecutor) {
             self.owner = owner; self.accountID = accountID; self.accountOwner = accountOwner; self.native = native
             self.admission = hold.admission; self.reply = hold.reply; self.hold = hold
             self.activity = activity; self.executor = executor
@@ -1101,11 +975,11 @@ public final class SetupAccountOwner: @unchecked Sendable {
                 case .fresh(_, let endWorker), .reclaim(_, let endWorker): afterReturn = endWorker
                 }
                 do {
-                    return try await auditUpgradeExecutor.runRestorationPhase(afterReturn: afterReturn) { _ in
+                    return try await maintenanceExecutor.runRestorationPhase(afterReturn: afterReturn) { _ in
                         try self.claimRestartRecoveryBlocking(authorization: authorization, processLease: processLease,
                             expectedAccountID: expectedAccountID, native: native, entry: entry)
                     }
-                } catch is SetupAuditUpgradeWorkExecutor.BusyBeforeBody {
+                } catch is SetupMaintenanceWorkExecutor.BusyBeforeBody {
                     try await ContinuousClock().sleep(for: .milliseconds(25))
                 } catch is RestartEntryChanged {}
             }
@@ -1151,7 +1025,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
                 // On failure the worker hold still closes both tokens after this body returns.
                 let activity = try held.admission.retainActivity()
                 let permit = RestartPermit(owner: self, accountID: accountID, accountOwner: authorization.currentOwner, native: native,
-                    hold: held, activity: activity, executor: auditUpgradeExecutor)
+                    hold: held, activity: activity, executor: maintenanceExecutor)
                 let created = try SetupRestartRecovery.reserve(permit: permit, authorization: authorization, processLease: processLease)
                 try held.transferToRecord(activity: activity)
                 let retired = restartRecovery; restartRecovery = created.record
@@ -1168,12 +1042,12 @@ public final class SetupAccountOwner: @unchecked Sendable {
     func unregisteredRestartOwned(authorization: SetupRetainedRecoveryAuthorization, processLease: SetupProcessLease,
         accountID: Data) async throws -> SetupRestartRecovery.Claim {
         try RuntimeMaintenanceOwnedControl.require()
-        return try await auditUpgradeExecutor.runRestorationPhase { _ in
+        return try await maintenanceExecutor.runRestorationPhase { _ in
             try authorization.takeForClaim()
             let admission = try SetupOwnerAsyncWork().admit(), reply = try SetupOwnerAsyncWork().admit()
             let permit = RestartPermit(owner: self, accountID: accountID, accountOwner: authorization.currentOwner, native: false,
                 hold: .durable(admission: admission, reply: reply, activity: nil, endObserver: nil), activity: nil,
-                executor: self.auditUpgradeExecutor)
+                executor: self.maintenanceExecutor)
             return try SetupRestartRecovery.reserve(permit: permit, authorization: authorization, processLease: processLease).claim
         }
     }
@@ -1376,6 +1250,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
         fileprivate let token: SetupOwnerAsyncWork.Token
         fileprivate let consoleUser: SetupConsoleUser
         fileprivate let host: RunHostCheck
+        fileprivate let admittedAt: DispatchTime
     }
 
     func admitSetupRun(_ binding: SetupRunAdmission.Binding, authorize: () throws -> Void) throws -> SetupRunWorker {
@@ -1428,12 +1303,13 @@ public final class SetupAccountOwner: @unchecked Sendable {
                 }
             }
             admitted = true
+            let admittedAt = DispatchTime.now()
             guard consoleUser() == binding.owner.uid else {
                 revokeSetupRun(incarnation: incarnation, reason: .consoleChanged)
                 throw AdministrativeSetupError.wrongAccount
             }
             monitorSetupRun(binding, admission: token, consoleUser: consoleUser, host: host, verifyPolicy: verifyPolicy)
-            return SetupRunWorker(binding: binding, token: token, consoleUser: consoleUser, host: host)
+            return SetupRunWorker(binding: binding, token: token, consoleUser: consoleUser, host: host, admittedAt: admittedAt)
         }
     }
 
@@ -1493,6 +1369,8 @@ public final class SetupAccountOwner: @unchecked Sendable {
     private func executeSetupRun(_ worker: SetupRunWorker, verifyPeer: @escaping () throws -> XPCPeerCredentials,
         verifyPolicy: @escaping () throws -> Void, retained: RetainedSetupOperation?) -> SetupRunWire.Outcome {
         let binding = worker.binding
+        let timings = binding.target == binding.owner
+            ? SetupRunTimings(span: .afterPhase(nil), started: worker.admittedAt) : nil
         let boundary: () throws -> Void = {
             let peer: XPCPeerCredentials
             do { peer = try verifyPeer() } catch {
@@ -1516,9 +1394,13 @@ public final class SetupAccountOwner: @unchecked Sendable {
         func performPhase(_ phase: SetupPhaseStatus.Phase, _ perform: () throws -> Bool) throws -> Bool {
             try boundary()
             try setupRunAdmission.beginStep(binding, peer: binding.peer)
+            timings?.advance(to: .phase(phase))
             SetupRunAdmission.logPhase(phase, state: .running)
             var state = SetupPhaseStatus.State.failed
-            defer { SetupRunAdmission.logPhase(phase, state: state) }
+            defer {
+                SetupRunAdmission.logPhase(phase, state: state)
+                timings?.advance(to: .afterPhase(phase))
+            }
             let complete = try phaseStatus.observe(phase, peer: binding.peer, owner: binding.owner,
                 outcome: { $0 ? .completed : .incomplete }) {
                 let complete = try perform()
@@ -1529,31 +1411,34 @@ public final class SetupAccountOwner: @unchecked Sendable {
             state = complete ? .completed : .incomplete
             return complete
         }
-        let result: SetupRunWire.Outcome
-        do {
-            let ordinary = try isOrdinarySetupRun(worker, verify: boundary)
-            if !ordinary, let retained {
-                _ = try performPhase(.startServices) {
-                    try setupRunAdmission.withRetainedLoan(binding, peer: binding.peer) { loan in
-                        try retained(loan, boundary)
-                    }
-                    return true
-                }
-                result = .completed
-            } else {
-                result = try SetupOrdinaryRun.execute(ordinary: ordinary,
-                    next: { try self.nextOrdinarySetupStep(worker, verify: boundary) }, phase: { $0.step.phase },
-                    perform: { selection in
-                        try performPhase(selection.step.phase) {
-                            try self.performOrdinarySetupStep(selection, worker: worker, verify: boundary)
+        let terminal: SetupRunWire.Outcome = SetupRunTimings.$current.withValue(timings) {
+            let result: SetupRunWire.Outcome
+            do {
+                let ordinary = try isOrdinarySetupRun(worker, verify: boundary)
+                if !ordinary, let retained {
+                    _ = try performPhase(.startServices) {
+                        try setupRunAdmission.withRetainedLoan(binding, peer: binding.peer) { loan in
+                            try retained(loan, boundary)
                         }
-                    })
+                        return true
+                    }
+                    result = .completed
+                } else {
+                    result = try SetupOrdinaryRun.execute(ordinary: ordinary,
+                        next: { try self.nextOrdinarySetupStep(worker, verify: boundary) }, phase: { $0.step.phase },
+                        perform: { selection in
+                            try performPhase(selection.step.phase) {
+                                try self.performOrdinarySetupStep(selection, worker: worker, verify: boundary)
+                            }
+                        })
+                }
+            } catch {
+                result = .failed
             }
-        } catch {
-            result = .failed
+            let settled = setupRunAdmission.finishWorker(binding)
+            return settled ? result : .revoked
         }
-        let settled = setupRunAdmission.finishWorker(binding)
-        let terminal: SetupRunWire.Outcome = settled ? result : .revoked
+        timings?.report()
         SetupRunAdmission.logOutcome(terminal)
         return terminal
     }
@@ -1562,12 +1447,14 @@ public final class SetupAccountOwner: @unchecked Sendable {
         guard worker.binding.target == worker.binding.owner else { return false }
         return try withMachine(admission: worker.token) { machine in
             try verify()
-            let inventory = try currentInventory(machine)
+            // Selection only reads. The selected step makes its own full host check before it writes.
+            let inventory = try currentInventory(machine, runtimeHostCheck: worker.host.check(.current))
             let account = try machine.accountPreparation(ownerUID: worker.binding.owner.uid)
             guard inventory.revision == worker.binding.inventoryRevision, account?.revision == worker.binding.enrollmentRevision else {
                 throw AdministrativeSetupError.staleProgress
             }
-            guard let account else { return true }
+            // An import record needs complete account storage, so an account without it can only continue ordinary setup.
+            guard let account, account.storagePrepared else { return true }
             do { return try SharedSetupImportActivationScope.current(machine: machine, account: account) == nil }
             catch RuntimeActivationError.incomplete { return false }
         }
@@ -1606,12 +1493,13 @@ public final class SetupAccountOwner: @unchecked Sendable {
         let uid = binding.owner.uid
         return try withMachine(admission: worker.token) { machine in
             try verify()
-            let inventory = try currentInventory(machine)
+            // Selection only reads. The selected step makes its own full host check before it writes.
+            let inventory = try currentInventory(machine, runtimeHostCheck: worker.host.check(.current))
             func selected(_ step: OrdinarySetupStep) -> OrdinarySetupSelection {
                 .init(step: step, inventoryRevision: inventory.revision)
             }
             guard let account = try machine.accountPreparation(ownerUID: uid) else { return selected(.account(nil)) }
-            try verifyEnrollment(account, callerUID: uid, machine: machine)
+            try verifyEnrollment(account, callerUID: uid, machine: machine, runtimeHostCheck: worker.host.check(.current))
             guard try account.commandPolicy.allowedTargetUIDs == binding.request.allowedTargetUIDs else {
                 throw AdministrativeSetupError.staleProgress
             }
@@ -1693,7 +1581,12 @@ public final class SetupAccountOwner: @unchecked Sendable {
     }
 
     // The owner lock serializes the pinned host check, including calls from the monitor.
-    fileprivate struct RunHostCheck: @unchecked Sendable { let verify: RuntimeHostCheck? }
+    fileprivate struct RunHostCheck: @unchecked Sendable {
+        let verify: RuntimeHostCheck?
+        func check(_ kind: RuntimePublicationController.HostCheck.Kind) -> ((InstallationInventory) throws -> Void)? {
+            verify.map { verify in { try verify($0, kind) } }
+        }
+    }
 
     private func monitorSetupRun(_ binding: SetupRunAdmission.Binding, admission: SetupOwnerAsyncWork.Token,
                                  consoleUser: @escaping SetupConsoleUser, host: RunHostCheck, verifyPolicy: @escaping @Sendable () throws -> Void) {
@@ -1711,7 +1604,11 @@ public final class SetupAccountOwner: @unchecked Sendable {
                 guard let self else { return }
                 self.setupRunAdmission.checkEnvironment(binding, consoleUID: consoleUser(),
                     verifyPolicy: verifyPolicy) {
-                    try self.verifySetupRunInstallation(binding, admission: admission, host: host.verify, kind: .current, exactProgress: false)
+                    let timings = binding.target == binding.owner ? SetupRunTimings(span: .monitor) : nil
+                    defer { timings?.report() }
+                    try SetupRunTimings.$current.withValue(timings) {
+                        try self.verifySetupRunInstallation(binding, admission: admission, host: host.verify, kind: .current, exactProgress: false)
+                    }
                 }
             }
         }
@@ -1754,7 +1651,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
         try withMachine(admission: run?.token) { machine in
             try run?.verify()
             try requireSetupRunInventory(run, machine: machine)
-            let inventory = try currentInventory(machine)
+            let inventory = try currentInventory(machine, runtimeHostCheck: run?.host.check(.boundary))
             guard let policy = accountCodePolicy else { throw AdministrativeSetupError.unavailable }
             let owner = try lookupAccount(callerUID)
             guard owner.uid == callerUID else { throw AdministrativeSetupError.wrongAccount }
@@ -1765,7 +1662,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
             let intent = try machine.beginAccountPreparation(owner: owner, allowedTargetUIDs: allowedTargetUIDs,
                 disclosureAccepted: disclosureAccepted, expectedInventoryRevision: inventory.revision, pairingPolicy: pairingPolicy,
                 makeInitial: { mac, account in try Self.initialAuthority(macID: mac, accountID: account, codePolicy: policy) })
-            try verifyEnrollment(intent, callerUID: callerUID, machine: machine)
+            try verifyEnrollment(intent, callerUID: callerUID, machine: machine, runtimeHostCheck: run?.host.check(.current))
             return intent
         }
     }
@@ -1777,12 +1674,13 @@ public final class SetupAccountOwner: @unchecked Sendable {
             guard setupID.count == 16, expectedRevision.count == 16,
                   let expected = try machine.accountPreparation(ownerUID: callerUID), expected.setupID == setupID,
                   expected.revision == expectedRevision else { throw AdministrativeSetupError.staleProgress }
-            try verifyEnrollment(expected, callerUID: callerUID, machine: machine)
-            let result = try prepareAccount(machine, expected) {
+            func verify(_ kind: RuntimePublicationController.HostCheck.Kind) throws {
                 try run?.verify()
-                try self.verifyEnrollment(expected, callerUID: callerUID, machine: machine)
+                try verifyEnrollment(expected, callerUID: callerUID, machine: machine, runtimeHostCheck: run?.host.check(kind))
             }
-            try verifyEnrollment(result, callerUID: callerUID, machine: machine)
+            try verify(.current)
+            let result = try prepareAccount(machine, expected, { try verify(.current) }, { try verify(.boundary) })
+            try verifyEnrollment(result, callerUID: callerUID, machine: machine, runtimeHostCheck: run?.host.check(.boundary))
             return result
         }
     }
@@ -1805,15 +1703,16 @@ public final class SetupAccountOwner: @unchecked Sendable {
             guard expected.ownerUID == callerUID, let account = try machine.accountPreparation(ownerUID: callerUID) else {
                 throw AdministrativeSetupError.wrongAccount
             }
-            try verifyEnrollment(account, callerUID: callerUID, machine: machine)
+            func verify(_ kind: RuntimePublicationController.HostCheck.Kind) throws {
+                try run?.verify()
+                try verifyEnrollment(account, callerUID: callerUID, machine: machine, runtimeHostCheck: run?.host.check(kind))
+            }
+            try verify(.current)
             guard try SetupServiceAccountProgress(account: account, state: machine.serviceAccountPlan(accountID: account.accountID)) == expected else {
                 throw AdministrativeSetupError.staleProgress
             }
-            let state = try prepareServices(machine, account) {
-                try run?.verify()
-                try self.verifyEnrollment(account, callerUID: callerUID, machine: machine)
-            }
-            try verifyEnrollment(account, callerUID: callerUID, machine: machine)
+            let state = try prepareServices(machine, account, { try verify(.current) }, { try verify(.boundary) })
+            try verifyEnrollment(account, callerUID: callerUID, machine: machine, runtimeHostCheck: run?.host.check(.boundary))
             let result = try SetupServiceAccountProgress(account: account, state: state)
             try result.validateCompletion(of: expected)
             return result
@@ -1834,23 +1733,30 @@ public final class SetupAccountOwner: @unchecked Sendable {
     func resumeRuntime(callerUID: uid_t, expected: SetupRuntimeProgress, fileCustodyAccepted: Bool,
         run: SetupRunStepScope? = nil) throws -> SetupRuntimeProgress {
         try withMachine(admission: run?.token) { machine in
-            try run?.verify()
+            let timings = SetupRuntimePreparationTimings()
+            defer { timings.report() }
+            func verifyRun() throws {
+                if let run { try timings.measure(.run, run.verify) }
+            }
+            try verifyRun()
             try requireSetupRunInventory(run, machine: machine)
             guard fileCustodyAccepted else { throw RuntimePreparationError.custodyNotAccepted }
             guard expected.ownerUID == callerUID, let account = try machine.accountPreparation(ownerUID: callerUID) else {
                 throw AdministrativeSetupError.wrongAccount
             }
             let host = run?.host.verify ?? makeRuntimeHostCheck?()
-            func verifyBoundary() throws {
-                try run?.verify()
-                try verifyEnrollment(account, callerUID: callerUID, machine: machine,
-                    runtimeHostCheck: host.map { check in { try check($0, .boundary) } })
+            func verify(_ kind: RuntimePublicationController.HostCheck.Kind) throws {
+                try verifyRun()
+                let hostStage: SetupRuntimePreparationTimings.Stage = kind.isCurrent ? .currentHost : .boundaryHost
+                _ = try timings.measure(.enrollment) {
+                    try verifyEnrollment(account, callerUID: callerUID, machine: machine,
+                        runtimeHostCheck: host.map { check in { inventory in
+                            try timings.measure(hostStage) { try check(inventory, kind) }
+                        } })
+                }
             }
-            func verifyCurrent() throws {
-                try run?.verify()
-                try verifyEnrollment(account, callerUID: callerUID, machine: machine,
-                    runtimeHostCheck: host.map { check in { try check($0, .current) } })
-            }
+            func verifyBoundary() throws { try verify(.boundary) }
+            func verifyCurrent() throws { try verify(.current) }
             try verifyBoundary()
             let services = try machine.serviceAccountPlan(accountID: account.accountID)
             let state = try machine.runtimePreparation(accountID: account.accountID)
@@ -1859,11 +1765,14 @@ public final class SetupAccountOwner: @unchecked Sendable {
             }
             let result: RuntimePreparationState
             if let runtimeFilePreparation {
-                result = try runtimeFilePreparation.prepare(machine, account, state, fileCustodyAccepted, verifyCurrent, verifyBoundary)
+                result = try runtimeFilePreparation.prepare(machine, account, state, fileCustodyAccepted, timings,
+                    verifyCurrent, verifyBoundary)
+                // The native publisher checks the signature before its final durable write.
+                try verifyCurrent()
             } else {
                 result = try prepareRuntime(machine, account, state, fileCustodyAccepted, verifyCurrent)
+                try verifyBoundary()
             }
-            try verifyBoundary()
             let progress = try SetupRuntimeProgress(account: account, services: services, state: result)
             try progress.validateCompletion(of: expected)
             return progress
@@ -1877,30 +1786,6 @@ public final class SetupAccountOwner: @unchecked Sendable {
             guard try machine.runtimeActivation(accountID: account.accountID).jobsRegistered else { return nil }
             let progress = try gatewayProgress(machine: machine, account: account)
             try verifyEnrollment(account, callerUID: callerUID, machine: machine)
-            return progress
-        }
-    }
-    // The endpoint must authenticate the UID and current administrator rights before this explicit operation.
-    func prepareGateway(callerUID: uid_t, expected: SetupGatewayProgress, choices: GatewaySetupPreparationChoices) throws -> SetupGatewayProgress {
-        try prepareGateway(callerUID: callerUID, expected: expected) { machine, account, verify in
-            try GatewaySetupAccountPreparation.prepare(machine: machine, account: account, choices: choices, verifyCurrent: verify)
-        }
-    }
-    // Owned fixtures keep the real machine store and account checks. The injected preparation proves neither Root admission nor service isolation.
-    func prepareGateway(callerUID: uid_t, expected: SetupGatewayProgress,
-                        prepare: (PreparationIntentStore, AccountPreparationIntent, () throws -> Void) throws -> Void) throws -> SetupGatewayProgress {
-        try withMachine { machine in
-            guard expected.ownerUID == callerUID, let account = try machine.accountPreparation(ownerUID: callerUID) else {
-                throw AdministrativeSetupError.wrongAccount
-            }
-            try verifyEnrollment(account, callerUID: callerUID, machine: machine)
-            try SharedSetupImportGatewayScope.requireLegacyMutationAllowed(machine: machine, account: account)
-            guard try gatewayProgress(machine: machine, account: account) == expected else { throw AdministrativeSetupError.staleProgress }
-            if expected.journalInitialized { return expected }
-            try prepare(machine, account, { try self.verifyEnrollment(account, callerUID: callerUID, machine: machine) })
-            try verifyEnrollment(account, callerUID: callerUID, machine: machine)
-            let progress = try gatewayProgress(machine: machine, account: account)
-            try progress.validatePreparation(of: expected)
             return progress
         }
     }
@@ -2856,7 +2741,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
             }
             let transport: CloudflareProvisioningScopeClient.Send
             if let send { transport = send }
-            else { let native = try FCMHTTPTransport(timeoutSeconds: 30); transport = { try await native.send($0) } }
+            else { let native = try HTTPSTransport(timeoutSeconds: 30); transport = { try await native.send($0) } }
             let scoped: CloudflareProvisioningScopeClient.Send = { request in
                 try Task.checkCancellation(); try verifyRetained()
                 return try await transport(request)
@@ -3364,8 +3249,9 @@ public final class SetupAccountOwner: @unchecked Sendable {
                 guard expected.ownerUID == callerUID, let account = try machine.accountPreparation(ownerUID: callerUID) else {
                     throw AdministrativeSetupError.wrongAccount
                 }
+                // Only a setup run has a check that already passed. The full check before the plan is retained covers these reads.
                 let inventory = try verifyEnrollment(account, callerUID: callerUID, machine: machine,
-                    runtimeHostCheck: verifyHost(.boundary))
+                    runtimeHostCheck: verifyHost(run == nil ? .boundary : .current))
                 let runtime = try machine.runtimePreparation(accountID: account.accountID)
                 let state = try machine.runtimeActivation(accountID: account.accountID)
                 guard try SetupActivationProgress(account: account, runtime: runtime, state: state) == expected,
@@ -3380,8 +3266,10 @@ public final class SetupAccountOwner: @unchecked Sendable {
                     guard let app = try account.initialAuthority.codePolicy.entries.first(where: { $0.role == .app && $0.active }) else {
                         throw AdministrativeSetupError.changedInstallation
                     }
-                    selectedRelease = try SignedReleaseInspection.inspect(URL(fileURLWithPath: inventory.bundlePath),
-                        teamID: app.teamID, appIdentifier: app.identifier)
+                    selectedRelease = try SetupRunTimings.measure(.releaseInspection) {
+                        try SignedReleaseInspection.inspect(URL(fileURLWithPath: inventory.bundlePath),
+                            teamID: app.teamID, appIdentifier: app.identifier)
+                    }
                 } else { selectedRelease = nil }
                 let plan = try state.plan ?? RuntimeActivationPlan(account: account, initialization: initial,
                     runtime: runtime, inventory: inventory, gatewaySettingsRelease: selectedRelease, importIntent: imported, relayPlan: relayPlan)
@@ -3393,7 +3281,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
                     _ = try verifyActivation(machine: machine, account: account, initialization: initial, plan: plan,
                         callerUID: callerUID, enrolled: false, expectedImport: imported, runtimeHostCheck: verifyHost(kind))
                 }
-                try verify(.boundary); try activationOperations.didStage(.intentRetained)
+                try activationOperations.didStage(.intentRetained)
                 try verify(.current)
                 try activationOperations.prepare(plan, account, initial, inventory, { try verify(.current) }, { try verify(.boundary) })
                 try activationOperations.didStage(.filesPublished); try verify(.boundary)
@@ -3425,7 +3313,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
             return try machines.useActivation { machine in
                 _ = try verifyEnrolled(machine, .boundary)
                 try machine.markRuntimeJobsRegistered(plan)
-                _ = try verifyEnrolled(machine, .boundary)
+                _ = try verifyEnrolled(machine, .current)
                 try activationOperations.didStage(.completed)
                 let value = try SetupActivationProgress(account: account, runtime: machine.runtimePreparation(accountID: account.accountID),
                     state: machine.runtimeActivation(accountID: account.accountID))
@@ -3464,7 +3352,6 @@ public final class SetupAccountOwner: @unchecked Sendable {
             throw AdministrativeSetupError.changedInstallation
         }
         try LocalAccountDirectory.validateOwnership(lookupAccount(callerUID), uid: callerUID, directoryID: value.directoryID)
-        try verifyAccountStartup(value.macID, value.accountID)
         return inventory
     }
     private static func initialAuthority(macID: Data, accountID: Data, codePolicy: AuthorityCodePolicy) throws -> AuthorityJournalInitialization {
@@ -3494,7 +3381,6 @@ public final class SetupAccountOwner: @unchecked Sendable {
               try currentInventory(machine).accounts.contains(where: { $0.accountID == accountID && $0.ownerUID == callerUID }) else {
             throw AdministrativeSetupError.wrongAccount
         }
-        try verifyAccountStartup(currentInventory(machine).macID, accountID)
     }
 }
 

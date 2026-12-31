@@ -27,6 +27,7 @@ public final class RetainedCommandCapture {
     let submissionDigest: Data
     private var admissionReply: MachCommandReplyRight?
     private var closed = false
+    private var routes = CommandRouteMessages()
     private var requestOwned = false
 
     /// Supply target credentials and the minimal environment from protected policy and OS resolution.
@@ -209,6 +210,12 @@ public final class RetainedCommandCapture {
         return reply
     }
 
+    /// The kernel's identity of the process that asked.
+    var localRequester: LocalRequester { .init(userID: caller.requester.effectiveUID, auditSessionID: caller.auditSessionID) }
+
+    /// True only after the kernel reported the exit of the process that asked. It reads no storage.
+    func requesterExited() -> Bool { !closed && caller.observeRequesterExit() }
+
     /// Only the serialized owner supplies an outcome and identity from its retained request state.
     func sendTerminalOutcome(_ outcome: CommandTerminalOutcome, request: CommandAdmittedRequest) throws {
         guard !closed else { throw RetainedCommandCaptureError.closed }
@@ -216,6 +223,14 @@ public final class RetainedCommandCapture {
         let payload = CommandTerminalResultPayload(profile: profile, submission: capture.submission,
             submissionDigest: submissionDigest, request: request, outcome: outcome)
         try outputs.sendTerminalNonblocking(payload.canonicalBytes)
+    }
+
+    /// Tells the waiting caller where its request goes. An older caller gets no message.
+    func sendRoute(_ route: CommandRequestRoute, request: CommandAdmittedRequest) throws {
+        guard !closed, let outputs, let profile = admissionProfile, profile.supportsRequestRoute else { return }
+        let binding = CommandStreamBinding(profile: profile, submission: capture.submission,
+            submissionDigest: submissionDigest, request: request)
+        try routes.update(route, binding: binding, send: outputs.queueStreamNonblocking)
     }
 
     /// Transfer only from the serialized admitted request owner. This grants no dispatch permission.
@@ -230,7 +245,7 @@ public final class RetainedCommandCapture {
         admissionReply?.close(); admissionReply = nil
         return RetainedCommandExecutionResources(capture: capture, caller: caller, input: input, filesystem: filesystem,
             outputs: outputs, terminal: terminal, profile: profile, submissionDigest: submissionDigest, request: request,
-            controlTerminal: controlTerminal, stdioObservation: stdioObservation)
+            controlTerminal: controlTerminal, stdioObservation: stdioObservation, sentRoutes: routes.sequence)
     }
 
     public func close() {

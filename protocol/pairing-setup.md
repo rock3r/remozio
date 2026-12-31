@@ -71,9 +71,12 @@ Reject unknown versions, kinds, fields, malformed types, noncanonical encodings,
 A proof-shaped frame is not an authenticated proof. Verify the complete transcript signing input and its required purpose.
 No frame can carry administrator authorization, commands, credentials, or an approval response.
 
-The phone proposal uses exactly four fields: domain `dev.remozio.pairing.proposal`, version 1, canonical phone offer bytes, and three key rows.
+The phone proposal uses four fields: domain `dev.remozio.pairing.proposal`, version 1, canonical phone offer bytes, and three key rows.
 Each row contains a 16-byte key ID and a valid 65-byte P-256 point, in transport, decision, biometric order.
-All three IDs and points must differ. Proposal limits are 66,000 bytes, depth 3, and 24 items.
+All three IDs and points must differ. Proposal limits are 66,000 bytes, depth 3, and 26 items.
+The phone can add its name as text in field 5, with the rules from the [pairing transcript](pairing-transcript.md#encoding).
+Root copies the name into the transcript. The phone refuses a transcript with another name.
+A Mac from before this field refuses a proposal that has it. Update the Mac before the phone.
 The proposal must use the phone role. The setup channel checks the invitation scope and exact returned phone claims.
 Version 1 adds an enrollment and retains its original encoding. It requires a phone ID that has no retained enrollment.
 A Mac can export a re-pair invitation for an eligible retained predecessor. The `remozio-repair:v1:` text
@@ -120,11 +123,11 @@ An exact recovered revocation remains evidence for that epoch. A phone-wide rest
 The receipt format stays the same and confirms the full transcript.
 For re-pair, Android matches the invitation and both pins to one retained predecessor. The encrypted archive reserves one attempt per Mac before allocating keys. Android saves the proposal before its first write, then saves the exact transcript before comparison. It records that proof may have been sent before sending any proof bytes. A restart can clean up the attempt and its new keys when the archive proves proof was never sent. A possibly submitted proof leaves one recoverable attempt and does not replay setup traffic.
 
-Android activates only after it verifies the authority receipt. Activation retires the pinned local predecessor and records the successor in the same archive write. **Remove from this phone** only removes the selected local pairing. If it has a pending ordinary replacement, finish or cancel that pairing first. Revocation is in **Paired phones** on the Mac. The user can start ordinary pairing with a new phone ID while an ambiguous re-pair remains recoverable. After ordinary pairing succeeds for the same Mac and account, the user can explicitly abandon the pending re-pair on the phone. Android retires the pending keys and releases the slot. The action sends no setup or revocation request to the Mac. If Root already committed, the extra phone may still need revocation in **Paired phones**. Issue [#901](https://github.com/rock3r/remozio/issues/901) tracks a signed terminal no-commit response. iOS still uses ordinary pairing preview only.
+Android activates only after it verifies the authority receipt. Activation retires the pinned local predecessor and records the successor in the same archive write. **Remove from this phone** only removes the selected local pairing. If it has a pending ordinary replacement, finish or cancel that pairing first. Revocation is in **Paired phones** on the Mac. The user can start ordinary pairing with a new phone ID while an ambiguous re-pair remains recoverable. The user can also explicitly abandon a re-pair whose proof may have been sent, when no setup or receipt check uses it. This needs no other pairing, because the Mac may be gone or its app may be installed again. Android retires the pending keys and releases the slot. The action sends no setup or revocation request to the Mac. If Root already committed, the extra phone may still need revocation in **Paired phones**. Issue [#901](https://github.com/rock3r/remozio/issues/901) tracks a signed terminal no-commit response. iOS still uses ordinary pairing preview only.
 
 The first durable re-pair reservation upgrades the enrollment archive to version 3. The archive stays at version 3 after cleanup. Older apps refuse to open it and preserve its bytes. **Your Macs** reads the archive without changing it or retiring keys. Android reconciles abandoned re-pair work when the app starts, when setup inspects or reserves a re-pair, after activation, and when the re-pair owner closes. Reconciliation can write the archive and retire unreferenced keys. A cleanup failure after activation leaves the successful result intact. Android can retry cleanup at the next startup or setup.
 
-A failed receipt delivery leaves the result ambiguous. Preserve PREPARED for receipt recovery or explicit local abandonment after ordinary pairing.
+A failed receipt delivery leaves the result ambiguous. Preserve PREPARED for receipt recovery or explicit local abandonment.
 Never resubmit the commit automatically. Closing the listener stops admission, aborts I/O, cancels handlers, and awaits their actual completion.
 
 ## Evidence boundaries

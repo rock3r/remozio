@@ -14,34 +14,22 @@ enum NativeHostReleaseFixture {
             var formats: [ReleaseFormat] = []
             let planVersions: Set<UInt64> = phoneUpdateScheduling ? [1, 2, 3, 4, 5] : phoneAudit ? [1, 2, 3, 4] : phoneRouting ? [1, 2, 3] : [1, 2]
             let materialVersions: Set<UInt64> = auditDelivery ? [1, 2, 3] : [1, 2]
-            // Audit-capable releases also declare the local maintenance interface and its progress codec.
+            // Audit-capable releases also declare the local setup interface.
             if auditDelivery, [.app, .setupController].contains(code.role) {
                 formats.append(try .init(name: AdministrativeSetupInterface.formatName, readers: AdministrativeSetupInterface.supportedVersions,
                     writers: AdministrativeSetupInterface.supportedVersions))
-                formats.append(try .init(name: SetupAuditUpgradeProgress.formatName, readers: [1], writers: [1]))
             }
             if [.authority, .setupController].contains(code.role) {
                 formats.append(try .init(name: RuntimeActivationPlan.formatName, readers: planVersions, writers: code.role == .setupController ? planVersions : []))
                 formats.append(try .init(name: RuntimePreparationMaterial.formatName, readers: materialVersions, writers: code.role == .setupController ? materialVersions : []))
                 let preparationVersions = Set(UInt64(1)...(auditDelivery ? 14 : 11))
                 formats.append(try .init(name: "authority.installation-preparation", readers: preparationVersions, writers: preparationVersions))
-                if auditDelivery {
-                    formats.append(try .init(name: RuntimeAuditUpgradeRecord.formatName, readers: [1],
-                        writers: code.role == .setupController ? [1] : []))
-                    for name in [RuntimeAuditUpgradeGraph.formatName, RuntimeAuditUpgradeGraphRecord.formatName, RuntimeAuditUpgradeCutoverRecord.formatName] {
-                        formats.append(try .init(name: name, readers: [1], writers: code.role == .setupController ? [1] : []))
-                    }
-                }
                 formats.append(try .init(name: "authority.command-host-config", readers: [1, 2, 3], writers: [1, 2, 3]))
                 formats.append(try .init(name: GatewaySettingsControlReleaseValidation.formatName, readers: [1], writers: [1]))
             }
             if [.authority, .transport, .notificationGateway, .setupController].contains(code.role) {
                 formats.append(try .init(name: RuntimeMaterialReference.formatName, readers: materialVersions, writers: code.role == .setupController ? materialVersions : []))
-                formats.append(try .init(name: ServiceReleaseActivityReference.formatName, readers: [1], writers: code.role == .setupController ? [1] : []))
-                if auditDelivery {
-                    formats.append(try .init(name: RuntimeAuditUpgradeStartupFence.formatName, readers: [1],
-                        writers: code.role == .setupController ? [1] : []))
-                }
+                formats.append(try .init(name: ServiceReleaseActivityReference.formatName, readers: [2], writers: code.role == .setupController ? [2] : []))
                 formats.append(try .init(name: GatewaySettingsConsumerHostConfiguration.formatName, readers: [1],
                     writers: code.role == .setupController ? [1] : []))
                 formats.append(try .init(name: GatewayRuntimeSettingsFenceReleaseValidation.formatName, readers: [1, 2],
@@ -119,7 +107,7 @@ final class NativeHostActivationTests: XCTestCase, @unchecked Sendable {
         let current = try ServiceAccountPlan.decode(DeterministicCBOR.encode(.map(services), limits: limits))
         let old = try f.material.reference
         let activity = try ServiceReleaseActivityReference(services: current,
-            identities: [.transport: .init(device: 1, inode: 100), .gateway: .init(device: 1, inode: 101)])
+            identities: [.transport: .init(testVolume: 1, fileID: 100), .gateway: .init(testVolume: 1, fileID: 101)])
         let reference = try RuntimeMaterialReference(materialID: old.materialID, services: current, materialDigest: old.materialDigest,
             transportPublicKeyInfo: old.transportPublicKeyInfo, gateway: old.gateway, serviceActivity: activity)
         return try .init(reference: reference, bundlePath: f.plan.bundlePath, policy: f.plan.host.codePolicy)
@@ -130,7 +118,7 @@ final class NativeHostActivationTests: XCTestCase, @unchecked Sendable {
         let decoded = try RuntimeActivationPlan.decode(bytes), hosts = try XCTUnwrap(decoded.consumerHosts)
         XCTAssertEqual(try decoded.encoded, bytes); XCTAssertEqual(decoded.transport.settingsHost, hosts.transport)
         XCTAssertEqual(decoded.gatewaySettingsHost, hosts.gateway); XCTAssertTrue(decoded.host.gatewaySettingsControlEnabled)
-        XCTAssertEqual(decoded.transportJob.arguments[1], "--settings-host")
+        XCTAssertEqual(decoded.transportJob.arguments[1], "--host")
         let gateway = try hosts.job(.gateway); XCTAssertEqual(gateway.arguments[1], "--settings-host")
         XCTAssertEqual(gateway.configurationPath, try hosts.gateway.gatewayConfigurationPath)
         XCTAssertEqual(decoded.transportJob.configurationPath, try RuntimePreparationPaths(accountID: p.accountID).transportConfiguration)
@@ -253,23 +241,6 @@ final class NativeHostActivationTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try bundle.gatewaySettingsHost?.encoded, try runtime.plan.gatewaySettingsHost?.encoded)
         XCTAssertEqual(AdministrativeSetupPublication.File.gatewaySettingsHost.mode, 0o644)
         XCTAssertEqual(AdministrativeSetupPublication.File.gatewaySettingsHost.name, GatewaySettingsConsumerHostConfiguration.gatewayFileName)
-    }
-    func testCompletedNativeSettingsRecoverThroughTheActualRootOwnerWithBothSelectedHosts() async throws {
-        let f = try AuthorityGatewayRecoveryAccessTests.Fixture(nativeConsumerHosts: true)
-        let original = try f.root.state(), coordinator = try f.access().makeCoordinator()
-        XCTAssertNotNil(f.ready.fixture.runtime.plan.consumerHosts)
-        try await f.service.start()
-        let recovered = try await coordinator.refresh(); XCTAssertTrue(recovered)
-        let snapshot = try XCTUnwrap(f.state.withLock { $0.snapshot })
-        XCTAssertEqual(snapshot.foreground.transport.settingsHost, snapshot.foreground.consumerHosts?.transport)
-        XCTAssertNotNil(snapshot.plan.pair.transport.material.runtime.serviceActivity)
-        XCTAssertEqual(try snapshot.activation.gatewayJob.arguments[1], "--settings-host")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: f.fencePath)); XCTAssertNil(f.root.capability.publication)
-        try await f.service.installPhonePush(f.root.options, commitDigest: snapshot.plan.commit.observationDigest, verifyCurrent: {})
-        XCTAssertNotNil(f.root.capability.publication); XCTAssertEqual(try f.root.state(), original)
-        XCTAssertEqual(f.root.starts.withLock { $0 }, 1)
-        await coordinator.close(); XCTAssertNil(f.root.capability.publication)
-        try await f.closeOwners()
     }
 
 }

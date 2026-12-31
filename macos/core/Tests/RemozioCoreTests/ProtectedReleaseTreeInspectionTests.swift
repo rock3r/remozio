@@ -28,6 +28,189 @@ final class ProtectedReleaseTreeInspectionTests: XCTestCase {
             XCTAssertEqual(value.links, 1); XCTAssertEqual(value.bytes, 7)
         }
     }
+
+    private func signedReleaseEvidence() throws -> SignedReleaseEvidence {
+        let app = try ReleaseComponent(role: .app, identifier: "dev.remozio.app", generation: 1,
+            relativePath: "Contents/MacOS/App", codeDirectoryHash: nil, build: "1", teamID: "ABCDEFGHIJ", formats: [])
+        return try SignedReleaseEvidence(manifest: .init(release: "0.1.0", build: "1", components: [app], dependencies: []),
+            codeDirectoryHashes: [.app: Data(repeating: 7, count: 20)])
+    }
+
+    func testRemovalCommitReuseRequiresAnUnchangedSnapshot() throws {
+        let release = try signedReleaseEvidence()
+        try fixture { copy, lease in
+            let name = copy.lastPathComponent
+            let bundle = try lease.preparationCopyIdentity(name: name)
+            let originalCounts = try lease.inspectInstalledApplication(name: name)
+            let original = try lease.snapshotInstalledApplication(name: name)
+            let reuse = PackageBootstrap.SignedReleaseReuse(requiresSnapshot: true)
+            try reuse.scoped(fresh: true, caller: .commitRemoval) {
+                reuse.store(release, bundle: bundle, tree: .counts(originalCounts))
+                XCTAssertNil(reuse.evidence(bundle: bundle, tree: .counts(originalCounts)))
+                reuse.store(release, bundle: bundle, tree: .snapshot(original))
+                XCTAssertNotNil(reuse.evidence(bundle: bundle, tree: .snapshot(original)))
+
+                let handle = try FileHandle(forWritingTo: copy.appendingPathComponent("nested/file"))
+                defer { try? handle.close() }
+                try handle.write(contentsOf: Data("def".utf8))
+                XCTAssertEqual(try lease.inspectInstalledApplication(name: name), originalCounts)
+                let changed = try lease.snapshotInstalledApplication(name: name)
+                XCTAssertNil(reuse.evidence(bundle: bundle, tree: .snapshot(changed)))
+                XCTAssertNil(reuse.evidence(bundle: bundle, tree: .snapshot(original)))
+            }
+        }
+    }
+
+    func testOneSignatureCheckCoversAPreviewOnlyWithEqualSnapshots() throws {
+        try fixture { copy, lease in
+            let name = copy.lastPathComponent
+            func current() throws -> PackageBootstrap.InstalledCopy {
+                (try lease.preparationCopyIdentity(name: name), .snapshot(try lease.snapshotInstalledApplication(name: name)))
+            }
+            let original = try current()
+            XCTAssertTrue(PackageBootstrap.signatureCheckCovers(original: original, current: try current()))
+            XCTAssertFalse(PackageBootstrap.signatureCheckCovers(original: nil, current: original))
+            XCTAssertFalse(PackageBootstrap.signatureCheckCovers(original: original, current: nil))
+            let replaced = PreparationFileIdentity(device: original.bundle.device, inode: original.bundle.inode + 1)
+            XCTAssertFalse(PackageBootstrap.signatureCheckCovers(original: original, current: (replaced, original.tree)))
+
+            let counts: PackageBootstrap.InstalledCopy = (original.bundle, .counts(try lease.inspectInstalledApplication(name: name)))
+            XCTAssertFalse(PackageBootstrap.signatureCheckCovers(original: counts, current: counts), "file counts are not enough")
+            XCTAssertFalse(PackageBootstrap.signatureCheckCovers(original: original, current: counts))
+
+            let handle = try FileHandle(forWritingTo: copy.appendingPathComponent("nested/file"))
+            defer { try? handle.close() }
+            try handle.write(contentsOf: Data("def".utf8))
+            let changed = try current()
+            XCTAssertFalse(PackageBootstrap.signatureCheckCovers(original: original, current: changed), "same size, new content")
+
+            try descriptor(copy) { fd in try attribute(fd, "com.apple.macl", Data(repeating: 0, count: 72)) }
+            XCTAssertFalse(PackageBootstrap.signatureCheckCovers(original: changed, current: try current()), "root attribute")
+        }
+    }
+
+    func testRemovalCommitRechecksSignatureAfterRootAttributeChange() throws {
+        let release = try signedReleaseEvidence()
+        try fixture { copy, lease in
+            let name = copy.lastPathComponent
+            let bundle = try lease.preparationCopyIdentity(name: name)
+            let original = try lease.snapshotInstalledApplication(name: name)
+            let reuse = PackageBootstrap.SignedReleaseReuse(requiresSnapshot: true)
+            try reuse.scoped(fresh: true, caller: .commitRemoval) {
+                reuse.store(release, bundle: bundle, tree: .snapshot(original))
+                let reused = try XCTUnwrap(reuse.evidence(bundle: bundle, tree: .snapshot(original)))
+                try descriptor(copy) { fd in try attribute(fd, "com.apple.macl", Data(repeating: 0, count: 72)) }
+                let after = try lease.snapshotInstalledApplication(name: name)
+                XCTAssertNotEqual(original, after)
+                XCTAssertTrue(original.matchesExceptForRootAttributes(after))
+
+                var inspected = 0
+                let checked = reuse.recheck(reused, original: (bundle, .snapshot(original)),
+                    current: (bundle, .snapshot(after))) {
+                    inspected += 1
+                    return release
+                }
+                XCTAssertEqual(inspected, 1)
+                XCTAssertTrue(checked.fresh)
+                XCTAssertEqual(checked.release.manifest, release.manifest)
+            }
+        }
+    }
+
+    private func uninstallScope(session: UUID = UUID(), incarnation: UUID = UUID(), auditSession: au_asid_t = 9,
+                                revision: UInt8 = 3) throws -> SetupUninstallHostProof.Scope {
+        let caller = UninstallDrainCoordinator.Caller(peer: .init(processID: 456, userID: 501, auditSessionID: auditSession),
+            incarnation: incarnation, consoleUID: 501, directoryID: UUID(uuid: (1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1)))
+        let preview = UninstallPreview(macID: Data(repeating: 1, count: 16),
+            installationID: Data(repeating: 2, count: 16), inventoryRevision: Data(repeating: revision, count: 16),
+            releaseDigest: Data(repeating: 4, count: 32), bundlePath: MachineBootstrap.bundlePath,
+            bundleIdentity: .init(testVolume: 1, fileID: 20), protectedRootPath: "/synthetic/remozio",
+            applicationEntryIdentity: nil, accounts: [], dedicatedAccounts: [], recordedJobs: [])
+        let drain = try UninstallDrainRecord(phase: .activityQuiesced, preview: preview,
+            boundary: .legacyActivity(.init(testVolume: 1, fileID: 2)), initiatingOwner: caller.owner)
+        return .init(session: session, caller: caller, plan: try UninstallRemovalPlan(drain: drain, preview: preview))
+    }
+
+    func testUninstallProofRejectsAChangedFileOnTheSameConnection() throws {
+        let scope = try uninstallScope()
+        try fixture { copy, lease in
+            let proof = SetupUninstallHostProof()
+            func snapshot() throws -> SetupUninstallHostProof.Snapshot {
+                try lease.snapshotInstalledApplication(name: "Fixture.app")
+            }
+            proof.retain(try snapshot(), scope: scope)
+            var liveChecks = 0
+            func verify() throws {
+                try proof.revalidate(scope: scope, snapshot: snapshot, verifyExecutable: { liveChecks += 1 })
+            }
+            try verify()
+            let handle = try FileHandle(forWritingTo: copy.appendingPathComponent("nested/file"))
+            defer { try? handle.close() }
+            try handle.write(contentsOf: Data("def".utf8))
+            XCTAssertThrowsError(try verify()) {
+                XCTAssertEqual($0 as? JournalLeaseError, .identityChanged)
+            }
+            XCTAssertFalse(proof.hasEvidence)
+            XCTAssertEqual(liveChecks, 1)
+            XCTAssertThrowsError(try verify())
+        }
+    }
+
+    func testUninstallProofRequiresTheSameConnectionAuditSessionAndPlan() throws {
+        let scope = try uninstallScope()
+        let changedScopes = try [
+            uninstallScope(incarnation: scope.caller.incarnation),
+            uninstallScope(session: scope.session),
+            uninstallScope(session: scope.session, incarnation: scope.caller.incarnation, auditSession: 10),
+            uninstallScope(session: scope.session, incarnation: scope.caller.incarnation, revision: 6),
+        ]
+        try fixture { _, lease in
+            let proof = SetupUninstallHostProof()
+            let snapshot = try lease.snapshotInstalledApplication(name: "Fixture.app")
+            for changed in changedScopes {
+                proof.retain(snapshot, scope: scope)
+                XCTAssertThrowsError(try proof.revalidate(scope: changed, snapshot: {
+                    XCTFail("Read the tree for a different scope")
+                    return snapshot
+                }, verifyExecutable: {}))
+                XCTAssertFalse(proof.hasEvidence)
+            }
+        }
+    }
+
+    func testUninstallProofClearsOnAConfigurationChangeOrFailedEffect() throws {
+        let scope = try uninstallScope()
+        try fixture { _, lease in
+            let proof = SetupUninstallHostProof()
+            let snapshot = try lease.snapshotInstalledApplication(name: "Fixture.app")
+            proof.retain(snapshot, scope: scope)
+            XCTAssertThrowsError(try proof.clearingOnFailure { throw AdministrativeSetupServiceError.changedConfiguration })
+            XCTAssertFalse(proof.hasEvidence)
+            proof.retain(snapshot, scope: scope)
+            try proof.revalidate(scope: scope, snapshot: { snapshot }, verifyExecutable: {})
+            XCTAssertThrowsError(try proof.clearingOnFailure { throw UninstallRemovalExecution.Failure.effectNotVerified })
+            XCTAssertFalse(proof.hasEvidence)
+        }
+    }
+
+    func testUninstallProofFallsBackWhenScopeIsUnavailableOrItsReadIsInterrupted() throws {
+        let scope = try uninstallScope()
+        try fixture { _, lease in
+            let proof = SetupUninstallHostProof()
+            let snapshot = try lease.snapshotInstalledApplication(name: "Fixture.app")
+            let scopeReads: [() throws -> SetupUninstallHostProof.Scope?] = [
+                { nil }, { throw JournalLeaseError.busy }, { throw JournalLeaseError.system(EINTR) },
+            ]
+            for read in scopeReads {
+                proof.retain(snapshot, scope: scope)
+                XCTAssertFalse(try proof.tryReuse(scope: read, verify: { _ in XCTFail("Reused an unavailable scope") }))
+                XCTAssertFalse(proof.hasEvidence)
+            }
+            proof.retain(snapshot, scope: scope)
+            XCTAssertFalse(try proof.tryReuse(scope: { scope }, verify: { _ in throw JournalLeaseError.system(EINTR) }))
+            XCTAssertFalse(proof.hasEvidence)
+        }
+    }
     func testRuntimeHostCheckRejectsInPlaceChangeToNestedFile() throws {
         guard getuid() > 0, getuid() == geteuid() else { throw XCTSkip("Ordinary-owner setup fixture") }
         let account = try AccountPreparationFixture()
@@ -72,12 +255,15 @@ final class ProtectedReleaseTreeInspectionTests: XCTestCase {
             let child = copy.appendingPathComponent("nested/file")
             XCTAssertEqual(chmod(child.path, 0o644), 0)
             let check = RuntimePublicationController.HostCheck()
+            let timings = SetupRunTimings(span: .phase(.prepareRuntimeFiles))
             var signatures = 0, walks = 0
             func verify(_ kind: RuntimePublicationController.HostCheck.Kind) throws {
-                try check.verify(inventory: inventory, kind: kind, snapshot: {
-                    walks += 1
-                    return try lease.snapshotInstalledApplication(name: "Fixture.app")
-                }, verifySigned: { signatures += 1 }, verifyExecutable: {})
+                try SetupRunTimings.$current.withValue(timings) {
+                    try check.verify(inventory: inventory, kind: kind, snapshot: {
+                        walks += 1
+                        return try lease.snapshotInstalledApplication(name: "Fixture.app")
+                    }, verifySigned: { signatures += 1 }, verifyExecutable: {})
+                }
             }
             try verify(.boundary)
             let signed = try lease.snapshotInstalledApplication(name: "Fixture.app")
@@ -97,6 +283,50 @@ final class ProtectedReleaseTreeInspectionTests: XCTestCase {
             }
             XCTAssertEqual(signatures, 2)
             XCTAssertEqual(walks, 6)
+            let sample = try XCTUnwrap(timings.samples().first)
+            XCTAssertEqual(sample.count(.fullHost), 2)
+            XCTAssertEqual(sample.count(.lightHost), 1)
+        }
+    }
+
+    func testFailedRuntimeHostCheckRequiresFreshSignatureAndKeepsInventoryPinned() throws {
+        guard getuid() > 0, getuid() == geteuid() else { throw XCTSkip("Ordinary-owner setup fixture") }
+        let account = try AccountPreparationFixture()
+        let other = try AccountPreparationFixture(releaseDigest: Data(repeating: 9, count: 32))
+        let machine = try account.open(initialize: true), otherMachine = try other.open(initialize: true)
+        defer { try? machine.close(); try? otherMachine.close() }
+        let inventory = try XCTUnwrap(machine.inventory())
+        let otherInventory = try XCTUnwrap(otherMachine.inventory())
+        XCTAssertNotEqual(inventory, otherInventory)
+
+        try fixture { _, lease in
+            let check = RuntimePublicationController.HostCheck()
+            var failSignature = false
+            var signatures = 0
+            func verify(_ kind: RuntimePublicationController.HostCheck.Kind, inventory selected: InstallationInventory) throws {
+                try check.verify(inventory: selected, kind: kind, snapshot: {
+                    try lease.snapshotInstalledApplication(name: "Fixture.app")
+                }, verifySigned: {
+                    signatures += 1
+                    if failSignature { throw PackageBootstrapError.wrongRelease }
+                }, verifyExecutable: {})
+            }
+            try verify(.boundary, inventory: inventory)
+            failSignature = true
+            XCTAssertThrowsError(try verify(.boundary, inventory: inventory)) {
+                XCTAssertEqual($0 as? PackageBootstrapError, .wrongRelease)
+            }
+            failSignature = false
+            XCTAssertThrowsError(try verify(.current, inventory: inventory)) {
+                XCTAssertEqual($0 as? AdministrativeSetupServiceError, .wrongRelease)
+            }
+            XCTAssertThrowsError(try verify(.boundary, inventory: otherInventory)) {
+                XCTAssertEqual($0 as? JournalLeaseError, .identityChanged)
+            }
+            XCTAssertEqual(signatures, 2)
+            try verify(.boundary, inventory: inventory)
+            try verify(.current, inventory: inventory)
+            XCTAssertEqual(signatures, 3)
         }
     }
 

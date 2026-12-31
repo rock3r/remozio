@@ -1,6 +1,8 @@
 package dev.sebastiano.remozio.android.enrollment
 
 import android.content.Context
+import android.os.Build
+import android.provider.Settings
 import dev.sebastiano.remozio.android.biometrics.AndroidBiometricKeyCreation
 import dev.sebastiano.remozio.android.biometrics.AndroidPairingBiometrics
 import dev.sebastiano.remozio.android.decisions.AndroidDecisionKeyCreation
@@ -51,6 +53,11 @@ internal suspend fun <T> awaitPairingRoute(open: suspend () -> T): T = try {
     throw IOException("Pairing route timed out")
 }
 
+/** The name from the phone's settings, or its model. The user recognizes the phone by it on the Mac. */
+internal fun phoneName(context: Context): String? =
+    Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)?.let(PairingPhoneName::from)
+        ?: PairingPhoneName.from(Build.MODEL)
+
 /** One explicit setup owner. No network input can select a retained record or activate it without its Root receipt. */
 internal class AndroidPairingAttempt(
     parent: CoroutineScope,
@@ -86,6 +93,8 @@ internal class AndroidPairingAttempt(
     private var preparedAccess: PreparedPairingAccess? = null
     private var biometric: AndroidPairingBiometrics? = null
     private var proofSubmitted = false
+    /** The pairing that the Mac may have saved. Read it only after [closeAndJoin]. */
+    val submittedRecordID: CborValue.Bytes? get() = if (proofSubmitted) enrollment?.recordID else null
     private var rePairRecordID: CborValue.Bytes? = null
     private var phoneID = randomID()
     private val epoch = randomID()
@@ -113,12 +122,12 @@ internal class AndroidPairingAttempt(
         val keyIDs = EnrollmentKeyRole.entries.map { CborValue.Bytes(randomID()) }
         if (rePair == null) {
             val snapshot = store.setupSnapshot()
+            if (snapshot.activePairing(selected) != null) throw MacAlreadyPaired()
             require(snapshot.entries.size + snapshot.rePairReservations.size < 1024)
             require(snapshot.rePairReservations.none { it.macID == selected.macID })
             require(snapshot.entries.none {
                 it.phase != EnrollmentPhase.REMOVED && it.enrollment.macID == selected.macID &&
-                    it.enrollment.accountID == selected.accountID &&
-                    (it.phase == EnrollmentPhase.ACTIVE || it.rePair?.proofMayHaveBeenSent != true)
+                    it.enrollment.accountID == selected.accountID && it.rePair?.proofMayHaveBeenSent != true
             })
             expectedRevision = snapshot.revision
         } else {
@@ -159,7 +168,7 @@ internal class AndroidPairingAttempt(
             setOf(1uL), commandInspectionCapabilities(), emptySet())
         fun claim(ref: EnrollmentKeyReference) = PairingKey(ref.keyID.copyBytes(), ref.publicKey.copyBytes().takeLast(65).toByteArray())
         val proposal = PairingPhoneProposal(offer, claim(checkNotNull(transportKey)), claim(checkNotNull(decisionKey)),
-            claim(checkNotNull(biometricKey)), rePair?.predecessor)
+            claim(checkNotNull(biometricKey)), rePair?.predecessor, phoneName(application()))
         active()
         val keys = arrayOf<javax.net.ssl.KeyManager>(checkNotNull(identity).identity.keyManager)
         val timeout = LocalNetworkSettings(application()).timeoutSeconds() * 1000L

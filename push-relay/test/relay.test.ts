@@ -32,6 +32,7 @@ describe("operations", () => {
 			result: "ok",
 			project_id: "relay-test",
 			package: "dev.sebastiano.remozio.android",
+			relay: "ready",
 		});
 		expect(google.sent).toEqual([]);
 	});
@@ -50,6 +51,12 @@ describe("operations", () => {
 			},
 		]);
 		expect(google.authorizations).toEqual(["Bearer access-1"]);
+	});
+
+	it("wake accepts a lifetime of 300 seconds", async () => {
+		const phone = await registered();
+		expect((await call("wake", wakeFields(phone, 300))).status).toBe(200);
+		expect(google.sent.map((message) => message.android.ttl)).toEqual(["300s"]);
 	});
 
 	it("challenge sends a normal-priority token challenge", async () => {
@@ -253,7 +260,7 @@ describe("request format", () => {
 		["a short handle", "revoke", { phone: bytes(31) }],
 		["padded base64", "revoke", { phone: `${"A".repeat(43)}=` }],
 		["standard base64 characters", "revoke", { phone: `+${"A".repeat(42)}` }],
-		["a TTL above 60 seconds", "wake", { phone: "P", wake: "W", enrollment: "E", ttl: 61 }],
+		["a TTL above 300 seconds", "wake", { phone: "P", wake: "W", enrollment: "E", ttl: 301 }],
 		["a TTL of zero", "wake", { phone: "P", wake: "W", enrollment: "E", ttl: 0 }],
 		["a fractional TTL", "wake", { phone: "P", wake: "W", enrollment: "E", ttl: 1.5 }],
 		["a token with a space", "register", { phone: "P", token: "a b" }],

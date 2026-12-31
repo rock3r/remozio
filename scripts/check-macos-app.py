@@ -5,6 +5,7 @@ from pathlib import Path
 import plistlib
 import os
 import shutil
+import signal
 import subprocess
 
 from macos_build_checks import require, run, verify_executable
@@ -23,6 +24,16 @@ def configurations(environment):
     return CONFIGURATIONS[value]
 
 
+def exit_reason(returncode):
+    """subprocess reports a process that a signal ended as the negative signal number."""
+    if returncode >= 0:
+        return f'exit code {returncode}'
+    try:
+        return f'signal {-returncode}, {signal.Signals(-returncode).name}'
+    except ValueError:
+        return f'signal {-returncode}'
+
+
 def check(configuration):
     result = run('xcodebuild', '-project', str(ROOT / 'macos/app/Remozio.xcodeproj'),
                  '-scheme', 'Remozio', '-configuration', configuration,
@@ -30,7 +41,7 @@ def check(configuration):
                  'build', check=False, umask=0o022)
     log = BUILD / f'xcodebuild-{configuration.lower()}.log'
     log.write_text(result.stdout + result.stderr)
-    require(result.returncode == 0, f'Mac app build failed; see {log}')
+    require(result.returncode == 0, f'Mac app build failed ({exit_reason(result.returncode)}); see {log}')
     inspect_built_app(configuration)
 
 
@@ -87,7 +98,6 @@ def inspect_built_app(configuration):
     transport_original = BUILD / f'DerivedData/Build/Products/{configuration}/RemozioTransport'
     require(transport.read_bytes() == transport_original.read_bytes(), 'Embedding changed the signed transport')
     for arguments, status in (([], 64), (['--configuration', '/nonexistent/remozio-transport.cbor'], 78),
-                              (['--wake-configuration', '/nonexistent/remozio-wake.cbor'], 78),
                               (['--remote-configuration', '/nonexistent/remozio-remote.cbor'], 78),
                               (['--pairing-configuration', '/nonexistent/remozio-pairing.cbor'], 78)):
         read_descriptor, write_descriptor = os.pipe()
@@ -207,7 +217,10 @@ def inspect_built_app(configuration):
     require(not info.get('LSUIElement', False), 'The app must remain reachable after hiding its menu item')
     strings = app / 'Contents/Resources/en.lproj/Localizable.strings'
     resources = plistlib.loads(run('plutil', '-convert', 'xml1', '-o', '-', str(strings)).stdout.encode())
-    require(resources.get('This Mac is not configured') == 'This Mac is not configured', 'Missing application strings')
+    require(resources.get('Set up Remozio to start.') == 'Set up Remozio to start.', 'Missing application strings')
+    require(info.get('CFBundleIconFile') == 'Remozio', 'Missing application icon name')
+    for name in ('Remozio.icns', 'IBMPlexMono-Bold.otf', 'IBMPlexMono-License.txt'):
+        require((app / 'Contents/Resources' / name).is_file(), f'Missing application resource {name}')
     daemon_directory = app / 'Contents/Library/LaunchDaemons'
     require({p.name for p in daemon_directory.iterdir()} == {'dev.sebastiano.remozio.macos.setup.plist', 'dev.sebastiano.remozio.macos.authority.plist'}, 'Unexpected bundled daemon manifests')
     job = plistlib.loads((daemon_directory / 'dev.sebastiano.remozio.macos.setup.plist').read_bytes())

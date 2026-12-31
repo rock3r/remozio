@@ -211,6 +211,36 @@ class StoredPairingHostTest {
         assertTrue(keys.allocated.isEmpty())
     }
 
+    @Test fun anOrdinaryInvitationFromAPairedMacIsRecognizedBeforeAnyKeyIsMade() = runBlocking<Unit> {
+        val h = host(); val old = record(1)
+        val invitation = envelope(old).invitation
+        assertFalse(h.isAlreadyPaired(invitation))
+        h.prepare(old, transcript(old), 0u, 1u)
+        assertFalse(h.isAlreadyPaired(invitation))
+        h.activate(old.recordID, receipt(transcript(old)))
+        assertTrue(h.isAlreadyPaired(invitation))
+        assertFalse(h.isAlreadyPaired(envelope(record(2, mac = 22)).invitation))
+        val stored = storage.replacements
+        val stopped = IllegalStateException("Stop before generating a hardware key")
+        var allocations = 0
+        val parent = CoroutineScope(checkNotNull(currentCoroutineContext()[Job]))
+        fun attempt() = AndroidPairingAttempt(parent, h, { error("Unexpected Android context access") }) { _, _ ->
+            allocations++
+            throw stopped
+        }
+        val blocked = attempt()
+        try { assertFailsWith<MacAlreadyPaired> { blocked.connect(invitation.exportText()) } } finally { blocked.closeAndJoin() }
+        assertEquals(0, allocations); assertEquals(stored, storage.replacements)
+
+        h.remove(old.recordID, 2u)
+        assertFalse(h.isAlreadyPaired(invitation))
+        val allowed = attempt()
+        try {
+            assertEquals(stopped.message, assertFailsWith<IllegalStateException> { allowed.connect(invitation.exportText()) }.message)
+        } finally { allowed.closeAndJoin() }
+        assertEquals(1, allocations)
+    }
+
     @Test fun androidAttemptReservesTheDurableSlotBeforeItsFirstHardwareKeyRequest() = runBlocking {
         val keys = RePairKeys()
         val h = rePairHost(keys)
@@ -490,8 +520,6 @@ class StoredPairingHostTest {
         h.release(reservation.recordID, access.lease)
         h.finishRePair(reservation.recordID)
         val pendingRevision = open().use { it.snapshot().revision }
-        assertFails { h.abandonAmbiguousRePair(reservation.recordID, pendingRevision) }
-        assertTrue(keys.retired.isEmpty())
 
         val ordinary = record(2)
         val ordinaryTranscript = transcript(ordinary)
@@ -499,11 +527,10 @@ class StoredPairingHostTest {
         h.prepare(ordinary, ordinaryTranscript, pendingRevision, 1u)
         val paired = h.activate(ordinary.recordID, receipt(ordinaryTranscript))
         assertNotEquals(old.phoneID, ordinary.phoneID)
-        assertTrue(storedMacs(paired).macs.single { it.recordID == reservation.recordID }.canAbandonRePair)
         assertFails { h.abandonAmbiguousRePair(reservation.recordID, pendingRevision) }
         val recovering = h.recoverable(reservation.recordID)
         try {
-            assertFails { h.abandonAmbiguousRePair(reservation.recordID, paired.revision) }
+            assertFailsWith<PairingRecoveryInProgress> { h.abandonAmbiguousRePair(reservation.recordID, paired.revision) }
             assertTrue(keys.retired.isEmpty())
         } finally { h.release(reservation.recordID, recovering.lease) }
 
@@ -523,6 +550,42 @@ class StoredPairingHostTest {
         assertFailsWith<IllegalArgumentException> { recovery.recover(reservation.recordID) }
         val next = h.reserveRePair(envelope(ordinary), id(31), id(61), List(3) { CborValue.Bytes(id(96 + it)) })
         assertEquals(ordinary.recordID, next.predecessorRecordID)
+        h.finishRePair(next.recordID)
+    }
+
+    /** The Mac app was installed again, so no pairing can ever succeed in the old Mac's scope. */
+    @Test fun pendingRePairCanBeAbandonedWhenItsMacIsGone() = runBlocking {
+        val keys = RePairKeys()
+        val h = rePairHost(keys)
+        val old = record(1)
+        activatePredecessor(h, old)
+        val reservation = h.reserveRePair(envelope(old), id(30), id(60), List(3) { CborValue.Bytes(id(92 + it)) })
+        val (material, t) = proposalFor(reservation)
+        keys.allocate(material.keys)
+        h.prepareRePairProposal(reservation.recordID, material)
+        h.checkpointRePair(reservation.recordID, t)
+        val access = h.prepared(reservation.recordID, t)
+        val unsent = open().use { it.snapshot() }
+        assertEquals(listOf(old.recordID), storedMacs(unsent).macs.map { it.recordID })
+        assertFails { h.abandonAmbiguousRePair(reservation.recordID, unsent.revision) }
+        h.markRePairProof(access)
+        h.release(reservation.recordID, access.lease)
+        val pending = open().use { it.snapshot() }
+        // The proof is marked and the lease is free, so only the live setup refuses.
+        assertFails { h.abandonAmbiguousRePair(reservation.recordID, pending.revision) }
+        h.finishRePair(reservation.recordID)
+
+        val shown = storedMacs(pending).macs.single { it.recordID == reservation.recordID }
+        assertTrue(shown.setupIncomplete && shown.rePair)
+        assertFails { h.abandonAmbiguousRePair(old.recordID, pending.revision) }
+        assertTrue(keys.retired.isEmpty())
+
+        val abandoned = h.abandonAmbiguousRePair(reservation.recordID, pending.revision)
+        assertEquals(material.keys.map { it.alias }.toSet(), keys.retired.toSet())
+        assertEquals(listOf(old.recordID), storedMacs(abandoned).macs.map { it.recordID })
+        assertFails { h.activate(reservation.recordID, receipt(t)) }
+        val next = h.reserveRePair(envelope(old), id(31), id(61), List(3) { CborValue.Bytes(id(96 + it)) })
+        assertEquals(old.recordID, next.predecessorRecordID)
         h.finishRePair(next.recordID)
     }
 
@@ -939,6 +1002,16 @@ class StoredPairingHostTest {
         assertTrue(invalidated.isEmpty())
     }
 
+    @Test fun aMacThatNeverAnswersEndsTheRecoveryWithoutAnAnswer() = runTest {
+        val h = host(); val e = record(1); h.prepare(e, transcript(e), 0u, 1u)
+        val wire = RecoveryWire({ CompletableDeferred<ByteArray?>().await() })
+        assertEquals(PairingReceiptOutcome.INCONCLUSIVE,
+            PairingReceiptRecovery(h, { _, _ -> wire }, StandardTestDispatcher(testScheduler)).recover(e.recordID))
+        assertEquals(30_000, testScheduler.currentTime)
+        assertEquals(1, wire.joins)
+        open().use { assertEquals(EnrollmentPhase.PREPARED, it.snapshot().entries.single().phase) }
+    }
+
     @Test fun localRemovalDuringConnectionStopsRecoveryBeforeAnyQuery() = runBlocking<Unit> {
         val h = host(); val e = record(1); val t = transcript(e); h.prepare(e, t, 0u, 1u)
         val wire = RecoveryWire({ receipt(t).copyBytes() })
@@ -960,6 +1033,10 @@ class StoredPairingHostTest {
         assertEquals(1, retry.joins)
     }
 
+    /** The app reads the stored pairing again after each check, also after a cancelled one. */
+    private suspend fun PairingReceiptRecovery.recoverThen(recordID: CborValue.Bytes, read: () -> Unit): PairingReceiptOutcome =
+        try { recover(recordID) } finally { read() }
+
     @Test fun receiptNetworkDeadlineCannotCancelAStartedActivation() = runTest {
         val h = host(); val e = record(1); val t = transcript(e); h.prepare(e, t, 0u, 1u)
         val wire = RecoveryWire({ receipt(t).copyBytes() })
@@ -969,7 +1046,7 @@ class StoredPairingHostTest {
             testScheduler.runCurrent()
         }
         val recovery = PairingReceiptRecovery(h, { _, _ -> wire }, StandardTestDispatcher(testScheduler))
-        assertEquals(PairingReceiptOutcome.RESOLVED, recovery.checkAndReconcile(e.recordID) {
+        assertEquals(PairingReceiptOutcome.RESOLVED, recovery.recoverThen(e.recordID) {
             open().use { observed = it.snapshot().entries.single().phase }
         })
         assertEquals(EnrollmentPhase.ACTIVE, observed)
@@ -984,7 +1061,7 @@ class StoredPairingHostTest {
             val caller = checkNotNull(currentCoroutineContext()[Job])
             storage.beforeReplace = { caller.cancel() }
             PairingReceiptRecovery(h, { _, _ -> wire }, StandardTestDispatcher(testScheduler))
-                .checkAndReconcile(e.recordID) { open().use { observed = it.snapshot().entries.single().phase } }
+                .recoverThen(e.recordID) { open().use { observed = it.snapshot().entries.single().phase } }
         }
         operation.join()
         assertTrue(operation.isCancelled)
@@ -998,7 +1075,7 @@ class StoredPairingHostTest {
         val wire = RecoveryWire({ currentCoroutineContext().cancel(); receipt(t).copyBytes() })
         val operation = async {
             PairingReceiptRecovery(h, { _, _ -> wire }, StandardTestDispatcher(testScheduler))
-                .checkAndReconcile(e.recordID) { open().use { observed = it.snapshot().entries.single().phase } }
+                .recoverThen(e.recordID) { open().use { observed = it.snapshot().entries.single().phase } }
         }
         operation.join()
         assertTrue(operation.isCancelled)

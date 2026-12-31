@@ -107,7 +107,19 @@ The Root verifies both signatures inside the commit transaction before it change
 
 The protected Root configuration sets the proof requirement independently of the installed v2 listener setting. The decision-proof listener uses the `remozio-pairing/3` ALPN and the existing invitation prelude. If the requirement is active and the listener is disabled, new setup stays closed. Cold disable retains the proof requirement.
 
+The protected configuration states only that version 2 uses the local network. It does not name an interface. The Root chooses the interface each time a pairing window opens. It takes the first Wi-Fi or Ethernet service in the macOS service order that has a usable address. A service with a router comes before one without. It prefers IPv4 and uses IPv6 if there is no usable IPv4 address. It never chooses a VPN, a bridge or a virtual machine interface. The choice stays bound to that window. A later network change affects only the next window. If there is no usable interface, pairing does not open.
+
 The extra signature proves possession of the enrolled decision key for the exact setup. It provides no hardware attestation or proof that the keys reside on the same device. The journal needs no format change. Historical enrollment records retain their original evidence. See [#847](https://github.com/rock3r/remozio/issues/847).
+
+## Time limit for an approval
+
+Seb decided on 13 December 2026 that a person has 5 minutes to decide. The time starts when the Mac receives the command. Nothing extends it, also not a biometric prompt that is open when the time ends.
+
+The value is a constant, `AuthorityCommandStartupConfiguration.defaultApprovalLifetimeMilliseconds`. There is no setting for it. The Mac signs the remaining time in each status. The countdown on the phone and the notification for a missed request use that signed time.
+
+After the Mac accepts the command, the CLI writes one line to stderr. It says that it waits for the phone, and for how long.
+
+The protected configuration stores the value during setup. An update keeps the stored value, and there is no migration, because no release has shipped. A test Mac with the earlier 60 seconds needs a new installation. See [#1207](https://github.com/rock3r/remozio/issues/1207).
 
 ## Test order and signing
 

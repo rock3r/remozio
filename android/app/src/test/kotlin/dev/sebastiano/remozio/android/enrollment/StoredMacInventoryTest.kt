@@ -15,12 +15,19 @@ import kotlin.test.*
 
 class StoredMacInventoryTest {
     @Test fun inventoryOpeningCannotInitializeOrRepairStorage() {
-        assertEquals(EnrollmentOpenMode.EMPTY, enrollmentOpenMode(false, false, false))
-        assertEquals(EnrollmentOpenMode.CREATE, enrollmentOpenMode(false, false, true))
+        assertEquals(EnrollmentOpenMode.EMPTY, enrollmentOpenMode(false, false, false, false))
+        assertEquals(EnrollmentOpenMode.CREATE, enrollmentOpenMode(false, false, false, true))
         for (create in listOf(false, true)) {
-            assertEquals(EnrollmentOpenMode.OPEN, enrollmentOpenMode(true, true, create))
-            assertFailsWith<EnrollmentStoreUnavailable> { enrollmentOpenMode(true, false, create) }
-            assertFailsWith<EnrollmentStoreUnavailable> { enrollmentOpenMode(false, true, create) }
+            assertEquals(EnrollmentOpenMode.OPEN, enrollmentOpenMode(true, true, false, create))
+            assertFailsWith<EnrollmentStoreUnavailable> { enrollmentOpenMode(true, false, false, create) }
+            assertFailsWith<EnrollmentStoreUnavailable> { enrollmentOpenMode(false, true, false, create) }
+        }
+    }
+
+    @Test fun anUnfinishedFirstSaveStartsAgainOnlyForPairing() {
+        for (key in listOf(false, true)) for (partial in listOf(false, true)) {
+            assertEquals(EnrollmentOpenMode.CREATE, enrollmentOpenMode(key, partial, true, true))
+            assertEquals(EnrollmentOpenMode.EMPTY, enrollmentOpenMode(key, partial, true, false))
         }
     }
 

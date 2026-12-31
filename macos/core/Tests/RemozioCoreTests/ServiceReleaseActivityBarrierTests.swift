@@ -7,7 +7,7 @@ import XCTest
 final class ServiceReleaseActivityFixture {
     let root: URL
     let directory: URL
-    private var identities: [UInt64: PreparationFileIdentity] = [:]
+    private var identities: [UInt64: UpdateAdmissionLockIdentity] = [:]
     init() throws {
         guard let path = realpath(FileManager.default.temporaryDirectory.path, nil) else { throw JournalLeaseError.system(errno) }
         defer { free(path) }
@@ -17,19 +17,20 @@ final class ServiceReleaseActivityFixture {
         for role in ServiceAccountPlan.roles {
             let fd = Darwin.open(file(role), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o440)
             guard fd >= 0 else { throw JournalLeaseError.system(errno) }
-            var value = stat()
-            guard fchmod(fd, 0o440) == 0, fstat(fd, &value) == 0 else { _ = Darwin.close(fd); throw JournalLeaseError.system(errno) }
-            identities[role.rawValue] = .init(device: UInt32(bitPattern: value.st_dev), inode: value.st_ino)
-            _ = Darwin.close(fd)
+            defer { _ = Darwin.close(fd) }
+            guard fchmod(fd, 0o440) == 0 else { throw JournalLeaseError.system(errno) }
+            identities[role.rawValue] = try .read(from: fd)
         }
     }
     func file(_ role: ServiceAccountRole = .gateway) -> String { directory.appendingPathComponent(ServiceReleaseActivityBarrier.fileName(role)).path }
-    func identity(_ role: ServiceAccountRole = .gateway) -> PreparationFileIdentity { identities[role.rawValue]! }
+    func identity(_ role: ServiceAccountRole = .gateway) -> UpdateAdmissionLockIdentity { identities[role.rawValue]! }
     func open(role: ServiceAccountRole = .gateway, update: Bool = false, group: gid_t? = nil,
-              verify: @escaping @Sendable () throws -> Void = {}) throws -> ServiceReleaseActivityBarrier {
+              expected: UpdateAdmissionLockIdentity? = nil,
+              verify: @escaping @Sendable () throws -> Void = {},
+              polling: (@Sendable () throws -> Void)? = nil) throws -> ServiceReleaseActivityBarrier {
         try .init(directory: ReleaseDestinationLease(anchor: root.path, relativeDirectory: "Services", owner: getuid()),
-            role: role, owner: getuid(), group: group ?? getgid(), reader: getuid(), expected: identity(role),
-            exclusiveAllowed: update, verifyCurrent: verify)
+            role: role, owner: getuid(), group: group ?? getgid(), reader: getuid(), expected: expected ?? identity(role),
+            exclusiveAllowed: update, verifyCurrent: verify, verifyPolling: polling)
     }
     deinit { try? FileManager.default.removeItem(at: root) }
 }
@@ -44,6 +45,44 @@ final class ServiceReleaseActivityBarrierTests: XCTestCase, @unchecked Sendable 
         let exclusive = try updater.acquireExclusive(); try exclusive.validateExclusive()
         exclusive.close()
         XCTAssertThrowsError(try exclusive.validateExclusive()) { XCTAssertEqual($0 as? JournalLeaseError, .invalidated) }
+    }
+    func testPollingUsesItsOwnCheckAndItsFailureRetiresEveryToken() throws {
+        let f = try ServiceReleaseActivityFixture(), full = Mutex(0), polling = Mutex(0), fail = Mutex(false)
+        let service = try f.open(verify: { full.withLock { $0 += 1 } }, polling: {
+            polling.withLock { $0 += 1 }; if fail.withLock({ $0 }) { throw Rejected() }
+        })
+        let one = try service.acquireShared(), two = try service.acquireShared(), before = full.withLock { $0 }
+        try one.validatePolling()
+        XCTAssertEqual(full.withLock { $0 }, before); XCTAssertGreaterThan(polling.withLock { $0 }, 0)
+        try one.validate(); XCTAssertGreaterThan(full.withLock { $0 }, before)
+        fail.withLock { $0 = true }
+        XCTAssertThrowsError(try one.validatePolling()) { XCTAssertTrue($0 is Rejected) }
+        fail.withLock { $0 = false }
+        XCTAssertThrowsError(try one.validatePolling()); XCTAssertThrowsError(try two.validate())
+        XCTAssertThrowsError(try service.acquireShared())
+    }
+    func testPollingRunsTheFullCheckWhenNoPollingCheckIsGiven() throws {
+        let f = try ServiceReleaseActivityFixture(), fail = Mutex(false)
+        let service = try f.open(verify: { if fail.withLock({ $0 }) { throw Rejected() } }), token = try service.acquireShared()
+        try token.validatePolling(); fail.withLock { $0 = true }
+        XCTAssertThrowsError(try token.validatePolling()) { XCTAssertTrue($0 is Rejected) }
+    }
+    /// macOS can give the same volume another device number after a restart, so only the volume UUID and file ID may count.
+    func testStoredIdentityIsTheVolumeAndFileWithoutADeviceNumber() throws {
+        let f = try ServiceReleaseActivityFixture(), own = f.identity(), volume = try XCTUnwrap(own.volumeUUID)
+        XCTAssertNil(own.historicalDevice)
+        try f.open(expected: .init(volumeUUID: volume, fileID: own.fileID)).acquireShared().validate()
+        var value = stat(); XCTAssertEqual(lstat(f.file(), &value), 0)
+        for foreign in [UpdateAdmissionLockIdentity(volumeUUID: UUID(), fileID: own.fileID),
+                        .init(volumeUUID: volume, fileID: f.identity(.transport).fileID),
+                        .init(historicalDevice: UInt32(bitPattern: value.st_dev), fileID: own.fileID)] {
+            XCTAssertThrowsError(try f.open(expected: foreign)) { XCTAssertEqual($0 as? JournalLeaseError, .identityChanged) }
+        }
+    }
+    func testPollingStillDetectsAReplacedLockFile() throws {
+        let f = try ServiceReleaseActivityFixture(), service = try f.open(polling: {}), token = try service.acquireShared()
+        try token.validatePolling(); XCTAssertEqual(rename(f.file(), f.file() + ".old"), 0)
+        XCTAssertThrowsError(try token.validatePolling())
     }
     func testReadOnlySharedDescriptionsExcludeAnUpdateUntilEveryReferenceCloses() throws {
         let f = try ServiceReleaseActivityFixture(), first = try f.open(), second = try f.open(), updater = try f.open(update: true)
@@ -216,7 +255,7 @@ final class ServiceReleaseActivityBarrierTests: XCTestCase, @unchecked Sendable 
         guard getuid() > 0, getuid() == geteuid() else { throw XCTSkip("Ordinary owner refusal") }
         let f = try GatewaySettingsConsumerControlFixture(), services = f.plan.pair.authority.material.runtime.services
         for role in ServiceAccountPlan.roles {
-            let expected = PreparationFileIdentity(device: 1, inode: 1)
+            let expected = UpdateAdmissionLockIdentity(testVolume: 1, fileID: 1)
             XCTAssertThrowsError(try ServiceReleaseActivityBarrier.open(services: services, role: role, expected: expected,
                 verifyCurrent: { XCTFail("Dedicated process check must precede scope access") }))
             XCTAssertThrowsError(try ServiceReleaseActivityBarrier.openForUpdate(services: services, role: role, expected: expected,

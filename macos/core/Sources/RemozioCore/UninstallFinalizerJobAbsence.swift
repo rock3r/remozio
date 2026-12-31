@@ -56,7 +56,7 @@ enum UninstallFinalizerJobAbsence {
             let columns = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
             guard line.hasPrefix("\t\t"), columns.count == 3,
                   columns[0] == "-" || Int32(columns[0]).map({ $0 >= 0 }) == true,
-                  columns[1] == "-" || Int32(columns[1]) != nil,
+                  columns[1] == "-" || Int32(columns[1]) != nil || isStatusMarker(columns[1]),
                   !columns[2].unicodeScalars.contains(where: {
                       CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0)
                   }),
@@ -64,6 +64,12 @@ enum UninstallFinalizerJobAbsence {
                   labels.insert(String(columns[2])).inserted else { throw RuntimeActivationError.unavailable }
         }
         return labels
+    }
+
+    /// launchctl prints a short marker such as `(pe)` or `(jt)` in place of some exit statuses.
+    private static func isStatusMarker(_ column: Substring) -> Bool {
+        column.utf8.count == 4 && column.first == "(" && column.last == ")"
+            && column.utf8.dropFirst().dropLast().allSatisfy { (UInt8(ascii: "a")...UInt8(ascii: "z")).contains($0) }
     }
 
     static func readDirectory(_ directory: Int32) throws -> [String] {
