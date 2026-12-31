@@ -87,10 +87,10 @@ struct OrdinarySetupSheet<Legacy: View>: View {
 
     private var startBlockedReason: LocalizedStringKey? {
         switch controls.missingStartRequirement(policyAccepted: policyAccepted, custodyAccepted: custodyAccepted,
-                                                requestIsValid: request != nil) {
+                                                requestIsValid: request != nil, needsRepair: needsRepair) {
         case .progressRead:
             return OrdinarySetupContent.readingProgress
-        case .serviceReady where needsRepair:
+        case .repair:
             return OrdinarySetupContent.needsRepair
         case .serviceReady:
             return "Setup progress is not available yet. Remozio is trying again."

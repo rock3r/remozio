@@ -175,6 +175,30 @@ final class UninstallLegacyActivityTests: XCTestCase {
         XCTAssertEqual(try host.statusOwned(), .recoveryRequired)
     }
 
+    /// Setup keeps the coordinator open after a good read, so a later failed read is its answer and not an error.
+    func testAnOpenCoordinatorAsksForARepairOnlyWithoutAnUninstallRecord() throws {
+        let (fixture, inventory) = try fresh()
+        let machine = fixture.root.appendingPathComponent("machine").path
+        let service = try SetupUninstallServiceOwner.openOwned(coordinator: coordinator(fixture, inventory: inventory),
+            requireFenceAbsent: {
+                let parent = open(machine, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+                guard parent >= 0 else { throw JournalLeaseError.system(errno) }
+                defer { Darwin.close(parent) }
+                try UninstallDrainJournal.requireAbsent(parent: parent)
+            })
+        defer { service.close() }
+        XCTAssertEqual(try service.statusOwned(), .inactive)
+        let foreign = machinePath(fixture, UpdateAdmissionBarrier.fileName)
+        XCTAssertEqual(symlink("missing-file", foreign.path), 0)
+        XCTAssertEqual(try service.statusOwned(), .repairRequired)
+        let record = machinePath(fixture, UninstallDrainRecord.Phase.admissionClosed.fileName)
+        try Data([0]).write(to: record)
+        XCTAssertEqual(try service.statusOwned(), .recoveryRequired)
+        try FileManager.default.removeItem(at: record)
+        try FileManager.default.removeItem(at: foreign)
+        XCTAssertEqual(try service.statusOwned(), .inactive)
+    }
+
     func testCommittedLegacyRemovalResumesTheRetainedMissingReceiptIntent() throws {
         let (fixture, inventory) = try fresh()
         let peer = caller()

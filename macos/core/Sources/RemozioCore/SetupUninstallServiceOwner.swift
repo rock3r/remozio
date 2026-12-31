@@ -47,9 +47,11 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
     }
 
     // Ordinary-owner fixtures drive the same service critical section and worker tick.
-    static func openOwned(coordinator: UninstallDrainCoordinator) throws -> SetupUninstallServiceOwner {
+    static func openOwned(coordinator: UninstallDrainCoordinator,
+                          requireFenceAbsent: @escaping () throws -> Void = { throw UpdateAdmissionBarrierError.busy })
+        throws -> SetupUninstallServiceOwner {
         try RuntimeMaintenanceOwnedControl.require()
-        return .init(openCoordinator: { coordinator }, requireFenceAbsent: { throw UpdateAdmissionBarrierError.busy },
+        return .init(openCoordinator: { coordinator }, requireFenceAbsent: requireFenceAbsent,
             verifyHost: { _ in }, admissionReopened: {})
     }
 
@@ -190,7 +192,10 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
             // A verified read can resume a parked worker. The durable fence remains closed.
             scheduleDrainLocked()
             return .admissionClosed
-        case .inactive, .retry, .recoveryRequired, .repairRequired, .cancelOnly, .activityTimedOut:
+        case .recoveryRequired:
+            // An open coordinator reports its own failed read, also when no uninstall started.
+            return Self.status(readFailure: status, requireFenceAbsent: requireFenceAbsent)
+        case .inactive, .retry, .repairRequired, .cancelOnly, .activityTimedOut:
             return status
         }
     }

@@ -233,6 +233,9 @@ public final class MacUnfinishedUninstall {
         }
     }
 
+    /// The saved state passed the checks again, so an earlier answer about a repair no longer counts.
+    public func setupCouldBeRead() { needsRepair = false }
+
     private func read() async -> UninstallDrainStatus? {
         guard let channel = try? await openChannel() else { return nil }
         let status = try? await channel.uninstallStatus()

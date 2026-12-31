@@ -197,6 +197,9 @@ private struct MainWindow: View {
                 // Setup or import may have finished the setup, so what the window read before does not count any more.
                 if closed != nil { checkedSetupOnce = checkedSetupOnce || savedSetup.settled; savedSetup = .init() }
             }
+            .onChange(of: savedSetup.progress.loaded) { _, loaded in
+                if loaded { uninstall.unfinished.setupCouldBeRead() }
+            }
             .task(id: readsSavedSetup) {
                 guard readsSavedSetup else { return }
                 await savedSetup.watchUnfinishedSetup()

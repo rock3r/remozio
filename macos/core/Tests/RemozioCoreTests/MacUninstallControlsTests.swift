@@ -81,6 +81,13 @@ final class MacUninstallControlsTests: XCTestCase {
         }
     }
 
+    @MainActor func testAReadableSetupEndsAnEarlierRepairAnswer() async throws {
+        let (unfinished, _, _, _) = await watch([try SetupUninstallWire.status(.repairRequired)])
+        XCTAssertTrue(unfinished.needsRepair)
+        unfinished.setupCouldBeRead()
+        XCTAssertFalse(unfinished.needsRepair)
+    }
+
     @MainActor func testTheWatchWaitsForAServiceThatIsNotReadyAfterARestart() async throws {
         let (unfinished, seen, reads, _) = await watch([nil, nil, nil, nil, SetupUninstallWire.failure(.unavailable),
             try SetupUninstallWire.status(.retry), try SetupUninstallWire.status(.removalCommitted)])
