@@ -29,6 +29,10 @@ struct UpdateAdmissionRepairRecord: Codable, Equatable {
 
     var folderName: String { "set-aside-" + folder.uuidString }
 
+    func matches(schema: Int64, inventory: InstallationInventory) -> Bool {
+        sourceSchema == schema && inventoryRevision == inventory.revision && releaseDigest == inventory.releaseDigest
+    }
+
     private func validate() throws {
         let names = entries.map(\.name)
         guard (6...14).contains(sourceSchema), inventoryRevision.count == 16, releaseDigest.count == 32, !entries.isEmpty,
