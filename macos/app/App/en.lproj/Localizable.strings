@@ -346,6 +346,7 @@
 "The list changed in the meantime. Check it before you save again." = "The list changed in the meantime. Check it before you save again.";
 "A user that you added no longer exists on this Mac." = "A user that you added no longer exists on this Mac.";
 "Remozio is being updated or removed. Try again later." = "Remozio is being updated or removed. Try again later.";
+"Remozio is being updated. Try again later." = "Remozio is being updated. Try again later.";
 "Remozio could not save the list. Try again." = "Remozio could not save the list. Try again.";
 "Choose between 1 and 64 users." = "Choose between 1 and 64 users.";
 "Requests that wait to run as a user you remove are cancelled." = "Requests that wait to run as a user you remove are cancelled.";

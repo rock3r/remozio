@@ -105,7 +105,7 @@ struct OrdinarySetupSheet<Legacy: View>: View {
         case .validTargetUIDs:
             return TargetUserPicker.limit
         case .updateEnd:
-            return "Remozio is being updated or removed. Try again later."
+            return "Remozio is being updated. Try again later."
         case .setupFile:
             return OrdinarySetupContent.importedSetup
         case nil:
@@ -339,7 +339,7 @@ struct OrdinarySetupContent: View {
         case .busy: "Setup cannot start the services while Remozio is in use. Finish open requests, commands and phone pairing on this Mac, then continue."
         // Until setup completes, the footer shows these next to the disabled button.
         case .retained: nil
-        case .updating: "Remozio is being updated or removed. Try again later."
+        case .updating: "Remozio is being updated. Try again later."
         case .unavailable: completed ? "Setup progress is unavailable. Refresh to try again." : nil
         case nil: nil
         }
