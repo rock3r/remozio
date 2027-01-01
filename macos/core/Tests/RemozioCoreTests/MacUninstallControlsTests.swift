@@ -36,6 +36,10 @@ final class MacUninstallControlsTests: XCTestCase {
             case .advance:
                 events.append("advance")
                 reply(advances.withLock { $0.isEmpty ? .failed : $0.removeFirst() })
+            case .repair(let authorization):
+                events.append("repair")
+                XCTAssertEqual(authorization, Self.form)
+                reply(advances.withLock { $0.isEmpty ? .failed : $0.removeFirst() })
             }
         }
     }
@@ -73,19 +77,63 @@ final class MacUninstallControlsTests: XCTestCase {
 
     @MainActor func testTheMainWindowOnlyReadsAnUnfinishedUninstall() async throws {
         for (status, expected): (UninstallDrainStatus, Bool) in [(.admissionClosed, true), (.activityQuiesced, true), (.removalCommitted, true),
-            (.inactive, false), (.activityTimedOut, false), (.recoveryRequired, false), (.cancelOnly, false), (.repairRequired, false)] {
+            (.inactive, false), (.activityTimedOut, false), (.recoveryRequired, false), (.cancelOnly, false), (.repairRequired, false), (.repairAvailable, false)] {
             let (unfinished, _, _, events) = await watch([try SetupUninstallWire.status(status)])
             XCTAssertEqual(unfinished.found, expected, "\(status)")
-            XCTAssertEqual(unfinished.needsRepair, status == .repairRequired, "\(status)")
+            XCTAssertEqual(unfinished.needsRepair, status == .repairRequired || status == .repairAvailable, "\(status)")
+            XCTAssertEqual(unfinished.canRepair, status == .repairAvailable, "\(status)")
             XCTAssertEqual(events.all, ["status"])
         }
     }
 
     @MainActor func testAReadableSetupEndsAnEarlierRepairAnswer() async throws {
-        let (unfinished, _, _, _) = await watch([try SetupUninstallWire.status(.repairRequired)])
+        let (unfinished, _, _, _) = await watch([try SetupUninstallWire.status(.repairAvailable)])
         XCTAssertTrue(unfinished.needsRepair)
+        XCTAssertTrue(unfinished.canRepair)
         unfinished.setupCouldBeRead()
         XCTAssertFalse(unfinished.needsRepair)
+        XCTAssertFalse(unfinished.canRepair)
+    }
+
+    @MainActor private func repair(status: [UninstallDrainStatus], reply: Data? = nil, denied: Bool = false) async throws -> (MacRepairControls, [String]) {
+        let events = Events()
+        let driver = Driver(events: events, status: try status.map { try SetupUninstallWire.status($0) }, advances: reply.map { [.progress($0)] } ?? [])
+        let controls = MacRepairControls(openChannel: { MacSetupRecoveryChannel(lane: .uninstall, driver: driver) }, makeAuthorization: {
+            .init(prepare: {
+                events.append("authorize")
+                if denied { throw SetupAdministratorAuthorizationError.denied(errAuthorizationCanceled) }
+            }, readForm: { events.append("export"); return Driver.form }, close: { events.append("release") })
+        })
+        XCTAssertTrue(controls.canStart)
+        await controls.repair()
+        return (controls, events.all)
+    }
+
+    @MainActor func testARepairChecksTheServiceBeforeAndAfterTheAdministratorPrompt() async throws {
+        let (controls, events) = try await repair(status: [.repairAvailable, .repairAvailable], reply: SetupUninstallWire.repaired(2))
+        XCTAssertEqual(controls.state, .repaired(2))
+        XCTAssertFalse(controls.canStart)
+        XCTAssertEqual(events, ["status", "authorize", "status", "export", "repair", "release"])
+    }
+
+    @MainActor func testARepairThatCannotStartAsksForNoPassword() async throws {
+        for (status, problem, again): (UninstallDrainStatus, SetupUninstallReplyError, Bool) in [
+            (.retry, .repairBusy, true), (.repairRequired, .notRepairable, false), (.inactive, .notRepairable, false)] {
+            let (controls, events) = try await repair(status: [status])
+            XCTAssertEqual(controls.state, .failed(problem), "\(status)")
+            XCTAssertEqual(controls.canStart, again, "\(status)")
+            XCTAssertEqual(events, ["status"])
+        }
+    }
+
+    @MainActor func testADeniedOrBusyRepairCanBeTriedAgain() async throws {
+        let (denied, events) = try await repair(status: [.repairAvailable], denied: true)
+        XCTAssertEqual(denied.state, .failed(.authorizationDenied))
+        XCTAssertTrue(denied.canStart)
+        XCTAssertEqual(events, ["status", "authorize", "release"])
+        let (busy, _) = try await repair(status: [.repairAvailable, .repairAvailable], reply: SetupUninstallWire.failure(.repairBusy))
+        XCTAssertEqual(busy.state, .failed(.repairBusy))
+        XCTAssertTrue(busy.canStart)
     }
 
     @MainActor func testTheWatchWaitsForAServiceThatIsNotReadyAfterARestart() async throws {

@@ -18,6 +18,7 @@ enum MacSetupUninstallCall: Sendable {
     case status
     case begin(authorization: Data)
     case advance
+    case repair(authorization: Data)
 }
 
 enum MacSetupRecoveryCall: Sendable {
@@ -73,6 +74,8 @@ private final class NativeMacSetupRecoveryChannelDriver: MacSetupRecoveryChannel
                 uninstall.uninstallBegin(authorization) { reply(.progress($0)) }
             case .advance:
                 uninstall.uninstallAdvance { reply(.uninstallFinalizer($0, $1)) }
+            case .repair(let authorization):
+                uninstall.repairSavedState(authorization) { reply(.progress($0)) }
             }
             return
         }
@@ -246,6 +249,15 @@ actor MacSetupRecoveryChannel {
         let status = try SetupUninstallWire.decodeStatus(await uninstallRequest(.begin(authorization: form)))
         guard status == .admissionClosed else { throw AdministrativeSetupChannelError.invalidMessage }
         return status
+    }
+
+    /// Returns the number of files that were set aside.
+    func repairSavedState(readAuthorization: @Sendable () throws -> Data) async throws -> Int {
+        let form = try uninstallAuthorization(readAuthorization)
+        guard form.count == MemoryLayout<AuthorizationExternalForm>.size else {
+            throw AdministrativeSetupChannelError.invalidMessage
+        }
+        return try SetupUninstallWire.decodeRepaired(await uninstallRequest(.repair(authorization: form)))
     }
 
     private func uninstallAuthorization(_ read: @Sendable () throws -> Data) throws -> Data {

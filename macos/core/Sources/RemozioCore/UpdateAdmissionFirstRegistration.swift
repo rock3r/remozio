@@ -46,6 +46,7 @@ enum UpdateAdmissionFirstRegistration {
                 try UninstallDrainJournal.requireAbsent(parent: parent)
             }
             try verify()
+            guard try !UpdateAdmissionRepairRecord.isPresent(parent: parent) else { throw UpdateAdmissionBarrierError.busy }
             let compatibility = try RuntimeReleaseCompatibilitySnapshot.capture(machine: store)
             let runtime = compatibility.inputs
             guard (6...14).contains(runtime.schemaVersion) || runtime.schemaVersion == 16,

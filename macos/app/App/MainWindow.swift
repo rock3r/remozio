@@ -72,6 +72,7 @@ extension MainWindowState.Action {
         case .setUp: "Set up…"
         case .finishSetup: "Finish setup…"
         case .finishUninstall: "Finish uninstall…"
+        case .repair: "Repair…"
         case .openSystemSettings: "Open System Settings…"
         case .tryAgain: "Try again"
         case .checkSetup: "Check the setup…"
@@ -121,7 +122,7 @@ struct MainWindowContent: View {
 @MainActor @Observable
 final class MainWindowSheets {
     enum Sheet: String, Identifiable {
-        case pairing, pairedPhones, setup, importSetup
+        case pairing, pairedPhones, setup, importSetup, repair
         var id: Self { self }
     }
 

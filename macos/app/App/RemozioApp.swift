@@ -139,9 +139,11 @@ private struct MainWindow: View {
     @State private var rePairControls = MacPairingControls()
     @State private var setupChecked = false
     @State private var services = MacServiceControls()
+    @State private var repair = MacRepairControls()
     @State private var savedSetup = MacOrdinarySetupControls()
     /// A sheet that closes starts a new read. The window does not go back to "checking" for it.
     @State private var checkedSetupOnce = false
+    @State private var repaired = false
     @State private var phones: PairedPhoneSnapshot?
     @State private var phonesUnavailable = false
 
@@ -195,7 +197,8 @@ private struct MainWindow: View {
             }
             .onChange(of: sheets.current) { closed, _ in
                 // Setup or import may have finished the setup, so what the window read before does not count any more.
-                if closed != nil { checkedSetupOnce = checkedSetupOnce || savedSetup.settled; savedSetup = .init() }
+                // After a repair, the first new answer counts again.
+                if closed != nil { checkedSetupOnce = !repaired && (checkedSetupOnce || savedSetup.settled); savedSetup = .init(); repaired = false }
             }
             .onChange(of: savedSetup.progress.loaded) { _, loaded in
                 if loaded { uninstall.unfinished.setupCouldBeRead() }
@@ -214,6 +217,11 @@ private struct MainWindow: View {
                     switch sheet {
                     case .pairing: PairingSheet()
                     case .pairedPhones: PairedPhonesSheet(rePairControls: rePairControls)
+                    case .repair:
+                        RepairSheet(controls: repair) {
+                            repaired = true
+                            uninstall.unfinished.setupCouldBeRead()
+                        }
                     case .setup: OrdinarySetupSheet(needsRepair: needsRepair) { AccountSetupSheet() }
                     case .importSetup:
                         SetupFilePreview(setup: setup, accountPreparation: { AnyView(AccountSetupSheet(importingSetupFile: true)) })
@@ -227,7 +235,7 @@ private struct MainWindow: View {
         .init(service: setupChecked ? setup.state : nil, operation: setup.operation, notice: setup.notice,
             configured: presence.checked ? presence.configured : nil,
             checkingSetup: checksSetup, unfinishedSetup: savedSetup.hasUnfinishedSetup,
-            unfinishedUninstall: uninstall.unfinished.found, needsRepair: needsRepair, problem: services.problem,
+            unfinishedUninstall: uninstall.unfinished.found, needsRepair: needsRepair, canRepair: uninstall.unfinished.canRepair, problem: services.problem,
             destination: presence.status?.routing.destination,
             phones: phones.map { .init($0) }, phonesUnavailable: phonesUnavailable)
     }
@@ -253,6 +261,9 @@ private struct MainWindow: View {
         case .tryAgain: Task { await refreshSetup() }
         case .finishSetup, .checkSetup: sheets.open(.setup)
         case .finishUninstall: uninstall.open(from: .mainWindow)
+        case .repair:
+            repair = .init()
+            sheets.open(.repair)
         case .startServices: Task { await services.start() }
         case .pairPhone: sheets.open(.pairing)
         case .showPhones: sheets.open(.pairedPhones)

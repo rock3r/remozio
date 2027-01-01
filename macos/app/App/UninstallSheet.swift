@@ -123,6 +123,7 @@ struct UninstallSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     let controls: MacUninstallControls
+    @State private var repair: MacRepairControls?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -137,7 +138,7 @@ struct UninstallSheet: View {
                     progress("Checking if Remozio can be removed…")
                 } else if controls.status == .retry {
                     Text("Remozio is busy. Try again.")
-                } else if controls.status == .repairRequired {
+                } else if controls.status == .repairRequired || controls.status == .repairAvailable {
                     Text("Remozio needs a repair before it can be removed. Its saved data did not pass a safety check.")
                 } else if controls.status == .recoveryRequired || controls.status == .cancelOnly || controls.removalResult == .unconfirmed {
                     Text("Use the matching Remozio Uninstall Recovery package to finish removing Remozio.")
@@ -154,6 +155,8 @@ struct UninstallSheet: View {
                             PermissionGuide.shared.show(.fullDiskAccess) { controls.canStart }
                         }
                     }
+                } else if controls.failure == nil, controls.status == .repairAvailable {
+                    Button("Repair…") { repair = .init() }.disabled(controls.busy)
                 } else if controls.failure != nil || controls.status == .retry {
                     Button("Try Again") { Task { await controls.refresh() } }.disabled(controls.busy)
                 }
@@ -176,6 +179,9 @@ struct UninstallSheet: View {
         .frame(minWidth: 420, idealWidth: 480)
         .interactiveDismissDisabled(!controls.canCancel)
         .task { await controls.refresh() }
+        .sheet(isPresented: Binding(get: { repair != nil }, set: { if !$0 { repair = nil } }), onDismiss: { Task { await controls.refresh() } }) {
+            if let repair { RepairSheet(controls: repair) }
+        }
         .onAppActivation {
             // Only Full Disk Access changes outside the app. Another failure stays until the user tries again.
             guard controls.failure == nil || controls.failure == .fullDiskAccessDenied else { return }

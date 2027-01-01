@@ -262,6 +262,10 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
         withUninstall({ try $0.begin(authorization: authorization) }, selectLane: false, operation: .begin, reply: reply)
     }
 
+    func repairSavedState(_ authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
+        withUninstall({ try $0.repair(authorization: authorization) }, selectLane: false, operation: .repair, reply: reply)
+    }
+
     func uninstallStatus(reply: @escaping @Sendable (Data) -> Void) {
         withUninstall({ try $0.status() }, selectLane: true, operation: .status, reply: reply)
     }

@@ -8,6 +8,8 @@ public enum UninstallDrainStatus: UInt64, Sendable {
     case activityTimedOut = 7
     /// No uninstall started, but the saved state failed a check. `recoveryRequired` is only for an uninstall.
     case repairRequired = 8
+    /// Like `repairRequired`, and Remozio can do the repair itself.
+    case repairAvailable = 9
 
     static func readFailure(_ error: Error) -> Self {
         if let lease = error as? JournalLeaseError {
@@ -163,6 +165,20 @@ final class UninstallDrainCoordinator {
     static func requireOperator(_ invocation: XPCInvocationGuard) throws {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         _ = try caller(invocation: invocation, console: SetupRunConsole(changed: {}))
+    }
+
+    /// The same user must be there before and after the administrator approval is checked.
+    static func requireAdministrator(authorization: Data, invocation: XPCInvocationGuard,
+                                     willStage: (SetupUninstallDiagnostics.Stage) -> Void) throws {
+        guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
+        willStage(.console)
+        let console = try SetupRunConsole(changed: {})
+        willStage(.operatorIdentity)
+        let peer = try caller(invocation: invocation, console: console)
+        willStage(.authorization)
+        try SetupAdministratorAuthorization.validate(externalForm: authorization, invocation: invocation)
+        willStage(.operatorRecheck)
+        guard try caller(invocation: invocation, console: console) == peer else { throw UninstallDrainError.wrongPeer }
     }
 
     func status(invocation: XPCInvocationGuard, willStage: (SetupUninstallDiagnostics.Stage) -> Void) throws -> UninstallDrainStatus {

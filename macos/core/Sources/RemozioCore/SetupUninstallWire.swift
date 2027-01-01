@@ -7,7 +7,11 @@ import RemozioProtocol
     func uninstallBegin(_ authorization: Data, reply: @escaping @Sendable (Data) -> Void)
     func uninstallStatus(reply: @escaping @Sendable (Data) -> Void)
     func uninstallAdvance(reply: @escaping @Sendable (Data, FileHandle?) -> Void)
+    func repairSavedState(_ authorization: Data, reply: @escaping @Sendable (Data) -> Void)
 }
+
+/// A repair that ended before it changed anything.
+enum SetupRepairError: Error { case busy, notRepairable }
 
 public enum SetupUninstallReplyError: UInt64, Error {
     case activityTimedOut = 0
@@ -23,6 +27,8 @@ public enum SetupUninstallReplyError: UInt64, Error {
     case shortcutConflict = 11
     case removalCommitted = 12
     case uninstallRecoveryRequired = 13
+    case repairBusy = 14
+    case notRepairable = 15
 
     /// Decode the bounded failure payload from an authenticated Setup reply.
     public static func decode(_ bytes: Data) throws -> Self {
@@ -47,6 +53,8 @@ public enum SetupUninstallReplyError: UInt64, Error {
         case UninstallRemovalPermission.fullDiskAccessProbeUnavailable: self = .fullDiskAccessProbeUnavailable
         case PackageBootstrapError.shortcutConflict: self = .shortcutConflict
         case PackageBootstrapError.uninstallRecoveryRequired: self = .uninstallRecoveryRequired
+        case SetupRepairError.busy: self = .repairBusy
+        case SetupRepairError.notRepairable: self = .notRepairable
         default: self = .unavailable
         }
     }
@@ -54,12 +62,12 @@ public enum SetupUninstallReplyError: UInt64, Error {
 
 struct SetupUninstallDiagnostics {
     enum Operation: String {
-        case begin, status, drain
+        case begin, status, drain, repair
         case prepareFinalizer = "prepare_finalizer"
     }
 
     enum Stage: String {
-        case connection, console, preview, response, client
+        case connection, console, preview, response, client, repair
         case connectionLock = "connection_lock"
         case ownerLock = "owner_lock"
         case sessionPoll = "session_poll"
@@ -273,6 +281,20 @@ enum SetupUninstallWire {
             return .ready(bytes.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) })
         default: throw AdministrativeSetupChannelError.invalidMessage
         }
+    }
+
+    static func repaired(_ setAside: Int) throws -> Data {
+        guard let count = UInt64(exactly: setAside) else { throw AdministrativeSetupChannelError.invalidMessage }
+        return try DeterministicCBOR.encode(.map([0: .unsigned(version), 1: .text("setup.repair.done"),
+            2: .unsigned(count)]), limits: small)
+    }
+
+    static func decodeRepaired(_ data: Data) throws -> Int {
+        guard case .map(let fields) = try DeterministicCBOR.decode(data, limits: small),
+              Set(fields.keys) == [0, 1, 2], fields[0] == .unsigned(version),
+              fields[1] == .text("setup.repair.done"), case .unsigned(let raw) = fields[2],
+              let count = Int(exactly: raw) else { throw AdministrativeSetupChannelError.invalidMessage }
+        return count
     }
 
     static func failure(_ error: SetupUninstallReplyError) -> Data {

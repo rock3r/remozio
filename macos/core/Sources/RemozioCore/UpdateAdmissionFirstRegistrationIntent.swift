@@ -45,7 +45,15 @@ struct UpdateAdmissionFirstRegistrationIntent: Codable, Equatable {
         return intent
     }
 
+    func matches(_ registration: UpdateAdmissionRegistrationRecord, inventory: InstallationInventory) -> Bool {
+        inventory.revision == inventoryRevision && inventory.releaseDigest == releaseDigest
+            && inventory.macID == registration.macID && inventory.installationID == registration.installationID
+            && inventory.accounts.map(\.accountID) == registration.accounts.map(\.accountID)
+    }
+
+    /// An unfinished repair of a first registration keeps the same work closed as the registration itself.
     static func isPresent(parent: Int32) throws -> Bool {
+        if try UpdateAdmissionRepairRecord.isPresent(parent: parent) { return true }
         var info = stat()
         if fstatat(parent, fileName, &info, AT_SYMLINK_NOFOLLOW) == 0 { return true }
         guard errno == ENOENT else { throw JournalLeaseError.system(errno) }

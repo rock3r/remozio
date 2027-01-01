@@ -235,8 +235,35 @@ enum UpdateAdmissionFileProvisioning {
         try verify()
     }
 
+    /// The names that `abortFirstFiles` can remove. Any other lock name stops it.
+    static func firstNamesForAbort(_ value: UpdateAdmissionRegistrationRecord, parent: Int32, owner: uid_t) throws -> Set<String> {
+        let entries = [(UpdateAdmissionScope.machine, value.machine)] + value.accounts.map { (.account($0.accountID), $0.identity) }
+        var accepted = Set<String>()
+        for (index, entry) in entries.enumerated() {
+            for name in [try entry.0.fileName, stagingName(value.revision, index)] {
+                guard try UninstallRecoveryFiles.named(parent, name, allowRegularHardLinks: true)?.kind == S_IFREG else { continue }
+                let fd = openat(parent, name, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+                guard fd >= 0 else { throw JournalLeaseError.system(errno) }
+                defer { _ = Darwin.close(fd) }
+                do { if try inspect(fd, parent: parent, name: name, owner: owner) == entry.1 { accepted.insert(name) } }
+                catch JournalLeaseError.system(let code) { throw JournalLeaseError.system(code) }
+                catch { continue }
+            }
+        }
+        return accepted
+    }
+
+    static func isFirstStagingName(_ name: String) -> Bool {
+        guard name.hasPrefix(firstStagingPrefix) else { return false }
+        let rest = name.dropFirst(firstStagingPrefix.count), index = rest.dropFirst(37)
+        return UUID(uuidString: String(rest.prefix(36))) != nil && rest.dropFirst(36).first == "-"
+            && !index.isEmpty && index.utf8.allSatisfy { (48...57).contains($0) }
+    }
+
+    private static let firstStagingPrefix = ".remozio-first-admission-"
+
     private static func stagingName(_ revision: UUID, _ index: Int) -> String {
-        ".remozio-first-admission-\(revision.uuidString)-\(index)"
+        firstStagingPrefix + "\(revision.uuidString)-\(index)"
     }
 
     private static func inspect(_ fd: Int32, parent: Int32, name: String, owner: uid_t) throws -> UpdateAdmissionLockIdentity {

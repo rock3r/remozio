@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import RemozioProtocol
+import Synchronization
 import XCTest
 @testable import RemozioCore
 
@@ -196,6 +197,48 @@ final class UninstallLegacyActivityTests: XCTestCase {
         XCTAssertEqual(try service.statusOwned(), .recoveryRequired)
         try FileManager.default.removeItem(at: record)
         try FileManager.default.removeItem(at: foreign)
+        XCTAssertEqual(try service.statusOwned(), .inactive)
+    }
+
+    func testARepairNeedsApprovalAndNoUninstallRecordAndThenReopensNormalWork() throws {
+        enum Denied: Error { case denied }
+        let (fixture, inventory) = try fresh()
+        let machine = fixture.root.appendingPathComponent("machine").path
+        let foreign = machinePath(fixture, UpdateAdmissionBarrier.fileName)
+        let failure = Mutex<(any Error)?>(nil), repairs = Mutex(0), reopened = Mutex(0), available = Mutex(true)
+        let service = try SetupUninstallServiceOwner.openOwned(coordinator: coordinator(fixture, inventory: inventory),
+            requireFenceAbsent: {
+                let parent = open(machine, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+                guard parent >= 0 else { throw JournalLeaseError.system(errno) }
+                defer { Darwin.close(parent) }
+                try UninstallDrainJournal.requireAbsent(parent: parent)
+            }, repair: .init(isAvailable: { available.withLock { $0 } }, perform: {
+                repairs.withLock { $0 += 1 }
+                if let error = failure.withLock({ $0 }) { throw error }
+                try FileManager.default.removeItem(at: foreign)
+                return 1
+            }), admissionReopened: { reopened.withLock { $0 += 1 } })
+        defer { service.close() }
+        XCTAssertEqual(symlink("missing-file", foreign.path), 0)
+        XCTAssertEqual(try service.statusOwned(), .repairAvailable)
+        available.withLock { $0 = false }
+        XCTAssertEqual(try service.statusOwned(), .repairRequired)
+        XCTAssertThrowsError(try service.repairOwned(authorize: { throw Denied.denied })) { XCTAssertTrue($0 is Denied) }
+        XCTAssertEqual(repairs.withLock { $0 }, 0)
+        for (error, expected): (any Error, SetupRepairError) in [(ReleaseActivityError.busy, .busy), (JournalLeaseError.busy, .busy),
+            (UpdateAdmissionBarrierError.busy, .busy), (UpdateAdmissionRepair.Failure.notRepairable, .notRepairable),
+            (UpdateAdmissionRepair.Failure.nothingToRepair, .notRepairable)] {
+            failure.withLock { $0 = error }
+            XCTAssertThrowsError(try service.repairOwned(authorize: {})) { XCTAssertEqual($0 as? SetupRepairError, expected, "\(error)") }
+        }
+        failure.withLock { $0 = nil }
+        let record = machinePath(fixture, UninstallDrainRecord.Phase.admissionClosed.fileName)
+        try Data([0]).write(to: record)
+        XCTAssertThrowsError(try service.repairOwned(authorize: { XCTFail("An uninstall record must refuse first") }))
+        try FileManager.default.removeItem(at: record)
+        XCTAssertEqual(reopened.withLock { $0 }, 0)
+        XCTAssertEqual(try service.repairOwned(authorize: {}), 1)
+        XCTAssertEqual(reopened.withLock { $0 }, 1)
         XCTAssertEqual(try service.statusOwned(), .inactive)
     }
 
