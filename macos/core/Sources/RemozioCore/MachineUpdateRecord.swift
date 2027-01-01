@@ -33,11 +33,12 @@ struct MachineUpdateRecord: Codable, Equatable, Sendable, CustomStringConvertibl
             }
         }
 
-        /// The owner removes the record after it finished the update or undid it. In the other phases, a missing record
-        /// would hide a changed installation.
-        var mayRemove: Bool {
+        /// The owner removes the record after it finished the update or undid it, and only when the disk shows that.
+        /// Otherwise a missing record would hide a changed installation.
+        func allowsRemoval(_ layout: MachineUpdateInterruption.Layout) -> Bool {
             switch self {
-            case .staged, .closing, .stopping, .goingBack, .done: true
+            case .staged, .closing, .stopping, .goingBack: layout == .old || layout == .oldOnly
+            case .done: layout == .new || layout == .newOnly
             case .swapping, .checking, .saved, .starting: false
             }
         }

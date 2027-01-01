@@ -192,6 +192,9 @@ final class MachineUpdateRecordTests: XCTestCase {
             defer { a.close(); b.close() }
             return try MachineUpdateInterruption.action(retained.phase, layout: MachineUpdateInterruption.layout(retained, installed: a, prepared: b))
         }
+        func layout() throws -> MachineUpdateInterruption.Layout {
+            try MachineUpdateInterruption.layout(record, installed: installed, prepared: prepared)
+        }
         try f.journal.create(record)
         XCTAssertEqual(try action(), .discardCopy)
         record = try f.journal.advance(record, to: .closing)
@@ -209,12 +212,15 @@ final class MachineUpdateRecordTests: XCTestCase {
         // Going back: before and after the apps are exchanged again, and after the copy is deleted.
         record = try f.journal.advance(record, to: .goingBack)
         XCTAssertEqual(try action(), .continueGoingBack)
+        // The new app is still installed.
+        XCTAssertThrowsError(try f.journal.remove(record, layout: layout))
+        XCTAssertEqual(try f.journal.read(), record)
         try exchange()
         XCTAssertEqual(try action(), .continueGoingBack)
         try manager.moveItem(at: next, to: f.files.root.appendingPathComponent("kept"))
         XCTAssertEqual(try action(), .continueGoingBack)
         try manager.moveItem(at: f.files.root.appendingPathComponent("kept"), to: next)
-        try f.journal.remove(record)
+        try f.journal.remove(record, layout: layout)
         XCTAssertNil(try f.journal.read())
 
         // Forward, with the same apps.
@@ -261,26 +267,44 @@ final class MachineUpdateRecordTests: XCTestCase {
         try f.journal.create(record)
         XCTAssertThrowsError(try f.journal.create(other))
         XCTAssertThrowsError(try f.journal.advance(other, to: .closing))
-        XCTAssertThrowsError(try f.journal.remove(other))
+        XCTAssertThrowsError(try f.journal.remove(other, layout: { .old }))
         XCTAssertEqual(try f.journal.read(), record)
         XCTAssertThrowsError(try f.journal.create(Self.record(in: .closing)))
-        try f.journal.remove(record)
-        try f.journal.remove(record)
+        try f.journal.remove(record, layout: { .old })
+        try f.journal.remove(record, layout: { .old })
         XCTAssertNil(try f.journal.read())
     }
 
-    func testARecordCannotBeRemovedWhileTheNewAppCanBeInstalled() throws {
+    func testARecordIsRemovedOnlyWhenTheDiskShowsTheEnd() throws {
         for phase in Phase.allCases {
-            let f = try Folder(), record = try Self.record(in: phase)
-            try record.encoded.write(to: f.url); XCTAssertEqual(chmod(f.url.path, 0o600), 0)
-            if [.swapping, .checking, .saved, .starting].contains(phase) {
-                XCTAssertThrowsError(try f.journal.remove(record)) { XCTAssertEqual($0 as? PreparationStoreError, .invalidTransition) }
-                XCTAssertEqual(try f.journal.read(), record)
-            } else {
-                try f.journal.remove(record)
-                XCTAssertNil(try f.journal.read())
+            for layout in MachineUpdateInterruption.Layout.allCases {
+                let f = try Folder(), record = try Self.record(in: phase)
+                try record.encoded.write(to: f.url); XCTAssertEqual(chmod(f.url.path, 0o600), 0)
+                let allowed: Bool = switch phase {
+                case .staged, .closing, .stopping, .goingBack: [.old, .oldOnly].contains(layout)
+                case .done: [.new, .newOnly].contains(layout)
+                case .swapping, .checking, .saved, .starting: false
+                }
+                if allowed {
+                    try f.journal.remove(record, layout: { layout })
+                    XCTAssertNil(try f.journal.read())
+                } else {
+                    XCTAssertThrowsError(try f.journal.remove(record, layout: { layout })) {
+                        XCTAssertEqual($0 as? PreparationStoreError, .invalidTransition)
+                    }
+                    XCTAssertEqual(try f.journal.read(), record)
+                }
             }
         }
+    }
+
+    func testTheDiskIsCheckedAgainBeforeTheRecordIsDeleted() throws {
+        let f = try Folder(), record = try Self.record(in: .goingBack)
+        try record.encoded.write(to: f.url); XCTAssertEqual(chmod(f.url.path, 0o600), 0)
+        var reads = 0
+        XCTAssertThrowsError(try f.journal.remove(record, layout: { reads += 1; return reads == 1 ? .old : .new }))
+        XCTAssertGreaterThan(reads, 1)
+        XCTAssertEqual(try f.journal.read(), record)
     }
 
     func testAnUpdateCannotStartDuringAnUninstallOrAFirstRegistration() throws {
@@ -402,6 +426,41 @@ final class MachineUpdateRecordTests: XCTestCase {
             try start().boundary.acquireAdmission().close()
         }
         XCTAssertEqual(try f.machine.store.updateAdmissionRegistration(), registration)
+    }
+
+    private final class Current: @unchecked Sendable {
+        private let lock = NSLock()
+        private var state: MachineUpdateAdmissionState
+        init(_ state: MachineUpdateAdmissionState) { self.state = state }
+        var value: MachineUpdateAdmissionState {
+            get { lock.withLock { state } }
+            set { lock.withLock { state = newValue } }
+        }
+    }
+
+    /// The update runs in its own process, so it has its own barriers. A service must never keep the lock from it.
+    func testARestartedServiceLeavesTheMachineLockToTheUpdate() throws {
+        let f = try bound()
+        let registration = try f.prepare(), store = f.machine.store
+        func barrier(_ scope: UpdateAdmissionScope, _ identity: UpdateAdmissionLockIdentity) throws -> UpdateAdmissionBarrier {
+            try UpdateAdmissionBarrier(directory: f.directory(), owner: getuid(), expected: identity, scope: scope)
+        }
+        try put(Self.contents[0], file(f))
+        let current = try Current(store.updateAdmissionState())
+        let service = try XCTUnwrap(AuthorityUpdateAdmissionStartup.capture(machine: store, macID: f.machine.mac,
+            installationID: XCTUnwrap(store.inventory()).installationID, accountID: f.machine.account, activity: f.activity(),
+            readCurrent: { current.value }, openBarrier: barrier))
+        XCTAssertThrowsError(try service.boundary.acquireAdmission()) { XCTAssertEqual($0 as? UpdateAdmissionBarrierError, .busy) }
+
+        let update = try UpdateActivationAdmission(activity: f.activity(), admission: barrier(.machine, registration.machine))
+        let drain = try update.beginDrain()
+        XCTAssertThrowsError(try service.boundary.acquireAdmission()) { XCTAssertEqual($0 as? UpdateAdmissionBarrierError, .busy) }
+        drain.close()
+
+        // The next request works at once. No other service has to give a lock back first.
+        try FileManager.default.removeItem(at: file(f))
+        current.value = try store.updateAdmissionState()
+        try service.boundary.acquireAdmission().close()
     }
 
     func testAServiceWithoutARegistrationDoesNotStartDuringAnUpdate() throws {
