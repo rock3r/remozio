@@ -12,6 +12,8 @@ public final class MacRepairControls {
     }
 
     public private(set) var state = State.ready
+    /// The service got a request, and its reply can be lost.
+    @ObservationIgnored private var requested = false
     @ObservationIgnored private let openChannel: @MainActor () async throws -> MacSetupRecoveryChannel
     @ObservationIgnored private let makeAuthorization: @MainActor () throws -> SetupOperatorAuthorization
 
@@ -40,21 +42,29 @@ public final class MacRepairControls {
         state = .working
         do {
             // Check before the authorization prompt, so nobody types a password for a repair that cannot start.
-            try await withChannel { _ in }
+            guard try await withChannel({ _ in }) != nil else { return state = .repaired(0) }
             let grant = try makeAuthorization()
             defer { grant.close() }
             try await grant.prepare()
             // The prompt can stay open longer than a Setup connection can be idle.
-            state = .repaired(try await withChannel { try await $0.repairSavedState(readAuthorization: grant.readForm) })
+            let count = try await withChannel {
+                requested = true
+                return try await $0.repairSavedState(readAuthorization: grant.readForm)
+            }
+            state = .repaired(count ?? 0)
         } catch { state = .failed(MacUninstallControls.problem(error)) }
     }
 
-    private func withChannel<Value: Sendable>(_ body: (MacSetupRecoveryChannel) async throws -> Value) async throws -> Value {
+    /// Returns nil when an earlier request already did the repair.
+    private func withChannel<Value: Sendable>(_ body: (MacSetupRecoveryChannel) async throws -> Value) async throws -> Value? {
         let channel = try await openChannel()
         do {
             switch try await channel.uninstallStatus() {
             case .repairAvailable: break
             case .retry: throw SetupUninstallReplyError.repairBusy
+            case .inactive where requested:
+                await channel.close()
+                return nil
             default: throw SetupUninstallReplyError.notRepairable
             }
             let value = try await body(channel)

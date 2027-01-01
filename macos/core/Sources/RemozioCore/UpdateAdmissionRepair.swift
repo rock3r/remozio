@@ -24,7 +24,7 @@ enum UpdateAdmissionRepair {
         }
     }
 
-    static func isAvailable(directory: ReleaseDestinationLease, macID: Data, openLease: () throws -> InstallationStorageLease) throws -> Bool {
+    static func isAvailable(directory: ReleaseDestinationLease, macID: Data, owner: uid_t = 0, openLease: () throws -> InstallationStorageLease) throws -> Bool {
         let blocked = try directory.withDirectory { parent in
             if try UpdateAdmissionFirstRegistrationIntent.isPresent(parent: parent) { return true }
             return try UninstallFinalizerJobAbsence.readDirectory(parent).contains(where: UpdateAdmissionRepairRecord.isLockName)
@@ -36,7 +36,15 @@ enum UpdateAdmissionRepair {
             initialize: false, opening: .retainedPolicyVerification)
         defer { try? store.close() }
         let runtime = try store.retainedRuntimeCompatibilityInputs()
-        return (6...14).contains(runtime.schemaVersion) && runtime.inventory != nil
+        guard (6...14).contains(runtime.schemaVersion), let bytes = runtime.inventory else { return false }
+        return try directory.withDirectory { parent in
+            guard try UpdateAdmissionRepairRecord.isPresent(parent: parent) else { return true }
+            // A repair that started can only continue with its own record and files.
+            let record = try UpdateAdmissionRepairRecord.decode(ProtectedServiceConfiguration.read(
+                anchor: directory.path, relativePath: UpdateAdmissionRepairRecord.fileName, owner: owner))
+            guard record.matches(schema: runtime.schemaVersion, inventory: try .decode(bytes, expectedMacID: runtime.macID)) else { return false }
+            return try canMove(record, parent: parent, owner: owner)
+        }
     }
 
     /// Returns the number of entries that were set aside.
@@ -88,8 +96,7 @@ enum UpdateAdmissionRepair {
             if let object = try UninstallRecoveryFiles.named(parent, file.name) {
                 recordBytes = try ProtectedServiceConfiguration.read(anchor: custody.path, relativePath: file.name, owner: owner)
                 let retained = try UpdateAdmissionRepairRecord.decode(recordBytes)
-                guard retained.sourceSchema == runtime.schemaVersion, retained.inventoryRevision == inventory.revision,
-                      retained.releaseDigest == inventory.releaseDigest else { throw PreparationStoreError.staleRevision }
+                guard retained.matches(schema: runtime.schemaVersion, inventory: inventory) else { throw PreparationStoreError.staleRevision }
                 record = retained; recordObject = object
             } else if !mayStart { throw Failure.nothingToRepair }
 
@@ -181,21 +188,13 @@ enum UpdateAdmissionRepair {
         didStage: (Stage) throws -> Void) throws {
         try verify()
         guard mkdirat(parent, record.folderName, 0o700) == 0 || errno == EEXIST else { throw JournalLeaseError.system(errno) }
-        let folder = openat(parent, record.folderName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard folder >= 0 else { throw JournalLeaseError.system(errno) }
+        guard let folder = try openFolder(record, parent: parent, owner: owner) else { throw JournalLeaseError.system(ENOENT) }
         defer { _ = Darwin.close(folder) }
-        var info = stat()
-        guard fstat(folder, &info) == 0 else { throw JournalLeaseError.system(errno) }
-        guard info.st_mode & 0o7777 == 0o700 else { throw JournalLeaseError.unsafeMetadata }
-        try ProtectedStorageMetadata.validate(folder, info, directory: true, privateObject: true, owner: owner, ancestorOwner: owner)
         try synchronize(parent)
         for entry in record.entries {
             try verify()
-            let source = try UninstallRecoveryFiles.named(parent, entry.name, allowRegularHardLinks: true)
-            let target = try UninstallRecoveryFiles.named(folder, entry.name, allowRegularHardLinks: true)
             // An earlier attempt can stop right after a move, before it flushed the directories.
-            if source != nil || target != entry.object {
-                guard source == entry.object, target == nil else { throw JournalLeaseError.identityChanged }
+            if try !isMoved(entry, parent: parent, folder: folder) {
                 guard renameatx_np(parent, entry.name, folder, entry.name, UInt32(RENAME_EXCL)) == 0 else {
                     throw JournalLeaseError.system(errno)
                 }
@@ -206,6 +205,40 @@ enum UpdateAdmissionRepair {
             try synchronize(folder); try synchronize(parent)
             try didStage(.moved(entry.name))
         }
+    }
+
+    /// Returns nil while the folder does not exist.
+    private static func openFolder(_ record: UpdateAdmissionRepairRecord, parent: Int32, owner: uid_t) throws -> Int32? {
+        let folder = openat(parent, record.folderName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard folder >= 0 else {
+            if errno == ENOENT { return nil }
+            throw JournalLeaseError.system(errno)
+        }
+        do {
+            var info = stat()
+            guard fstat(folder, &info) == 0 else { throw JournalLeaseError.system(errno) }
+            guard info.st_mode & 0o7777 == 0o700 else { throw JournalLeaseError.unsafeMetadata }
+            try ProtectedStorageMetadata.validate(folder, info, directory: true, privateObject: true, owner: owner, ancestorOwner: owner)
+            return folder
+        } catch { _ = Darwin.close(folder); throw error }
+    }
+
+    /// Throws when the entry is neither in its old place nor in the folder, or when it is not the recorded file.
+    private static func isMoved(_ entry: UpdateAdmissionRepairRecord.Entry, parent: Int32, folder: Int32?) throws -> Bool {
+        let source = try UninstallRecoveryFiles.named(parent, entry.name, allowRegularHardLinks: true)
+        let target = try folder.flatMap { try UninstallRecoveryFiles.named($0, entry.name, allowRegularHardLinks: true) }
+        if source == nil, target == entry.object { return true }
+        guard source == entry.object, target == nil else { throw JournalLeaseError.identityChanged }
+        return false
+    }
+
+    /// Only reads.
+    private static func canMove(_ record: UpdateAdmissionRepairRecord, parent: Int32, owner: uid_t) throws -> Bool {
+        let folder = try openFolder(record, parent: parent, owner: owner)
+        defer { if let folder { _ = Darwin.close(folder) } }
+        do { for entry in record.entries { _ = try isMoved(entry, parent: parent, folder: folder) } }
+        catch JournalLeaseError.identityChanged { return false }
+        return true
     }
 
     private static func synchronize(_ fd: Int32) throws { guard fsync(fd) == 0 else { throw JournalLeaseError.system(errno) } }

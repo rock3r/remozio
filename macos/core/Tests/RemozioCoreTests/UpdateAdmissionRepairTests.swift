@@ -189,7 +189,7 @@ final class UpdateAdmissionRepairTests: XCTestCase {
     private func isAvailable(_ f: Fixture) throws -> Bool {
         let directory = try f.directory()
         defer { directory.close() }
-        return try UpdateAdmissionRepair.isAvailable(directory: directory, macID: f.machine.mac) {
+        return try UpdateAdmissionRepair.isAvailable(directory: directory, macID: f.machine.mac, owner: getuid()) {
             try InstallationStorageLease(anchor: f.root.path, relativeDirectory: "machine", owner: getuid(), fileAccess: .readOnlySnapshot)
         }
     }
@@ -210,6 +210,46 @@ final class UpdateAdmissionRepairTests: XCTestCase {
         XCTAssertFalse(try isAvailable(f))
         try provision(f)
         XCTAssertFalse(try isAvailable(f))
+    }
+
+    /// Returns whether the service would offer a repair. It does not offer one when the check fails.
+    private func isOffered(_ f: Fixture) -> Bool { (try? isAvailable(f)) ?? false }
+
+    func testAnInterruptedRepairIsOfferedOnlyWhileItsRecordAndFilesAreUsable() throws {
+        func interrupted(after stage: UpdateAdmissionRepair.Stage) throws -> Fixture {
+            let f = try fixture()
+            try stopAfterIntent(f)
+            try place(f, UpdateAdmissionBarrier.fileName)
+            try place(f, "update-admission-x.lock")
+            XCTAssertThrowsError(try repair(f) { if $0 == stage { throw Fault.interrupted } })
+            try f.machine.reopen()
+            return f
+        }
+        // The files move in the order of their names, so the machine lock is still in its place.
+        let moved = UpdateAdmissionRepair.Stage.moved("update-admission-x.lock")
+        for stage in [.recordRetained, moved, .recovered, .checked] {
+            let f = try interrupted(after: stage)
+            XCTAssertTrue(isOffered(f), "\(stage)")
+            XCTAssertEqual(try repair(f), 2, "\(stage)")
+            try assertOpenForWork(f)
+        }
+        let damages: [(String, (Fixture) throws -> Void)] = [
+            ("record", { try Data("{}".utf8).write(to: URL(fileURLWithPath: self.path($0, UpdateAdmissionRepairRecord.fileName))) }),
+            ("inventory", { try $0.addAccount(Data(repeating: 96, count: 16)) }),
+            ("changed file", { try $0.replace(self.path($0, UpdateAdmissionBarrier.fileName)) }),
+            ("missing file", { try FileManager.default.removeItem(atPath: self.path($0, UpdateAdmissionBarrier.fileName)) }),
+            ("moved file came back", { try self.place($0, "update-admission-x.lock") }),
+            ("folder", { f in
+                let folder = try XCTUnwrap(self.names(f).first { $0.hasPrefix("set-aside-") })
+                XCTAssertEqual(chmod(self.path(f, folder), 0o755), 0)
+            })]
+        for (name, damage) in damages {
+            let f = try interrupted(after: moved)
+            try damage(f)
+            XCTAssertFalse(isOffered(f), name)
+            XCTAssertThrowsError(try repair(f), name)
+            XCTAssertThrowsError(try f.activity().acquireShared(), name)
+        }
     }
 
     func testACommittedRegistrationIsNeverRepaired() throws {

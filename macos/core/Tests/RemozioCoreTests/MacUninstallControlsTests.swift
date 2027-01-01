@@ -136,6 +136,18 @@ final class MacUninstallControlsTests: XCTestCase {
         XCTAssertTrue(busy.canStart)
     }
 
+    /// The repair can succeed while its reply is lost. Then another try finds nothing that needs a repair.
+    @MainActor func testALostReplyOfASuccessfulRepairIsNotReportedAsAFailure() async throws {
+        for (next, expected): ([UninstallDrainStatus], MacRepairControls.State) in [([.inactive], .repaired(0)), ([.repairAvailable, .inactive], .repaired(0)),
+            ([.repairRequired], .failed(.notRepairable)), ([.retry], .failed(.repairBusy))] {
+            let (controls, _) = try await repair(status: [.repairAvailable, .repairAvailable] + next)
+            guard case .failed = controls.state else { return XCTFail("\(controls.state)") }
+            XCTAssertTrue(controls.canStart)
+            await controls.repair()
+            XCTAssertEqual(controls.state, expected, "\(next)")
+        }
+    }
+
     @MainActor func testTheWatchWaitsForAServiceThatIsNotReadyAfterARestart() async throws {
         let (unfinished, seen, reads, _) = await watch([nil, nil, nil, nil, SetupUninstallWire.failure(.unavailable),
             try SetupUninstallWire.status(.retry), try SetupUninstallWire.status(.removalCommitted)])
