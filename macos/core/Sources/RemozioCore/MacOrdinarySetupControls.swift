@@ -106,7 +106,7 @@ public final class MacOrdinarySetupControls {
         case unknown, pending, running, done, failed, incomplete, interrupted
     }
     public enum Notice: Equatable, Sendable {
-        case authorizing, running, stopping, cancelled, authorizationFailed, interrupted, incomplete, retained, unavailable
+        case authorizing, running, stopping, cancelled, authorizationFailed, interrupted, incomplete, busy, retained, unavailable
     }
     public enum StartRequirement: Equatable, Sendable {
         case progressRead, serviceReady, availableProgress, repair, commandPolicyAndFileCustody, commandPolicy, fileCustody, validTargetUIDs, setupFile
@@ -190,7 +190,7 @@ public final class MacOrdinarySetupControls {
         progress.loaded && progress.progress != nil && !completed && observation?.state != .running
     }
     public var isContinuing: Bool {
-        progress.progress != nil || notice == .interrupted || notice == .incomplete
+        progress.progress != nil || notice == .interrupted || notice == .incomplete || notice == .busy
     }
     public var rows: [Row] {
         let durable = [progress.progress?.storagePrepared == true, progress.services?.complete == true,
@@ -272,7 +272,8 @@ public final class MacOrdinarySetupControls {
             if completed { notice = nil }
             else if !progress.loaded { notice = .unavailable; closedByService = progress.closedByService }
             else if observation?.state == .failed || previousNotice == .interrupted { notice = .interrupted }
-            else if observation?.state == .incomplete { notice = .incomplete }
+            // The saved status does not tell why a run stopped, so a reason that this sheet knows stays.
+            else if observation?.state == .incomplete { notice = previousNotice == .busy ? .busy : .incomplete }
             else if previousNotice == .retained { notice = .retained }
             else { notice = nil }
         } catch {
@@ -308,6 +309,7 @@ public final class MacOrdinarySetupControls {
                 runCompleted = true
                 notice = nil
             case .incomplete: notice = unfinished(.incomplete)
+            case .busy: notice = unfinished(.busy)
             case .failed, .revoked, .running: notice = unfinished(.interrupted)
             case .retainedUnsupported: notice = .retained
             }

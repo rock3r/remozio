@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-/// Prepares the first version 1 boundary. Setup does not invoke this operation at startup or enrollment yet.
+/// Prepares the first version 1 boundary. Setup runs it before the first job of the first account.
 enum UpdateAdmissionFirstRegistration {
     enum Stage {
         case file(UpdateAdmissionFileProvisioning.Stage)

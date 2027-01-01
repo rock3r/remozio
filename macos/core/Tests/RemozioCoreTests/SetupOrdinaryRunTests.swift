@@ -37,6 +37,7 @@ final class SetupOrdinaryRunTests: XCTestCase {
         })
         XCTAssertEqual(outcome, .retainedUnsupported)
         XCTAssertEqual(try SetupRunWire.Outcome.decode(outcome.bytes), .retainedUnsupported)
+        XCTAssertEqual(try SetupRunWire.Outcome.decode(SetupRunWire.Outcome.busy.bytes), .busy)
     }
 
     func testOrdinarySetupUsesReconciledOrderAndSkipsCompletedPhases() throws {

@@ -41,6 +41,60 @@ final class ReleaseActivityBarrierTests: XCTestCase {
         XCTAssertThrowsError(try installer.acquireExclusive()) { XCTAssertEqual($0 as? ReleaseActivityError, .busy) }
         XCTAssertThrowsError(try installer.acquireShared()) { XCTAssertEqual($0 as? ReleaseActivityError, .busy) }
     }
+    func testHandoffSuspendsEveryReferenceOfTheNamedAdmissionsAndThenRestoresThem() throws {
+        let fixture = try ReleaseActivityFixture(), setup = try fixture.open(), other = try fixture.open()
+        let admission = try setup.acquireShared(), retained = try admission.retainShared(), second = try setup.acquireShared()
+        let closed = try admission.retainShared()
+        let value = try setup.withExclusiveHandoff(of: [retained, second]) { exclusive in
+            try exclusive.validateExclusive()
+            for token in [admission, retained, second] { XCTAssertThrowsError(try token.validate()) }
+            XCTAssertThrowsError(try other.acquireShared()) { XCTAssertEqual($0 as? ReleaseActivityError, .busy) }
+            closed.close()
+            return 7
+        }
+        XCTAssertEqual(value, 7)
+        for token in [admission, retained, second] { try token.validate() }
+        XCTAssertThrowsError(try closed.validate())
+        try other.acquireShared().close()
+        for token in [admission, retained, second] {
+            XCTAssertThrowsError(try other.acquireExclusive()) { XCTAssertEqual($0 as? ReleaseActivityError, .busy) }
+            token.close()
+        }
+        try other.acquireExclusive().close()
+    }
+    func testHandoffIsBusyWithOtherWorkInThisOrAnotherOwnerAndKeepsTheSharedLock() throws {
+        let fixture = try ReleaseActivityFixture(), setup = try fixture.open(), other = try fixture.open()
+        let mine = try setup.acquireShared()
+        for owner in [setup, other] {
+            let work = try owner.acquireShared()
+            var waits = 0
+            XCTAssertThrowsError(try setup.withExclusiveHandoff(of: [mine], attempts: 3, wait: { waits += 1 }) { _ in XCTFail("Shared work") }) {
+                XCTAssertEqual($0 as? ReleaseActivityHandoffError, .busy)
+            }
+            XCTAssertEqual(waits, 2)
+            try mine.validate(); try work.validate()
+            try setup.withExclusiveHandoff(of: [mine], attempts: 3, wait: { work.close() }) { try $0.validateExclusive() }
+        }
+        try mine.validate()
+    }
+    func testHandoffRestoresTheSharedLockAfterAnErrorAndRefusesTokensThatItCannotExchange() throws {
+        struct Fault: Error {}
+        let fixture = try ReleaseActivityFixture(), setup = try fixture.open(), other = try fixture.open()
+        let mine = try setup.acquireShared()
+        XCTAssertThrowsError(try setup.withExclusiveHandoff(of: [mine]) { _ in throw Fault() }) { XCTAssertTrue($0 is Fault) }
+        try mine.validate()
+        let foreign = try other.acquireShared()
+        for tokens in [[], [foreign], [mine, foreign]] {
+            XCTAssertThrowsError(try setup.withExclusiveHandoff(of: tokens) { _ in XCTFail("Wrong token") }) {
+                XCTAssertEqual($0 as? JournalLeaseError, .invalidated)
+            }
+        }
+        foreign.close(); mine.close()
+        XCTAssertThrowsError(try setup.withExclusiveHandoff(of: [mine]) { _ in XCTFail("Closed token") })
+        let exclusive = try setup.acquireExclusive()
+        defer { exclusive.close() }
+        XCTAssertThrowsError(try setup.withExclusiveHandoff(of: [exclusive]) { _ in XCTFail("Exclusive token") })
+    }
     func testFailedAutomaticAttemptAllowsAnotherRequestWithoutDraining() throws {
         let fixture = try ReleaseActivityFixture(), authority = try fixture.open(), installer = try fixture.open()
         let pending = try authority.acquireShared()

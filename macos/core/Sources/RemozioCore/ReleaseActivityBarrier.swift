@@ -2,6 +2,8 @@ import Darwin
 import Foundation
 
 enum ReleaseActivityError: Error, Equatable { case busy }
+/// Other work kept the shared lock for the whole wait. The caller still has its own shared references.
+enum ReleaseActivityHandoffError: Error, Equatable { case busy }
 
 /// Coordinates Root activity across independent processes. This does not authorize release activation.
 /// Installed callers open the existing machine file. Only fresh storage provisioning creates it.
@@ -15,7 +17,10 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
     private let baseline: Int32
     private var active: Int32 = -1
     private var mode: Mode?
-    private var holders = Set<UUID>()
+    /// Each reference with the admission that it came from. A retained reference keeps the admission of its source.
+    private var holders: [UUID: UUID] = [:]
+    /// The references that wait until an exclusive handoff returns the shared lock to them.
+    private var suspended: [UUID: UUID] = [:]
     private var retired = false
 
     public static func open(machineDirectory: String) throws -> ReleaseActivityBarrier {
@@ -92,30 +97,97 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
             // Exclusive tokens never share their ownership with a second caller, including this process.
             guard holders.isEmpty || (mode == .shared && requested == .shared) else { throw ReleaseActivityError.busy }
             if holders.isEmpty {
-                var opened: Int32 = -1
-                let fd: Int32
-                do { fd = try directory.withDirectory { parent in
-                    let fd = openat(parent, Self.fileName, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-                    guard fd >= 0 else { throw JournalLeaseError.system(errno) }
-                    opened = fd
-                    try Self.inspect(fd, parent: parent, owner: owner, matching: baseline)
-                    let operation = requested == .shared ? LOCK_SH : LOCK_EX
-                    guard flock(fd, operation | LOCK_NB) == 0 else {
-                        if errno == EWOULDBLOCK { throw ReleaseActivityError.busy }
-                        throw JournalLeaseError.system(errno)
-                    }
-                    try Self.inspect(fd, parent: parent, owner: owner, matching: baseline)
-                    if !uninstall { try Self.requireNewWorkOpen(parent, owner: owner, firstUpdateAdmission: firstUpdateAdmission) }
-                    return fd
-                } } catch { if opened >= 0 { _ = Darwin.close(opened) }; throw error }
-                active = fd; mode = requested
+                try activateLocked(requested, uninstall: uninstall, firstUpdateAdmission: firstUpdateAdmission)
             } else if !uninstall {
                 // An existing holder is not a new caller's permission to enter.
                 try directory.withDirectory { try Self.requireNewWorkOpen($0, owner: owner) }
             }
-            let id = UUID(); holders.insert(id)
-            return ReleaseActivityToken(barrier: self, id: id)
+            return issueLocked()
         }
+    }
+
+    private func issueLocked() -> ReleaseActivityToken {
+        let id = UUID(); holders[id] = id
+        return ReleaseActivityToken(barrier: self, id: id)
+    }
+
+    private func activateLocked(_ requested: Mode, uninstall: Bool = false, firstUpdateAdmission: Bool = false) throws {
+        var opened: Int32 = -1
+        let fd: Int32
+        do { fd = try directory.withDirectory { parent in
+            let fd = openat(parent, Self.fileName, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else { throw JournalLeaseError.system(errno) }
+            opened = fd
+            try Self.inspect(fd, parent: parent, owner: owner, matching: baseline)
+            let operation = requested == .shared ? LOCK_SH : LOCK_EX
+            guard flock(fd, operation | LOCK_NB) == 0 else {
+                if errno == EWOULDBLOCK { throw ReleaseActivityError.busy }
+                throw JournalLeaseError.system(errno)
+            }
+            try Self.inspect(fd, parent: parent, owner: owner, matching: baseline)
+            if !uninstall { try Self.requireNewWorkOpen(parent, owner: owner, firstUpdateAdmission: firstUpdateAdmission) }
+            return fd
+        } } catch { if opened >= 0 { _ = Darwin.close(opened) }; throw error }
+        active = fd; mode = requested
+    }
+
+    /// Exchanges the caller's shared lock for the exclusive lock while `body` runs, and then takes the shared lock again.
+    /// `tokens` names every admission that the caller holds. All references from these admissions are not valid during
+    /// `body`, and the same references are valid again after it. Any other reference in this process, and any other
+    /// process, keeps the exclusive lock away. The caller keeps its shared lock then, and waits up to one second.
+    /// The shared lock must go first, because macOS cannot change a lock from shared to exclusive in one step. An
+    /// uninstall can start in that moment. Then the references stay not valid, and the caller must stop.
+    func withExclusiveHandoff<Value>(of tokens: [ReleaseActivityToken], attempts: Int = 20,
+        wait: () -> Void = { usleep(50_000) }, _ body: (ReleaseActivityToken) throws -> Value) throws -> Value {
+        guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
+        var exclusive = try exchangeForExclusive(tokens)
+        for _ in 1..<attempts where exclusive == nil {
+            wait()
+            exclusive = try exchangeForExclusive(tokens)
+        }
+        guard let exclusive else { throw ReleaseActivityHandoffError.busy }
+        let result = Result { try body(exclusive) }
+        let returned = Result { try lock.withLock {
+            releaseLocked(exclusive.id)
+            try returnSharedLocked()
+        } }
+        let value = try result.get()
+        try returned.get()
+        return value
+    }
+
+    private func exchangeForExclusive(_ tokens: [ReleaseActivityToken]) throws -> ReleaseActivityToken? {
+        try lock.withLock {
+            guard !tokens.isEmpty, mode == .shared, tokens.allSatisfy({ $0.belongs(to: self) && holders[$0.id] != nil }) else {
+                throw JournalLeaseError.invalidated
+            }
+            try validateLocked()
+            let admissions = Set(tokens.compactMap { holders[$0.id] })
+            guard holders.values.allSatisfy(admissions.contains) else { return nil }
+            suspended = holders; holders = [:]
+            _ = Darwin.close(active); active = -1; mode = nil
+            do {
+                try activateLocked(.exclusive)
+                return issueLocked()
+            } catch {
+                try returnSharedLocked()
+                guard error as? ReleaseActivityError == .busy else { throw error }
+                return nil
+            }
+        }
+    }
+
+    private func returnSharedLocked() throws {
+        let returning = suspended
+        suspended = [:]
+        // A reference that closed during the handoff does not come back.
+        guard !returning.isEmpty else { return }
+        do {
+            try validateLocked()
+            guard holders.isEmpty else { throw JournalLeaseError.invalidated }
+            try activateLocked(.shared)
+        } catch ReleaseActivityError.busy { throw JournalLeaseError.invalidated }
+        holders = returning
     }
 
     private static func requireNewWorkOpen(_ parent: Int32, owner: uid_t, firstUpdateAdmission: Bool = false) throws {
@@ -129,9 +201,9 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
     fileprivate func retainShared(_ id: UUID) throws -> ReleaseActivityToken {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
         return try lock.withLock {
-            guard holders.contains(id), mode == .shared else { throw JournalLeaseError.invalidated }
+            guard let admission = holders[id], mode == .shared else { throw JournalLeaseError.invalidated }
             try validateLocked()
-            let next = UUID(); holders.insert(next)
+            let next = UUID(); holders[next] = admission
             return ReleaseActivityToken(barrier: self, id: next)
         }
     }
@@ -140,7 +212,7 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
     fileprivate func withSharedDescriptorForSpawn<Value>(_ id: UUID, _ body: (Int32) throws -> Value) throws -> Value {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
         let copied = try lock.withLock {
-            guard holders.contains(id), mode == .shared, active >= 0 else { throw JournalLeaseError.invalidated }
+            guard holders[id] != nil, mode == .shared, active >= 0 else { throw JournalLeaseError.invalidated }
             try validateLocked()
             let descriptor = fcntl(active, F_DUPFD_CLOEXEC, 32)
             guard descriptor >= 0 else { throw JournalLeaseError.system(errno) }; return descriptor
@@ -153,7 +225,7 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
     fileprivate func withIndependentSharedDescriptor<Value>(_ id: UUID, _ body: (Int32) throws -> Value) throws -> Value {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
         let borrowed = try lock.withLock {
-            guard holders.contains(id), mode == .shared, active >= 0 else { throw JournalLeaseError.invalidated }
+            guard holders[id] != nil, mode == .shared, active >= 0 else { throw JournalLeaseError.invalidated }
             try validateLocked()
             var opened: Int32 = -1
             do {
@@ -180,14 +252,14 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
     fileprivate func validate(_ id: UUID) throws {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
         try lock.withLock {
-            guard holders.contains(id) else { throw JournalLeaseError.invalidated }
+            guard holders[id] != nil else { throw JournalLeaseError.invalidated }
             try validateLocked()
         }
     }
     fileprivate func validateExclusive(_ id: UUID) throws {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
         try lock.withLock {
-            guard holders.contains(id) else { throw JournalLeaseError.invalidated }
+            guard holders[id] != nil else { throw JournalLeaseError.invalidated }
             try validateLocked()
             guard mode == .exclusive else { throw ReleaseActivityError.busy }
         }
@@ -201,7 +273,7 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
     private func validate(_ id: UUID, in target: ReleaseDestinationLease, expectedMode: Mode) throws {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
         try lock.withLock {
-            guard holders.contains(id), mode == expectedMode else { throw JournalLeaseError.invalidated }
+            guard holders[id] != nil, mode == expectedMode else { throw JournalLeaseError.invalidated }
             try validateLocked()
             _ = try checkedIdentityLocked(in: target)
         }
@@ -228,19 +300,21 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
         try validate(id, in: target, expectedMode: .exclusive)
         let loan = UUID()
         try lock.withLock {
-            guard holders.contains(id), mode == .exclusive else { throw JournalLeaseError.invalidated }
-            holders.insert(loan)
+            guard holders[id] != nil, mode == .exclusive else { throw JournalLeaseError.invalidated }
+            holders[loan] = loan
         }
         defer { release(loan) }
         return try body()
     }
     fileprivate func release(_ id: UUID) {
         guard getpid() == processID else { return }
-        lock.withLock {
-            guard holders.remove(id) != nil, holders.isEmpty else { return }
-            // Never LOCK_UN: a fork or dup shares the same open file description.
-            _ = Darwin.close(active); active = -1; mode = nil
-        }
+        lock.withLock { releaseLocked(id) }
+    }
+    private func releaseLocked(_ id: UUID) {
+        suspended[id] = nil
+        guard holders.removeValue(forKey: id) != nil, holders.isEmpty else { return }
+        // Never LOCK_UN: a fork or dup shares the same open file description.
+        _ = Darwin.close(active); active = -1; mode = nil
     }
     private func validateLocked() throws {
         guard !retired else { throw JournalLeaseError.invalidated }
@@ -277,8 +351,9 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
 /// One independently releasable activity reference. Closing a token twice cannot release another owner.
 final class ReleaseActivityToken: Sendable {
     private let barrier: ReleaseActivityBarrier
-    private let id: UUID
+    fileprivate let id: UUID
     fileprivate init(barrier: ReleaseActivityBarrier, id: UUID) { self.barrier = barrier; self.id = id }
+    fileprivate func belongs(to expected: ReleaseActivityBarrier) -> Bool { barrier === expected }
     func validate() throws { try barrier.validate(id) }
     func withSharedDescriptorForSpawn<Value>(_ body: (Int32) throws -> Value) throws -> Value {
         try barrier.withSharedDescriptorForSpawn(id, body)

@@ -57,8 +57,15 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
                           requireFenceAbsent: @escaping () throws -> Void = { throw UpdateAdmissionBarrierError.busy },
                           repair: Repair? = nil, admissionReopened: @escaping @Sendable () -> Void = {})
         throws -> SetupUninstallServiceOwner {
+        try openOwned(opening: { coordinator }, requireFenceAbsent: requireFenceAbsent, repair: repair, admissionReopened: admissionReopened)
+    }
+
+    static func openOwned(opening openCoordinator: @escaping () throws -> UninstallDrainCoordinator,
+                          requireFenceAbsent: @escaping () throws -> Void = { throw UpdateAdmissionBarrierError.busy },
+                          repair: Repair? = nil, admissionReopened: @escaping @Sendable () -> Void = {})
+        throws -> SetupUninstallServiceOwner {
         try RuntimeMaintenanceOwnedControl.require()
-        return .init(openCoordinator: { coordinator }, requireFenceAbsent: requireFenceAbsent,
+        return .init(openCoordinator: openCoordinator, requireFenceAbsent: requireFenceAbsent,
             verifyHost: { _ in }, repair: repair, admissionReopened: admissionReopened)
     }
 
@@ -89,6 +96,15 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
             } catch {
                 // Normal admission checks the same path and fails closed. Status reports the checked read failure.
             }
+        }
+    }
+
+    /// Setup saves a registration for an installation that had none. Status answers `retry` during `register`, because the
+    /// half-written files look like damage. A coordinator from before expects no registration, so the next use opens a new one.
+    func duringFirstRegistration(_ register: () throws -> Void) rethrows {
+        try lock.withLock {
+            defer { if session == nil, worker == nil { coordinator = nil } }
+            try register()
         }
     }
 

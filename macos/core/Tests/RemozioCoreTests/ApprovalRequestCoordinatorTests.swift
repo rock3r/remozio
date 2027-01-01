@@ -160,6 +160,25 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
         XCTAssertEqual(try uninstall.poll(), .activityQuiesced)
     }
 
+    func testAnOpenRequestAndItsRunningCommandKeepTheSetupOfAnotherAccountBusy() throws {
+        let fixture = try Fixture(), (db, writer) = try setup(fixture), f = try UpdateAdmissionActivationFixture()
+        defer { try? db.close() }
+        let setupOwner = try f.owner()
+        defer { try? setupOwner.close() }
+        try f.prepareSecondAccount()
+        try f.activate(setupOwner, uid: f.second.uid)
+        let requests = try owner(db, writer)
+        try requests.attachReleaseActivityBarrier(f.bound.activity())
+        let pending = try requests.admitFixture(draft(), now: now(), receiptTimeMs: nil)
+        XCTAssertEqual(try f.run(setupOwner), .busy)
+        let command = try XCTUnwrap(requests.retainCommandActivity(requestID: pending.requestID))
+        _ = try requests.expirePending(now: now(200), receiptTimeMs: nil)
+        XCTAssertEqual(try f.run(setupOwner), .busy)
+        command.close()
+        XCTAssertEqual(try f.run(setupOwner), .completed)
+        XCTAssertEqual(try f.registration()?.accounts.count, 2)
+    }
+
     private func change(_ requests: ApprovalRequestCoordinator, _ list: AllowedTargetUserFixture, from shown: Set<UInt32>,
                         to new: Set<UInt32>, authorize: () throws -> Void = {}) throws -> AllowedTargetUsers {
         try requests.changeAllowedTargetUsers(.init(shown: shown, new: new), store: list.store, now: now(120), receiptTimeMs: 1200,

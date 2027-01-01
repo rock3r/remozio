@@ -170,6 +170,7 @@
 "Start setup…" = "Start setup…";
 "Stopping after the current operation settles." = "Stopping after the current operation settles.";
 "This setup started with a setup file. To continue, open the same file with Import setup file… in the “…” menu of the main window." = "This setup started with a setup file. To continue, open the same file with Import setup file… in the “…” menu of the main window.";
+"Setup cannot start the services while Remozio is in use. Finish open requests and commands on this Mac, then continue." = "Setup cannot start the services while Remozio is in use. Finish open requests and commands on this Mac, then continue.";
 "Setup did not finish. Continue resumes from saved progress." = "Setup did not finish. Continue resumes from saved progress.";
 "Waiting for administrator approval." = "Waiting for administrator approval.";
 "macOS did not grant administrator approval." = "macOS did not grant administrator approval.";
