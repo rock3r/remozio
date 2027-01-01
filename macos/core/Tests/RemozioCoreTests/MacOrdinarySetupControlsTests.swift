@@ -287,6 +287,22 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         XCTAssertEqual(events.filter { $0 == "protected" }.count, 1)
     }
 
+    /// An update changes the setup service, so the sheet says to wait. It does not ask for a repair or a refresh.
+    func testARunningUpdateIsNotReportedAsAProblem() async {
+        for driver in [Driver(progressFailure: AdministrativeSetupChannelError.updating),
+                       Driver(phaseFailure: AdministrativeSetupChannelError.updating)] {
+            let model = controls(driver)
+            await model.refresh()
+            XCTAssertEqual(model.notice, .updating)
+            XCTAssertFalse(model.canStart)
+            XCTAssertEqual(model.missingStartRequirement(policyAccepted: true, custodyAccepted: true, requestIsValid: true,
+                needsRepair: true), .updateEnd)
+            await model.refresh()
+            XCTAssertNil(model.notice)
+            XCTAssertTrue(model.canStart)
+        }
+    }
+
     /// A busy Mac can need a minute for the first read. The sheet must say so and must not hold the user.
     func testASlowReadSaysThatItReadsAndTheSheetCanClose() async {
         let driver = Driver(holdsProgress: true), model = controls(driver)

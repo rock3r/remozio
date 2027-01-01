@@ -82,9 +82,20 @@ While the file exists, also when Remozio cannot read it:
 - The machine store refuses every write. Reading works.
 - An uninstall, a first registration, an added account and a repair do not start.
 - The Authority refuses new requests, also after a restart. Requests and commands that are already open can end.
+- The setup service changes nothing and tells the app that an update runs. It looks for the file before it reads its
+  configuration, before each piece of work and once a second. It stays loaded, because root cannot load it again after an unload.
+  When the file is gone, its process ends and macOS starts the service of the installed app.
 
 Transport and the push gateway do not read this file, because they do not run as root. An update must control them with their configuration files.
 A damaged file also blocks an uninstall and a repair. The code that creates the file must come with a way to recover from that.
+
+A release declares in its manifest that its Authority and its setup service can read this file. An update must not install a release without this declaration.
+
+The update exchanges the whole app, so its code must run from outside the app. Root copies `RemozioSetup` from the installed app to
+`/Library/Application Support/RemozioUpdate`, a folder that only root can open. The copy gets its final name only after a check of its signature.
+The signature must be the one of the installed setup service. The check runs again before each use.
+Nothing in production makes this copy yet. Its launchd job does not exist yet, and an uninstall does not know this folder yet.
+Both must exist before something in production makes the copy.
 
 An update does not start while an uninstall or a first registration is open. The last step of an uninstall deletes the whole folder, with this file.
 

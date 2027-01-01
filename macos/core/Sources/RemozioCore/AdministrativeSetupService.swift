@@ -75,6 +75,14 @@ public struct AdministrativeSetupConfiguration: Sendable, CustomStringConvertibl
     }
     private static var limits: CBORLimits { get throws { try .init(maxBytes: 16384, maxDepth: 2, maxItems: 32) } }
 
+    /// Accepts only the setup executable of the installed release.
+    func setupCodeRequirement() throws -> String {
+        let component = codePolicy.entries.first { $0.role == .setupController }!
+        return try XPCPeerPolicy(teamID: component.teamID, componentIdentifier: component.identifier,
+            approvedCodeDirectoryHashes: [component.codeDirectoryHash], expectedUserID: 0).requirement
+            + " and info[\"RemozioSecurityGeneration\"] = \"\(component.installedGeneration)\""
+    }
+
     func validate(release: SignedReleaseEvidence) throws {
         guard try InstallationInventory.digest(release) == releaseDigest else { throw AdministrativeSetupServiceError.wrongRelease }
         try ReleaseGenerationPreflight.validate(release, against: codePolicy)
@@ -395,10 +403,7 @@ public final class AdministrativeSetupService: @unchecked Sendable {
         guard configurationPath == AdministrativeSetupConfiguration.startupPath else { throw AdministrativeSetupServiceError.invalidConfiguration }
         let configuration = try AdministrativeSetupConfiguration.load(path: configurationPath)
         let app = configuration.codePolicy.entries.first { $0.role == .app }!
-        let component = configuration.codePolicy.entries.first { $0.role == .setupController }!
-        let requirement = try XPCPeerPolicy(teamID: component.teamID, componentIdentifier: component.identifier,
-            approvedCodeDirectoryHashes: [component.codeDirectoryHash], expectedUserID: 0).requirement
-            + " and info[\"RemozioSecurityGeneration\"] = \"\(component.installedGeneration)\""
+        let requirement = try configuration.setupCodeRequirement()
         try DynamicCodeValidation.validateSelf(requirement: requirement)
         let path = try DynamicCodeValidation.selfPath(), suffix = "/" + AdministrativeSetupConfiguration.executablePath
         guard path.hasSuffix(suffix) else { throw AdministrativeSetupServiceError.wrongExecutable }
@@ -451,8 +456,16 @@ public final class AdministrativeSetupService: @unchecked Sendable {
         try lock.withLock {
             guard lifecycle == nil else { throw AdministrativeSetupError.unavailable }
             let host = self.host, listener = self.listener, signal = self.signal, uninstall = uninstallOwner
+            let machineDirectory = host.configuration.machineDirectory
             let lifecycle = try AdministrativeSetupLifecycle.native(routing: routing,
-                validateStartup: { try host.shutdown.validateRecoveryCustody() },
+                validateStartup: {
+                    try host.shutdown.validateRecoveryCustody()
+                    // The service ends when an update starts. launchd starts it again, and then it waits in
+                    // `AdministrativeSetupUpdateHold` and tells the app.
+                    guard try !AdministrativeSetupUpdateHold.isUpdating(machineDirectory: machineDirectory) else {
+                        throw UpdateAdmissionBarrierError.busy
+                    }
+                },
                 validateHost: { try await host.executor.run { _ in try host.checkHost() } },
                 prepare: { try await host.prepare(checkedHost: $0, signal: { signal.notify() }) },
                 closeWithoutRuntime: { try await host.shutdown.close() },

@@ -77,6 +77,33 @@ final class MachineUpdateRecordTests: XCTestCase {
         }
     }
 
+    func testAReleaseMustDeclareThatItReadsTheRecord() throws {
+        let hash = Data(repeating: 7, count: 20), roles = [AuthorityCodeRole.authority, .setupController]
+        func validate(versions: Set<UInt64>, in declaring: [AuthorityCodeRole]) throws {
+            let components = try roles.map { role in
+                try ReleaseComponent(role: role, identifier: "dev.remozio.component.\(role.rawValue)", generation: 1,
+                    relativePath: "Contents/MacOS/Component\(role.rawValue)", codeDirectoryHash: hash, build: "1", teamID: "ABCDEFGHIJ",
+                    formats: declaring.contains(role)
+                        ? [.init(name: MachineUpdateRecord.formatName, readers: versions, writers: versions)] : [])
+            }
+            let app = try ReleaseComponent(role: .app, identifier: "dev.remozio.app", generation: 1, relativePath: "Contents/MacOS/Remozio",
+                codeDirectoryHash: nil, build: "1", teamID: "ABCDEFGHIJ", formats: [])
+            let all = [app] + components
+            let evidence = try SignedReleaseEvidence(manifest: .init(release: "1", build: "1", components: all),
+                codeDirectoryHashes: Dictionary(uniqueKeysWithValues: all.map { ($0.role, hash) }))
+            let policy = try AuthorityCodePolicy(entries: all.map {
+                try AuthorityCodeEntry(role: $0.role, teamID: "ABCDEFGHIJ", identifier: $0.identifier, installedGeneration: 1, minimumGeneration: 1,
+                    codeDirectoryHash: hash, active: true)
+            })
+            try MachineUpdateRecord.validateReaders(evidence, policy: policy)
+        }
+        try validate(versions: [MachineUpdateRecord.version], in: roles)
+        for role in roles {
+            XCTAssertThrowsError(try validate(versions: [MachineUpdateRecord.version], in: roles.filter { $0 != role }), "\(role)")
+        }
+        XCTAssertThrowsError(try validate(versions: [MachineUpdateRecord.version + 1], in: roles))
+    }
+
     func testTheServiceListIsSetOnceAndKept() throws {
         let closing = try Self.record(in: .closing)
         XCTAssertNil(closing.services)

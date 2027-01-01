@@ -26,6 +26,7 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
     private let recoveryAllowed: () -> Bool
     private let onRecoveryHandshake: () -> Void
     private let uninstall: (any SetupUninstallLane)?
+    private let updating: Bool
     private var recoveryEndpoint: (any SetupRecoveryEndpoint)?
     private let status: (XPCPeerCredentials) -> SetupRetainedInvocationStatus
     private let statusV3: ((XPCPeerCredentials) -> SetupRetainedStatusProjection)?
@@ -55,7 +56,7 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
          openRecovery: ((_ close: @escaping @Sendable () -> Void) throws -> any SetupRecoveryEndpoint)? = nil,
          checkRecoveryOpening: @escaping () throws -> Void = {}, recoveryAllowed: @escaping () -> Bool = { false },
          onRecoveryHandshake: @escaping () -> Void = {},
-         uninstall: (any SetupUninstallLane)? = nil,
+         uninstall: (any SetupUninstallLane)? = nil, updating: Bool = false,
          helloRefused: @escaping (SetupProgressDiagnostics.HelloRefusal, (any Error)?) -> Void = SetupProgressDiagnostics.helloRefused,
          invalidate: @escaping () -> Void) {
         self.helloRefused = helloRefused
@@ -63,7 +64,7 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
         self.phaseStatus = phaseStatus; self.serviceStatus = serviceStatus
         self.openRecovery = openRecovery; self.checkRecoveryOpening = checkRecoveryOpening
         self.recoveryAllowed = recoveryAllowed; self.onRecoveryHandshake = onRecoveryHandshake
-        self.uninstall = uninstall
+        self.uninstall = uninstall; self.updating = updating
         self.check = check; self.touch = touch; self.now = now; self.normalAllowed = normalAllowed; self.invalidate = invalidate
     }
     /// Runs the owner check when none ran on this connection or the last one is older than `checkInterval`.
@@ -303,13 +304,16 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
 
     /// A supported hello on an undecided connection is the only path that builds the mutation endpoint.
     /// Each refusal that closes the connection reports the check that failed.
-    private func hello(_ forward: (any SetupNormalEndpoint) -> Void, refuse: () -> Void) {
+    private func hello(_ forward: (any SetupNormalEndpoint) -> Void, answer: (UInt64) -> Void) {
+        func refuse() { answer(0) }
         func refuseAndClose(_ refusal: SetupProgressDiagnostics.HelloRefusal, _ error: (any Error)? = nil) {
             helloRefused(refusal, error)
             close(); refuse()
         }
         // Prove the peer on the exported call stack before the owner is touched. The endpoint checks again per call.
         do { _ = try verify() } catch { refuseAndClose(.peerVerification, error); return }
+        // The client closes the connection after this answer. Otherwise the slot has its usual time limit.
+        if updating { answer(AdministrativeSetupInterface.updatingAnswer); return }
         let state = lock.withLock { current }
         if state == .recoveryOnly || state == .openingRecovery || state == .uninstallOnly { refuse(); return }
         guard normalAllowed() else { refuseAndClose(.normalNotAllowed); return }
@@ -352,7 +356,7 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
         hello({ endpoint in
             guard let target = endpoint as? any SetupRunAdmissionXPCProtocol else { reply(0); return }
             target.setupRunHello(reply: reply)
-        }, refuse: { reply(0) })
+        }, answer: reply)
     }
     func offerSetupRun(_ request: Data, reply: @escaping @Sendable (Bool) -> Void) {
         normal({ endpoint in
@@ -383,7 +387,7 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
         hello({ endpoint in
             guard let activation = endpoint as? any RetainedActivationSetupXPCProtocol else { reply(0); return }
             activation.retainedActivationHello(reply: reply)
-        }, refuse: { reply(0) })
+        }, answer: reply)
     }
     func retainedActivationProgress(reply: @escaping @Sendable (Data?) -> Void) {
         normal({ endpoint in
@@ -399,13 +403,13 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
     }
 
     func portableImportRecoveryHello(reply: @escaping @Sendable (UInt64) -> Void) {
-        hello({ $0.portableImportRecoveryHello(reply: reply) }, refuse: { reply(0) })
+        hello({ $0.portableImportRecoveryHello(reply: reply) }, answer: reply)
     }
     func portableImportRecovery(reply: @escaping @Sendable (Data?) -> Void) {
         normal({ $0.portableImportRecovery(reply: reply) }, refuse: { reply(nil) })
     }
     func portableImportHello(reply: @escaping @Sendable (UInt64) -> Void) {
-        hello({ $0.portableImportHello(reply: reply) }, refuse: { reply(0) })
+        hello({ $0.portableImportHello(reply: reply) }, answer: reply)
     }
     func portableImportProgress(reply: @escaping @Sendable (Data?) -> Void) {
         normal({ $0.portableImportProgress(reply: reply) }, refuse: { reply(nil) })
@@ -414,7 +418,7 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
         normal({ $0.performPortableImport(request, authorization: authorization, reply: reply) }, refuse: { reply(nil) })
     }
     func activationHello(reply: @escaping @Sendable (UInt64) -> Void) {
-        hello({ $0.activationHello(reply: reply) }, refuse: { reply(0) })
+        hello({ $0.activationHello(reply: reply) }, answer: reply)
     }
     func activationProgress(reply: @escaping @Sendable (Data?) -> Void) {
         normal({ $0.activationProgress(reply: reply) }, refuse: { reply(nil) })
@@ -423,7 +427,7 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
         normal({ $0.activateRuntime(expected, authorization: authorization, reply: reply) }, refuse: { reply(nil) })
     }
     func runtimeHello(reply: @escaping @Sendable (UInt64) -> Void) {
-        hello({ $0.runtimeHello(reply: reply) }, refuse: { reply(0) })
+        hello({ $0.runtimeHello(reply: reply) }, answer: reply)
     }
     func runtimeProgress(reply: @escaping @Sendable (Data?) -> Void) {
         normal({ $0.runtimeProgress(reply: reply) }, refuse: { reply(nil) })
@@ -433,10 +437,10 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
             refuse: { reply(nil) })
     }
     func hello(reply: @escaping @Sendable (UInt64) -> Void) {
-        hello({ $0.hello(reply: reply) }, refuse: { reply(0) })
+        hello({ $0.hello(reply: reply) }, answer: reply)
     }
     func serviceAccountsHello(reply: @escaping @Sendable (UInt64) -> Void) {
-        hello({ $0.serviceAccountsHello(reply: reply) }, refuse: { reply(0) })
+        hello({ $0.serviceAccountsHello(reply: reply) }, answer: reply)
     }
     func serviceAccountsProgress(reply: @escaping @Sendable (Data?) -> Void) {
         normal({ $0.serviceAccountsProgress(reply: reply) }, refuse: { reply(nil) })
@@ -445,7 +449,7 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
         normal({ $0.prepareServiceAccounts(expected, authorization: authorization, reply: reply) }, refuse: { reply(nil) })
     }
     func enrollmentHello(reply: @escaping @Sendable (UInt64) -> Void) {
-        hello({ $0.enrollmentHello(reply: reply) }, refuse: { reply(0) })
+        hello({ $0.enrollmentHello(reply: reply) }, answer: reply)
     }
     func accountEnrollmentProgress(reply: @escaping @Sendable (Data?) -> Void) {
         normal({ $0.accountEnrollmentProgress(reply: reply) }, refuse: { reply(nil) })

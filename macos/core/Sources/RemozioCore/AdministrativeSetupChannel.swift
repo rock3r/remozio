@@ -4,6 +4,8 @@ import Security
 
 public enum AdministrativeSetupChannelError: Error, Equatable {
     case invalidConfiguration, wrongAccount, closed, busy, unsupportedVersion, invalidMessage, timedOut
+    /// The setup service waits for the end of an update.
+    case updating
 }
 enum SetupRetainedActivationClientCall: Sendable {
     case hello, progress, perform(SetupRetainedActivationContract.Request, Data)
@@ -202,7 +204,9 @@ public actor AdministrativeSetupChannel {
             let expected = setupRun ? SetupRunWire.version : retainedActivation ? SetupRetainedActivationContract.version : activation ? AdministrativeSetupInterface.activationVersion : runtime ? AdministrativeSetupInterface.runtimeVersion : serviceAccounts ? AdministrativeSetupInterface.serviceAccountsVersion :
                 (accountID == nil ? AdministrativeSetupInterface.enrollmentVersion : AdministrativeSetupInterface.storageVersion)
             let call: SetupClientCall = setupRun ? .setupRun(.hello) : retainedActivation ? .retainedActivation(.hello) : activation ? .activationHello : runtime ? .runtimeHello : serviceAccounts ? .serviceAccountsHello : (accountID == nil ? .enrollmentHello : .hello)
-            guard case .version(let version) = try await perform(call), version == expected else {
+            let answer = try await perform(call)
+            if case .version(AdministrativeSetupInterface.updatingAnswer) = answer { throw AdministrativeSetupChannelError.updating }
+            guard case .version(let version) = answer, version == expected else {
                 throw AdministrativeSetupChannelError.unsupportedVersion
             }
             state = .open

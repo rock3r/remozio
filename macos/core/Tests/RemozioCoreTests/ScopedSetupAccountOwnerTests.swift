@@ -74,6 +74,18 @@ final class ScopedSetupAccountOwnerTests: XCTestCase {
         guard getuid() != 0, geteuid() != 0 else { throw XCTSkip("Same-owner protected storage") }
         let f = try Fixture(); defer { f.close() }; try body(f)
     }
+    func testAnUpdateRecordStopsNewSetupWorkAndANewOwner() throws {
+        try fixture { f in
+            let files = try ReleaseActivityFixture(), record = files.directory.appendingPathComponent(MachineUpdateRecord.fileName)
+            let owner = try f.owner(activity: files.open()); defer { try? owner.close() }
+            try owner.acquireReleaseActivity()?.close()
+            try Data("damaged".utf8).write(to: record)
+            XCTAssertThrowsError(try owner.acquireReleaseActivity()) { XCTAssertEqual($0 as? UpdateAdmissionBarrierError, .busy) }
+            XCTAssertThrowsError(try f.owner(activity: files.open())) { XCTAssertEqual($0 as? UpdateAdmissionBarrierError, .busy) }
+            try FileManager.default.removeItem(at: record)
+            try owner.acquireReleaseActivity()?.close()
+        }
+    }
     private func runBinding(_ owner: SetupAccountOwner) throws -> SetupRunAdmission.Binding {
         let peer = XPCPeerCredentials(processID: getpid(), userID: getuid(), auditSessionID: 1)
         let request = try SetupRunWire.Request(targetUID: peer.userID,

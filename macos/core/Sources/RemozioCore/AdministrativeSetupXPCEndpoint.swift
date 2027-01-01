@@ -15,6 +15,8 @@ public enum AdministrativeSetupInterface {
     public static let retainedRuntimeVersion: UInt64 = 12
     public static let orphanRecoveryVersion: UInt64 = SetupOrphanRecoveryWire.ipcVersion
     public static let retainedActivationVersion: UInt64 = 14
+    /// Not a version. A hello gets this answer while an update runs.
+    static let updatingAnswer = UInt64(UInt32.max)
     public static let supportedVersions: Set<UInt64> = [storageVersion, enrollmentVersion, serviceAccountsVersion, runtimeVersion, activationVersion, portableImportVersion, portableImportRecoveryVersion, orphanRecoveryVersion, retainedActivationVersion]
 }
 

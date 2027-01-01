@@ -46,6 +46,14 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
     }
 
     func acquireShared() throws -> ReleaseActivityToken { try acquire(.shared) }
+    /// For new work of Setup. The record is checked after the lock is taken: an update writes its record first and then
+    /// waits for this lock, so it sees all work that passed the check.
+    func acquireSetupWork() throws -> ReleaseActivityToken {
+        let token = try acquireShared()
+        do { try directory.withDirectory { try MachineUpdateRecord.requireAbsent(parent: $0) } }
+        catch { token.close(); throw error }
+        return token
+    }
     // Only the verified Setup service uses this short read-only hold before it opens the recovery lane.
     func acquireSetupStartupInspection() throws -> ReleaseActivityToken { try acquire(.shared, uninstall: true) }
     // Only an uninstall-specific drain can take this exclusion with a retained uninstall record.
