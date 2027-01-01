@@ -56,6 +56,7 @@ final class UninstallDrainCoordinator {
     private let requireRemovalPermission: () throws -> Void
     private let verifyInstalledScope: (UninstallDrainRecord) throws -> Void
     private let releaseReuse: PackageBootstrap.SignedReleaseReuse?
+    private let verifyUpdateFiles: () throws -> Void
 
     private enum Admission {
         case registered(UpdateActivationAdmission, UpdateAdmissionLockIdentity)
@@ -75,7 +76,8 @@ final class UninstallDrainCoordinator {
                  admission: Admission, requireRemovalPermission: @escaping () throws -> Void,
                  verifyInstalledScope: @escaping (UninstallDrainRecord) throws -> Void,
                  capture: @escaping (PackageBootstrap.SignedReleaseReuse?) throws -> UninstallPreview,
-                 releaseReuse: PackageBootstrap.SignedReleaseReuse? = nil) {
+                 releaseReuse: PackageBootstrap.SignedReleaseReuse? = nil, verifyUpdateFiles: @escaping () throws -> Void = {}) {
+        self.verifyUpdateFiles = verifyUpdateFiles
         self.journal = journal; self.placement = placement
         self.admission = admission; self.requireRemovalPermission = requireRemovalPermission
         self.verifyInstalledScope = verifyInstalledScope; self.capturePreview = capture
@@ -139,7 +141,7 @@ final class UninstallDrainCoordinator {
                         == current.canonicalBytes else { throw UninstallDrainError.wrongInstallation }
                 try verifyBoundary()
                 return preview
-            }, releaseReuse: releaseReuse)
+            }, releaseReuse: releaseReuse, verifyUpdateFiles: { _ = try MachineUpdateJobFiles.withNative { try $0.inspect() } })
     }
 
     private static func readRegistration(placement: ReleaseDestinationLease, macID: Data, installationID: Data,
@@ -249,6 +251,7 @@ final class UninstallDrainCoordinator {
     // Ordinary-owner tests can drive consent checks but cannot mint a native caller or use the installed store.
     static func openOwned(anchor: String, relativeDirectory: String, expected: UpdateAdmissionLockIdentity,
                           requireRemovalPermission: @escaping () throws -> Void = {},
+                          verifyUpdateFiles: @escaping () throws -> Void = {},
                           releaseReuse: PackageBootstrap.SignedReleaseReuse? = nil,
                           captureWithReuse: ((PackageBootstrap.SignedReleaseReuse?) throws -> UninstallPreview)? = nil,
                           capture: @escaping () throws -> UninstallPreview) throws -> Self {
@@ -263,7 +266,8 @@ final class UninstallDrainCoordinator {
             admission: .registered(admission, expected), requireRemovalPermission: requireRemovalPermission,
             verifyInstalledScope: { record in
                 guard record.boundary == .registered(expected) else { throw UninstallDrainError.wrongInstallation }
-            }, capture: captureWithReuse ?? { _ in try capture() }, releaseReuse: releaseReuse)
+            }, capture: captureWithReuse ?? { _ in try capture() }, releaseReuse: releaseReuse,
+            verifyUpdateFiles: verifyUpdateFiles)
     }
 
     static func openLegacyOwned(anchor: String, relativeDirectory: String, macID: Data, installationID: Data,
@@ -317,6 +321,8 @@ final class UninstallDrainCoordinator {
         guard try removalJournal.plan() == nil else { throw UninstallDrainError.invalidRecord }
         // Refuse before the person has to authorize the uninstall. The journal checks again before it publishes.
         try placement.withDirectory { try MachineUpdateRecord.requireAbsent(parent: $0) }
+        // After the commit an uninstall cannot go back, so it must be able to remove what an update left.
+        try verifyUpdateFiles()
         if case .legacy(let legacy) = admission { try legacy.validate() }
         willStage(.fullDiskAccess)
         try requireRemovalPermission()

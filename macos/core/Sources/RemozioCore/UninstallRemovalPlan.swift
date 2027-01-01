@@ -5,6 +5,8 @@ import RemozioProtocol
 /// The removal commitment preserves the reviewed scope after its contents begin to change.
 struct UninstallRemovalPlan: Equatable, Sendable {
     enum Effect: Equatable, Sendable {
+        /// Removes what an in-place update can leave outside the protected folder.
+        case removeUpdateOwner
         case stopJob(UninstallPreview.Job)
         case retireDomain(UninstallPreview.DedicatedAccount)
         case verifyServiceProcesses
@@ -17,7 +19,7 @@ struct UninstallRemovalPlan: Equatable, Sendable {
     }
 
     // Bump this when changing how a preview becomes the ordered removal effects.
-    static let effectsVersion: UInt64 = 2
+    static let effectsVersion: UInt64 = 3
     static let maximumEffects = 2_048
     static let maximumPreviewBytes = 256 * 1024
     static let maximumBytes = maximumPreviewBytes + 1_024
@@ -51,7 +53,10 @@ struct UninstallRemovalPlan: Equatable, Sendable {
                   }
               }) else { throw UninstallDrainError.invalidRecord }
 
-        var effects: [Effect] = jobs.map(Effect.stopJob)
+        // First, so that a problem here stops the uninstall before an account changes. The effect also removes the job
+        // file, so a restart cannot load the job again after this effect is complete.
+        var effects: [Effect] = [.removeUpdateOwner]
+        effects += jobs.map(Effect.stopJob)
         effects += accounts.map(Effect.retireDomain)
         effects.append(.verifyServiceProcesses)
         effects += accounts.map(Effect.deleteUser)

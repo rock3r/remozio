@@ -199,10 +199,17 @@ enum UninstallPackageRecovery {
         guard plan.preview.protectedRootPath == support + "/Remozio", plan.preview.bundlePath == MachineBootstrap.bundlePath,
               plan.preview.applicationEntryPath == "/Applications/Remozio.app" else { throw UninstallDrainError.wrongInstallation }
         try parent.withSharedDirectory { fd in
-            guard try UninstallRecoveryFiles.named(fd, "Remozio") == nil else { throw JournalLeaseError.identityChanged }
+            try requireFoldersAbsent(fd)
         }
         try PackageBootstrap.withApplicationDirectory(parent: "/Applications", owner: 0) { fd in
             guard try UninstallRecoveryFiles.named(fd, "Remozio.app") == nil else { throw PackageBootstrapError.shortcutConflict }
+        }
+    }
+
+    /// The protected folder and the folder of the update code. Both are gone before the recovery evidence is deleted.
+    static func requireFoldersAbsent(_ parent: Int32) throws {
+        for name in ["Remozio", MachineUpdateOwnerCopy.folderName] {
+            guard try UninstallRecoveryFiles.named(parent, name) == nil else { throw JournalLeaseError.identityChanged }
         }
     }
 

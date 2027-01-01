@@ -4,11 +4,12 @@ import Security
 
 /// The code that will run an in-place update. The update exchanges the whole app, so its code must be outside the app.
 /// Root copies the setup executable from the installed app into a private folder and checks the signature of the copy.
-/// Nothing in production makes or runs this copy yet.
+/// `MachineUpdateJob` runs it. Nothing in production makes this copy yet.
 struct MachineUpdateOwnerCopy {
     enum Stage: CaseIterable { case cleared, copied, checked, published }
 
-    static let folderPath = "/Library/Application Support/RemozioUpdate"
+    static let folderName = "RemozioUpdate"
+    static let folderPath = "/Library/Application Support/" + folderName
     static let fileName = "RemozioSetup"
     static let stagingName = "RemozioSetup.new"
     static let maximumBytes: off_t = 512 * 1024 * 1024
@@ -87,6 +88,28 @@ struct MachineUpdateOwnerCopy {
                 guard let object = try UninstallRecoveryFiles.named(parent, name) else { continue }
                 guard object.kind == S_IFREG else { throw JournalLeaseError.unsafeMetadata }
                 try UninstallRecoveryFiles.remove(parent, name, expected: object, verify: requireUnused)
+            }
+        }
+    }
+
+    /// Checks that `remove` can delete everything in the folder. It does not check the signature, because a finished
+    /// update leaves the code of the older release here.
+    func requireRemovable() throws {
+        try directory.withPrivateDirectory { parent in
+            for name in try UninstallFinalizerJobAbsence.readDirectory(parent) {
+                let modes: Set<mode_t>
+                switch name {
+                case Self.fileName: modes = [0o500]
+                case Self.stagingName: modes = [0o600, 0o500]
+                default: throw JournalLeaseError.unsafeMetadata
+                }
+                let fd = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+                guard fd >= 0 else { throw JournalLeaseError.system(errno) }
+                defer { _ = Darwin.close(fd) }
+                var info = stat()
+                guard fstat(fd, &info) == 0 else { throw JournalLeaseError.system(errno) }
+                try ProtectedStorageMetadata.validate(fd, info, directory: false, privateObject: false, owner: owner, ancestorOwner: owner)
+                guard modes.contains(info.st_mode & 0o7777) else { throw JournalLeaseError.unsafeMetadata }
             }
         }
     }

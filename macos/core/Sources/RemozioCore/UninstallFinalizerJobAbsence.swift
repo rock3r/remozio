@@ -3,13 +3,15 @@ import Foundation
 
 /// Observes the system domain and protected LaunchDaemons directory before retirement.
 enum UninstallFinalizerJobAbsence {
+    static let machineLabels = [AdministrativeSetupConfiguration.serviceName, MachineUpdateJob.label]
+
     static func verify(plan: UninstallRemovalPlan) throws {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         let accountLabels = plan.effects.compactMap { effect -> String? in
             guard case .stopJob(let job) = effect else { return nil }
             return job.label
         }
-        try requireAbsent(sealedLabels: Set(accountLabels + [AdministrativeSetupConfiguration.serviceName]), system: {
+        try requireAbsent(sealedLabels: Set(accountLabels + machineLabels), system: {
             try BoundedNativeCommand.run(executable: "/bin/launchctl", arguments: ["print", "system"],
                 maximumOutputBytes: BoundedNativeCommand.maximumLaunchdSystemBytes)
         }, directoryEntries: {

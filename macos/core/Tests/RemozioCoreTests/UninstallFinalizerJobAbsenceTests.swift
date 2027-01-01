@@ -28,6 +28,17 @@ final class UninstallFinalizerJobAbsenceTests: XCTestCase {
         }
     }
 
+    func testTheUpdateJobAndItsFileBlockRetirement() throws {
+        let sealed = Set(UninstallFinalizerJobAbsence.machineLabels)
+        XCTAssertEqual(sealed, [setup, MachineUpdateJob.label])
+        XCTAssertThrowsError(try verify(snapshot([MachineUpdateJob.label]), sealedLabels: sealed)) {
+            XCTAssertEqual($0 as? JournalLeaseError, .busy)
+        }
+        XCTAssertThrowsError(try verify(snapshot([]), entries: [MachineUpdateJob.fileName], sealedLabels: sealed)) {
+            XCTAssertEqual($0 as? UninstallPreviewError, .unrecognizedJob)
+        }
+    }
+
     func testUnsealedNamespaceJobWithoutPlistBlocksRetirement() throws {
         XCTAssertThrowsError(try verify(snapshot([otherGateway]), entries: [])) {
             XCTAssertEqual($0 as? JournalLeaseError, .busy)

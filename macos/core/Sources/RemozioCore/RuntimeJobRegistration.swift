@@ -12,7 +12,9 @@ struct LaunchdJobObservation {
     let endpoints: Set<String>
     let properties: Set<String>
     let processID: pid_t?
-    static func decode(_ bytes: Data, target: String) throws -> Self {
+    /// launchctl prints no `endpoints` block for a job without Mach services. Only a caller that expects such a job can
+    /// say so, and then a job with the block is refused. Every other caller still refuses a job without it.
+    static func decode(_ bytes: Data, target: String, hasMachServices: Bool = true) throws -> Self {
         guard bytes.count <= 65_536, let text = String(data: bytes, encoding: .utf8), !text.utf8.contains(0) else { throw RuntimeActivationError.unavailable }
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         guard lines.first == target + " = {", lines.dropLast().last == "}" else { throw RuntimeActivationError.unavailable }
@@ -63,7 +65,7 @@ struct LaunchdJobObservation {
                 fields[key] = value
             }
         }
-        guard !inArguments, !inEndpoints, endpointName == nil, sawArguments, sawEndpoints, let path = fields["path"], let program = fields["program"], let kind = fields["type"] else {
+        guard !inArguments, !inEndpoints, endpointName == nil, sawArguments, sawEndpoints == hasMachServices, let path = fields["path"], let program = fields["program"], let kind = fields["type"] else {
             throw RuntimeActivationError.unavailable
         }
         var processID: pid_t?

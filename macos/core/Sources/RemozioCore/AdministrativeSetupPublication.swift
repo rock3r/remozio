@@ -47,7 +47,7 @@ public enum AdministrativeSetupPublication {
 
     enum File {
         case phoneRepairNotice(phone: Data, epoch: Data)
-        case startup, bootstrapIntent, bootstrapCompletion, firstUpdateAdmissionIntent, updateAdmissionRepair, machineUpdate
+        case startup, bootstrapIntent, bootstrapCompletion, firstUpdateAdmissionIntent, updateAdmissionRepair, machineUpdate, machineUpdateJob
         case maintenanceCloseMarker, pairingColdDisableIntent
         case uninstallDrain(UninstallDrainRecord.Phase), uninstallFenceLock
         case uninstallRemovalPlan, uninstallRemovalStep(index: Int, completed: Bool)
@@ -82,6 +82,7 @@ public enum AdministrativeSetupPublication {
             case .firstUpdateAdmissionIntent: UpdateAdmissionFirstRegistrationIntent.fileName
             case .updateAdmissionRepair: UpdateAdmissionRepairRecord.fileName
             case .machineUpdate: MachineUpdateRecord.fileName
+            case .machineUpdateJob: MachineUpdateJob.fileName
             case .runtimeRecord: "runtime-material.cbor"
             case .maintenanceCloseMarker: AuthorityMaintenanceCloseMarker.fileName
             case .uninstallDrain(let phase): phase.fileName
@@ -132,7 +133,7 @@ public enum AdministrativeSetupPublication {
         }
         var mode: mode_t {
             switch self {
-            case .transportRelayReference, .transportGatewayRuntime, .gatewayRuntimeCommit, .gatewaySettingsRevision, .gatewaySettingsFence, .gatewaySettingsHost, .gatewayConfiguration, .gatewayJournalSetup, .gatewayJournalService, .transportConfiguration, .presenceClient, .pairingClient, .frontendClient, .accountJob, .gatewayJournalJob: 0o644
+            case .transportRelayReference, .transportGatewayRuntime, .gatewayRuntimeCommit, .gatewaySettingsRevision, .gatewaySettingsFence, .gatewaySettingsHost, .gatewayConfiguration, .gatewayJournalSetup, .gatewayJournalService, .transportConfiguration, .presenceClient, .pairingClient, .frontendClient, .accountJob, .gatewayJournalJob, .machineUpdateJob: 0o644
             default: 0o600
             }
         }
