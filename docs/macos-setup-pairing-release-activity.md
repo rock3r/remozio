@@ -56,6 +56,43 @@ Then the run ends with the result "busy" and no job starts. The user can finish 
 An uninstall can start while Setup changes the lock. Then Setup stops before the first job.
 After an error, Setup recovers a half-finished first registration under the same exclusive lock. After a stop, the next start recovers it.
 
+### Update record
+
+An update in place changes the installed app, its services and the machine store. A power cut can stop it at any point.
+`machine-update.json` in the protected machine folder says what the update is about to do. The disk says what happened.
+Nothing in production creates this file yet.
+
+| Phase | Next step of the update | After an interruption |
+| --- | --- | --- |
+| Staged | Check the copy of the new version | Delete the copy |
+| Closing | Refuse new work and wait until no work is left | Accept work again |
+| Stopping | Stop the services and turn them off | Turn on the services that were on before |
+| Swapping | Exchange the two apps | Go back |
+| Checking | Start the new services only to check them | Go back |
+| Going back | Restore the old app and the services that were on before | Continue to go back |
+| Saved | Save the new version as the installed one | Continue to the end |
+| Starting | Start the new services | Continue to the end |
+| Done | Accept work again and delete the old app | Continue to the end |
+
+Remozio writes each phase before it takes the step. After an interruption, it compares the identities of both apps and their folders with the record.
+It stops if they are not the old or the new state. The record has no device numbers, because macOS can change them at a restart.
+
+While the file exists, also when Remozio cannot read it:
+
+- The machine store refuses every write. Reading works.
+- An uninstall, a first registration, an added account and a repair do not start.
+- The Authority refuses new requests, also after a restart. Requests and commands that are already open can end.
+  It does not hold the machine lock for this, because the update needs that lock.
+
+Transport and the push gateway do not read this file, because they do not run as root. An update must control them with their configuration files.
+A damaged file also blocks an uninstall and a repair. The code that creates the file must come with a way to recover from that.
+
+The file blocks new requests from the first phase on. So an update creates it only when it is about to start, and not while a new version only waits.
+The copy of the new version and its entry in the machine store come before it, because the store refuses writes after it.
+The file can be removed only when the disk shows the finished update or the old app.
+
+An update does not start while an uninstall or a first registration is open. The last step of an uninstall deletes the whole folder, with this file.
+
 ## Root pairing lifetime
 
 ```mermaid

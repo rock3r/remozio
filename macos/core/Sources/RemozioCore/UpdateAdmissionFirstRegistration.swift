@@ -44,6 +44,7 @@ enum UpdateAdmissionFirstRegistration {
                     }
                 }
                 try UninstallDrainJournal.requireAbsent(parent: parent)
+                try MachineUpdateRecord.requireAbsent(parent: parent)
             }
             try verify()
             guard try !UpdateAdmissionRepairRecord.isPresent(parent: parent) else { throw UpdateAdmissionBarrierError.busy }

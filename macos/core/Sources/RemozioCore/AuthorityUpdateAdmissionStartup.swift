@@ -17,7 +17,11 @@ struct AuthorityUpdateAdmissionStartup: Sendable {
         openBarrier: (UpdateAdmissionScope, UpdateAdmissionLockIdentity) throws -> UpdateAdmissionBarrier) throws -> Self? {
         guard macID.count == 16, installationID.count == 16, accountID.count == 16 else { throw RuntimePreparationError.changedScope }
         let initial = try candidate.map { try machine.updateAdmissionState(candidate: $0) } ?? machine.updateAdmissionState()
-        guard let registration = initial.registration else { return nil }
+        guard let registration = initial.registration else {
+            // Without a registration there is no boundary that could stay closed.
+            guard !initial.updateRecordPresent else { throw UpdateAdmissionBarrierError.busy }
+            return nil
+        }
         try registration.requirePersistentLocks()
         guard let inventory = initial.inventory, inventory.macID == macID, inventory.installationID == installationID,
               registration.macID == macID, registration.installationID == installationID,
@@ -53,7 +57,7 @@ struct AuthorityUpdateAdmissionStartup: Sendable {
     func withReplayInstallationDrain(machine: PreparationIntentStore, placement: ReleaseDestinationLease,
                                      _ install: () throws -> Void) throws -> AuthorityPermanentReplayStartup.Deferral? {
         try requireCurrent(machine: machine)
-        guard initial.activation?.phase.blocksMachineWrites != true else { return .activationBlocksWrites }
+        guard !initial.blocksAdmission else { return .activationBlocksWrites }
         guard let accountID = boundary.accountID,
               let account = registration.accounts.first(where: { $0.accountID == accountID }) else {
             return .accountNotRegistered

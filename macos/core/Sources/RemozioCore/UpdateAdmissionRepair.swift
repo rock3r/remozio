@@ -26,6 +26,7 @@ enum UpdateAdmissionRepair {
 
     static func isAvailable(directory: ReleaseDestinationLease, macID: Data, owner: uid_t = 0, openLease: () throws -> InstallationStorageLease) throws -> Bool {
         let blocked = try directory.withDirectory { parent in
+            if try MachineUpdateRecord.isPresent(parent: parent) { return false }
             if try UpdateAdmissionFirstRegistrationIntent.isPresent(parent: parent) { return true }
             return try UninstallFinalizerJobAbsence.readDirectory(parent).contains(where: UpdateAdmissionRepairRecord.isLockName)
         }
@@ -79,6 +80,7 @@ enum UpdateAdmissionRepair {
                     }
                 }
                 try UninstallDrainJournal.requireAbsent(parent: parent)
+                try MachineUpdateRecord.requireAbsent(parent: parent)
             }
             try verifyBoundary()
             let runtime = try store.retainedRuntimeCompatibilityInputs()

@@ -75,6 +75,7 @@ enum UpdateAdmissionFirstRegistrationRecovery {
                     }
                 }
                 try UninstallDrainJournal.requireAbsent(parent: parent)
+                try MachineUpdateRecord.requireAbsent(parent: parent)
             }
             try verifyBoundary()
             let file = AdministrativeSetupPublication.File.firstUpdateAdmissionIntent

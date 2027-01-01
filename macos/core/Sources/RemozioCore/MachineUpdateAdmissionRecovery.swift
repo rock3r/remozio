@@ -6,6 +6,17 @@ struct MachineUpdateAdmissionState: Equatable, Sendable {
     let inventory: InstallationInventory?
     let registration: UpdateAdmissionRegistrationRecord?
     let activation: MachineUpdateActivationRecord?
+    /// A `MachineUpdateRecord` file exists, readable or not.
+    let updateRecordPresent: Bool
+
+    init(inventory: InstallationInventory?, registration: UpdateAdmissionRegistrationRecord?,
+         activation: MachineUpdateActivationRecord?, updateRecordPresent: Bool = false) {
+        self.inventory = inventory; self.registration = registration; self.activation = activation
+        self.updateRecordPresent = updateRecordPresent
+    }
+
+    /// An open update keeps admission closed, also after a restart of the service or the Mac.
+    var blocksAdmission: Bool { updateRecordPresent || activation?.phase.blocksMachineWrites == true }
 
     func requireScope(macID: Data, installationID: Data, accountID: Data,
                       expected: UpdateAdmissionRegistrationRecord) throws {
@@ -62,7 +73,7 @@ final class MachineUpdateAdmissionRecovery: @unchecked Sendable {
         try withOperation {
             let current = try readCurrent()
             try reconcile(current)
-            if current.activation?.phase.blocksMachineWrites == true { throw UpdateAdmissionBarrierError.busy }
+            if current.blocksAdmission { throw UpdateAdmissionBarrierError.busy }
         }
     }
 
@@ -84,7 +95,8 @@ final class MachineUpdateAdmissionRecovery: @unchecked Sendable {
 
     private func reconcile(_ current: MachineUpdateAdmissionState) throws {
         try current.requireScope(macID: macID, installationID: installationID, accountID: accountID, expected: registration)
-        if current.activation?.phase.blocksMachineWrites == true {
+        // Another process owns this update and needs the machine lock. So this service only refuses, and holds no lock.
+        if !current.updateRecordPresent, current.blocksAdmission {
             if let retained = lock.withLock({ drain }) { try retained.withClosedAdmission {}; return }
             try coordinator.requireMachineAdmission(registration.machine)
             let acquired: UpdateAdmissionDrain

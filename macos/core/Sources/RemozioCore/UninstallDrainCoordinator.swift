@@ -315,6 +315,8 @@ final class UninstallDrainCoordinator {
         willStage(.readDrain)
         guard try journal.read() == nil else { throw UninstallDrainError.alreadyStarted }
         guard try removalJournal.plan() == nil else { throw UninstallDrainError.invalidRecord }
+        // Refuse before the person has to authorize the uninstall. The journal checks again before it publishes.
+        try placement.withDirectory { try MachineUpdateRecord.requireAbsent(parent: $0) }
         if case .legacy(let legacy) = admission { try legacy.validate() }
         willStage(.fullDiskAccess)
         try requireRemovalPermission()

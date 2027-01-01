@@ -29,6 +29,8 @@ enum UpdateAdmissionRegistrationProvisioning {
             throw UpdateAdmissionProvisioningError.invalidScope
         }
         try store.validateUpdateAdmissionDirectory(directory); try activity.validateExclusive(in: directory)
+        // The store refuses the write too. This check gives Setup the answer "busy".
+        try directory.withDirectory { try MachineUpdateRecord.requireAbsent(parent: $0) }
         try ReleaseCompatibilityPreflight.validate(installedRelease, policy: policy,
             requirements: .init(formats: UpdateAdmissionRegistrationRecord.requirements, requests: []))
         let runtime = try store.retainedRuntimeCompatibilityInputs()
