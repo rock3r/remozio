@@ -33,7 +33,7 @@ enum SetupRunWire {
         case running = 1, completed, incomplete, failed, revoked
         /// Retained activation needs its separate dispatcher binding. See #1131.
         case retainedUnsupported
-        /// Open requests, commands or other Remozio work kept Setup from registering the account. No service started.
+        /// Open requests, commands, a phone pairing or other Remozio work kept Setup from registering the account. No service started.
         case busy
 
         var bytes: Data { get throws {

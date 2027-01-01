@@ -51,7 +51,7 @@ Setup checks the installed release before the exclusive step. Inside the step it
 | No registration, but services already started | Setup saves no registration. Commands and uninstall work. An in-place update needs an uninstall and a new setup first. |
 | launchd does not say whether a service is loaded | The step fails and no job starts. |
 
-Open requests, commands and other Remozio work keep the exclusive lock away. Setup waits up to one second.
+Open requests, commands, a phone pairing that is not finished, and other Remozio work keep the exclusive lock away. Setup waits up to one second.
 Then the run ends with the result "busy" and no job starts. The user can finish the other work and continue.
 An uninstall can start while Setup changes the lock. Then Setup stops before the first job.
 After an error, Setup recovers a half-finished first registration under the same exclusive lock. After a stop, the next start recovers it.
