@@ -95,7 +95,8 @@ final class MachineUpdateAdmissionRecovery: @unchecked Sendable {
 
     private func reconcile(_ current: MachineUpdateAdmissionState) throws {
         try current.requireScope(macID: macID, installationID: installationID, accountID: accountID, expected: registration)
-        if current.blocksAdmission {
+        // Another process owns this update and needs the machine lock. So this service only refuses, and holds no lock.
+        if !current.updateRecordPresent, current.blocksAdmission {
             if let retained = lock.withLock({ drain }) { try retained.withClosedAdmission {}; return }
             try coordinator.requireMachineAdmission(registration.machine)
             let acquired: UpdateAdmissionDrain

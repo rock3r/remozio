@@ -41,8 +41,14 @@ struct MachineUpdateJournal {
     }
 
     /// Opens normal work again. A retry after the file is gone only repeats the folder flush.
-    func remove(_ record: MachineUpdateRecord, verify: () throws -> Void = {}) throws {
-        guard record.phase.mayRemove else { throw PreparationStoreError.invalidTransition }
+    /// `layout` must read the disk each time. It is checked again directly before the file is deleted.
+    func remove(_ record: MachineUpdateRecord, layout: () throws -> MachineUpdateInterruption.Layout,
+                verify verifyOwner: () throws -> Void = {}) throws {
+        func verify() throws {
+            try verifyOwner()
+            guard try record.phase.allowsRemoval(layout()) else { throw PreparationStoreError.invalidTransition }
+        }
+        try verify()
         guard getuid() == owner, geteuid() == owner else { throw JournalLeaseError.unsafeMetadata }
         let bytes = try record.encoded
         try directory.withDirectory { parent in

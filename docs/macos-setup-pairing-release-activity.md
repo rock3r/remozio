@@ -82,12 +82,17 @@ While the file exists, also when Remozio cannot read it:
 - The machine store refuses every write. Reading works.
 - An uninstall, a first registration, an added account and a repair do not start.
 - The Authority refuses new requests, also after a restart. Requests and commands that are already open can end.
+  It does not hold the machine lock for this, because the update needs that lock.
 - The setup service changes nothing and tells the app that an update runs. It looks for the file before it reads its
   configuration, before each piece of work and once a second. It stays loaded, because root cannot load it again after an unload.
   When the file is gone, its process ends and macOS starts the service of the installed app.
 
 Transport and the push gateway do not read this file, because they do not run as root. An update must control them with their configuration files.
 A damaged file also blocks an uninstall and a repair. The code that creates the file must come with a way to recover from that.
+
+The file blocks new requests from the first phase on. So an update creates it only when it is about to start, and not while a new version only waits.
+The copy of the new version and its entry in the machine store come before it, because the store refuses writes after it.
+The file can be removed only when the disk shows the finished update or the old app.
 
 A release declares in its manifest that its Authority and its setup service can read this file. An update must not install a release without this declaration.
 
