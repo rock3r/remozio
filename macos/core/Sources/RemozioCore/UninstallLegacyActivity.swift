@@ -16,6 +16,8 @@ final class UninstallLegacyActivity {
     func validate() throws {
         try verifyStore()
         try directory.withDirectory { parent in
+            // Status answers "try again" for a busy lease. An open update is not damage.
+            guard try !MachineUpdateRecord.isPresent(parent: parent) else { throw JournalLeaseError.busy }
             guard try !UpdateAdmissionFirstRegistrationIntent.isPresent(parent: parent),
                   try UninstallRecoveryFiles.named(parent, UpdateAdmissionBarrier.fileName) == nil,
                   try UninstallFinalizerJobAbsence.readDirectory(parent).allSatisfy({ !UpdateAdmissionScope.isAccountFileName($0) })

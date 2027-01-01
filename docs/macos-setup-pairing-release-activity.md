@@ -56,6 +56,35 @@ Then the run ends with the result "busy" and no job starts. The user can finish 
 An uninstall can start while Setup changes the lock. Then Setup stops before the first job.
 After an error, Setup recovers a half-finished first registration under the same exclusive lock. After a stop, the next start recovers it.
 
+### Update record
+
+An update in place changes the installed app, its services and the machine store. A power cut can stop it at any point.
+`machine-update.json` in the protected machine folder says what the update is about to do. The disk says what happened.
+Nothing in production creates this file yet.
+
+| Phase | Next step of the update | After an interruption |
+| --- | --- | --- |
+| Staged | Check the copy of the new version | Delete the copy |
+| Closing | Refuse new work and wait until no work is left | Accept work again |
+| Stopping | Stop the services and turn them off | Turn on the services that were on before |
+| Swapping | Exchange the two apps | Go back |
+| Checking | Start the new services only to check them | Go back |
+| Going back | Restore the old app and the services that were on before | Continue to go back |
+| Saved | Save the new version as the installed one | Continue to the end |
+| Starting | Start the new services | Continue to the end |
+| Done | Accept work again and delete the old app | Continue to the end |
+
+Remozio writes each phase before it takes the step. After an interruption, it compares the identities of both apps and their folders with the record.
+It stops if they are not the old or the new state. The record has no device numbers, because macOS can change them at a restart.
+
+While the file exists, also when Remozio cannot read it:
+
+- The machine store refuses every write. Reading works.
+- An uninstall, a first registration, an added account and a repair do not start.
+- Each service keeps new work out, also after a restart. Work that is already open can end.
+
+An update does not start while an uninstall or a first registration is open. The last step of an uninstall deletes the whole folder, with this file.
+
 ## Root pairing lifetime
 
 ```mermaid

@@ -238,6 +238,8 @@ public final class PreparationIntentStore {
         let registration: UpdateAdmissionRegistrationRecord? = try transaction(write: false) {
             try requireInventorySchema()
             try requireUpdateAdmissionDirectory(directory)
+            // Status answers "try again" for a busy lease. An open update is not damage.
+            guard try !lease.machineUpdateRecordIsPresent() else { throw JournalLeaseError.busy }
             guard try directory.withDirectory({ try !UpdateAdmissionFirstRegistrationIntent.isPresent(parent: $0) }) else {
                 throw UninstallDrainError.wrongInstallation
             }
@@ -2114,7 +2116,8 @@ public final class PreparationIntentStore {
             let schema = try scalar("PRAGMA user_version")
             return try .init(inventory: schema >= 2 ? loadInventoryRecord() : nil,
                 registration: schema >= 16 ? loadUpdateAdmissionRegistration() : nil,
-                activation: schema >= 17 ? loadMachineUpdateActivation() : nil)
+                activation: schema >= 17 ? loadMachineUpdateActivation() : nil,
+                updateRecordPresent: lease.machineUpdateRecordIsPresent())
         }
     }
 
@@ -2125,11 +2128,13 @@ public final class PreparationIntentStore {
             let schema = try scalar("PRAGMA user_version")
             if schema >= 24, try loadMachineUpdateActivationRecord()?.phase == .completed {
                 let current = try loadStableMachineUpdateFrame(candidate: candidate).snapshot
-                return .init(inventory: current.inventory, registration: current.admission, activation: current.activation)
+                return try .init(inventory: current.inventory, registration: current.admission, activation: current.activation,
+                    updateRecordPresent: lease.machineUpdateRecordIsPresent())
             }
             return try .init(inventory: schema >= 2 ? loadInventoryRecord() : nil,
                 registration: schema >= 16 ? loadUpdateAdmissionRegistration() : nil,
-                activation: schema >= 17 ? loadMachineUpdateActivation() : nil)
+                activation: schema >= 17 ? loadMachineUpdateActivation() : nil,
+                updateRecordPresent: lease.machineUpdateRecordIsPresent())
         }
     }
 
@@ -7937,6 +7942,8 @@ public final class PreparationIntentStore {
             throw PreparationStoreError.transactionActive
         }
         do { try lease.validate() } catch { unavailable = true; shutdown(); throw error }
+        // The lease keeps every other writer away, so no update record can appear during this transaction.
+        guard try !write || !lease.machineUpdateRecordIsPresent() else { throw PreparationStoreError.invalidTransition }
         do { try exec(write ? "BEGIN IMMEDIATE" : "BEGIN") }
         catch {
             if Self.isSQLiteCorruption(error) { unavailable = true; shutdown() }

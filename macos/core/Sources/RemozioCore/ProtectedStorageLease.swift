@@ -28,6 +28,16 @@ final class ProtectedStorageLease {
         return .init(device: node.device, inode: node.inode)
     }
 
+    /// Reports whether any object has this name next to the database. It does not open the object.
+    func hasSibling(name: String) throws -> Bool {
+        try validate()
+        guard let parent = nodes.last(where: \.directory) else { throw JournalLeaseError.invalidPath }
+        var info = stat()
+        if fstatat(parent.fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 { return true }
+        guard errno == ENOENT else { throw JournalLeaseError.system(errno) }
+        return false
+    }
+
     let databasePath: String
     private struct Node {
         let fd: Int32

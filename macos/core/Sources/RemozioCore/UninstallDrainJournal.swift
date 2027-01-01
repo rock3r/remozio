@@ -272,8 +272,13 @@ struct UninstallDrainJournal {
         try verify()
     }
 
-    func append(_ record: UninstallDrainRecord, verifying verify: () throws -> Void,
+    func append(_ record: UninstallDrainRecord, verifying verifyOwner: () throws -> Void,
                 beforePublication: () throws -> Void = {}) throws {
+        func verify() throws {
+            try verifyOwner()
+            // An uninstall and an update never run at the same time.
+            if record.phase == .admissionClosed { try directory.withDirectory { try MachineUpdateRecord.requireAbsent(parent: $0) } }
+        }
         try verify()
         switch record.phase {
         case .admissionClosed:

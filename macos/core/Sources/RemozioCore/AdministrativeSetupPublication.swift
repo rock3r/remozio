@@ -47,7 +47,7 @@ public enum AdministrativeSetupPublication {
 
     enum File {
         case phoneRepairNotice(phone: Data, epoch: Data)
-        case startup, bootstrapIntent, bootstrapCompletion, firstUpdateAdmissionIntent, updateAdmissionRepair
+        case startup, bootstrapIntent, bootstrapCompletion, firstUpdateAdmissionIntent, updateAdmissionRepair, machineUpdate
         case maintenanceCloseMarker, pairingColdDisableIntent
         case uninstallDrain(UninstallDrainRecord.Phase), uninstallFenceLock
         case uninstallRemovalPlan, uninstallRemovalStep(index: Int, completed: Bool)
@@ -81,6 +81,7 @@ public enum AdministrativeSetupPublication {
             case .bootstrapCompletion: "bootstrap-complete.cbor"
             case .firstUpdateAdmissionIntent: UpdateAdmissionFirstRegistrationIntent.fileName
             case .updateAdmissionRepair: UpdateAdmissionRepairRecord.fileName
+            case .machineUpdate: MachineUpdateRecord.fileName
             case .runtimeRecord: "runtime-material.cbor"
             case .maintenanceCloseMarker: AuthorityMaintenanceCloseMarker.fileName
             case .uninstallDrain(let phase): phase.fileName
@@ -466,6 +467,16 @@ public enum AdministrativeSetupPublication {
         }
         _ = try replaceSettingsRecord(bytes, expected: expected, file: file, directory: directory,
             owner: owner, verify: verify, didStage: didStage)
+    }
+
+    /// Writes the next phase of the same update. An interrupted write leaves the old or the new record, never a part of one.
+    static func replaceMachineUpdate(_ next: MachineUpdateRecord, expected: MachineUpdateRecord, directory: ProtectedSetupDirectory,
+        owner: uid_t, verify: () throws -> Void, didStage: (Stage) throws -> Void) throws {
+        guard try expected.advancing(to: next.phase, services: next.phase == .stopping ? next.services : nil) == next else {
+            throw AdministrativeSetupPublicationError.conflictingConfiguration
+        }
+        _ = try replaceSettingsRecord(next.encoded, expected: expected.encoded, file: .machineUpdate, directory: directory,
+            owner: owner, verify: verify, didStage: didStage, completionStaging: ".remozio-" + File.machineUpdate.name)
     }
 
     static func replaceMaintenanceCloseMarker(_ bytes: Data, expected: Data?, directory: ProtectedSetupDirectory,

@@ -282,6 +282,7 @@
   "MachineUpdatePolicyPreflightTests": 9.076,
   "MachineUpdateProvisioningHistoryTests": 0.533,
   "MachineUpdatePublicationProgressTests": 0.003,
+  "MachineUpdateRecordTests": 0.613,
   "MachineUpdateReplacementRecordTests": 1.087,
   "MachineUpdateReplacementTests": 1138.766,
   "MachineUpdateRestartHealthCoordinatorTests": 0.015,

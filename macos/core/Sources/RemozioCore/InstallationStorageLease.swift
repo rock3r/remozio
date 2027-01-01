@@ -93,6 +93,8 @@ final class InstallationStorageLease {
         try validate(); return snapshot
     }
 
+    func machineUpdateRecordIsPresent() throws -> Bool { try storage.hasSibling(name: MachineUpdateRecord.fileName) }
+
     func uninstallSnapshotStamp() throws -> [ProtectedStorageLease.FileStamp] {
         guard isReadOnlySnapshot else { throw JournalLeaseError.unsafeMetadata }
         return try storage.readOnlyFileStamps()
