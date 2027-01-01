@@ -18,8 +18,11 @@ sequenceDiagram
     Setup->>Store: Prepare or inspect account state
     Setup->>Store: Close writer
     opt Explicit service activation
+        Setup->>Activity: Exchange shared for exclusive activity
+        Setup->>Store: Save the update admission registration
+        Setup->>Activity: Take shared activity again
         Setup->>Setup: Register exact retained jobs
-        Note over Setup,Store: Writer scopes reopen for verification; activity stays held
+        Note over Setup,Store: Writer scopes reopen for verification
     end
     Setup-->>App: Existing result or failure
     Setup->>Activity: Close activity after the reply callback finishes
@@ -30,8 +33,28 @@ Idle setup owners retain no shared lock and no machine writer.
 Every scoped operation acquires activity before opening its writer.
 The native endpoint retains another reference through authorization, response encoding, and the reply callback.
 Service activation retains activity across both writer scopes and native registration between them.
+There is one exception, before the first job starts. See [Update admission registration](#update-admission-registration).
 An exclusive owner refuses new setup work before the writer opens. A later explicit retry uses fresh state.
 Failures release activity without replaying an operation or changing committed progress.
+
+### Update admission registration
+
+Setup registers the update admission of an account after it saves the account in the inventory and before the first job starts.
+Setup gives its shared activity back and takes exclusive activity for this step. It keeps the setup owner lock for the whole time.
+All shared references of the same setup operation are not valid during this step. They are valid again after it.
+Setup checks the installed release before the exclusive step. Inside the step it only compares.
+
+| Installation | Result |
+| --- | --- |
+| No registration, and launchd shows that no service is loaded | Setup creates the first registration. |
+| A registration without this account | Setup adds the account. |
+| No registration, but services already started | Setup saves no registration. Commands and uninstall work. An in-place update needs an uninstall and a new setup first. |
+| launchd does not say whether a service is loaded | The step fails and no job starts. |
+
+Open requests, commands, a phone pairing that is not finished, and other Remozio work keep the exclusive lock away. Setup waits up to one second.
+Then the run ends with the result "busy" and no job starts. The user can finish the other work and continue.
+An uninstall can start while Setup changes the lock. Then Setup stops before the first job.
+After an error, Setup recovers a half-finished first registration under the same exclusive lock. After a stop, the next start recovers it.
 
 ## Root pairing lifetime
 

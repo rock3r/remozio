@@ -17,7 +17,8 @@ final class UpdateCandidateStorageFixture {
     var account: Data { f.account.accountID }
 
     init(enable: Bool = true, enroll: Bool = true, admission: Bool = false, activation: Bool = false, replacement: Bool = false,
-        ownedInstalledBundle: Bool = false, installedReadiness: Bool = false, pairingPolicy: SetupPairingPolicy = .disabled) throws {
+        ownedInstalledBundle: Bool = false, installedReadiness: Bool = false, imported: Bool = false,
+        pairingPolicy: SetupPairingPolicy = .disabled) throws {
         f = try RuntimeActivationFixture(nativeConsumerHosts: true, ownedInstalledBundle: ownedInstalledBundle, phoneAudit: true,
             auditDelivery: true, pairingPolicy: pairingPolicy) { component in
             guard [.authority, .setupController].contains(component.role) else { return component }
@@ -27,6 +28,13 @@ final class UpdateCandidateStorageFixture {
                 return try ReleaseFormat(name: format.name, readers: format.readers.union(versions), writers: format.writers.union(versions))
             }
             formats.append(try .init(name: UpdateSchedulingCandidateRecord.formatName, readers: [1], writers: [1]))
+            if imported {
+                formats.append(try .init(name: SharedSetupImportJournal.formatName, readers: SharedSetupImportJournal.supportedVersions,
+                    writers: SharedSetupImportJournal.supportedVersions))
+                if component.role == .setupController {
+                    formats.append(try .init(name: PortableSetup.formatName, readers: [1, 2, 3, 4], writers: [1, 2, 3, 4]))
+                }
+            }
             if admission { formats.append(try .init(name: UpdateAdmissionRegistrationRecord.formatName, readers: [1, 2], writers: [2])) }
             if activation { formats.append(try .init(name: MachineUpdateActivationRecord.formatName, readers: [1, 2, 5, 6], writers: [5, 6])) }
             if replacement { formats.append(try .init(name: MachineUpdateReplacementRecord.formatName, readers: [2], writers: [2])) }

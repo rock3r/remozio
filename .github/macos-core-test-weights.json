@@ -1,5 +1,5 @@
 {
- "source": "Class weights and method entries from the green full main run 45520267476 on 4cf5156a, 2026-11-25, after #955 and #959: each class weight is the sum of its passing per-test durations in the Mac core tests jobs (CI mode, -O, three concurrent shard processes per runner), and each method entry is that test's duration in the same run. A test reported twice, for example re-run in isolation by scripts/core-test-time-guard.py, keeps its maximum duration. The classes that run did not execute keep their earlier values: LiveOwnedJobInspectionTests, RelayConnectorProcessTests, SignedReleaseInspectionTests. GatewayRuntimeActivationOperationTests comes from PR run 45546462155 (#971, which splits its interrupted-stage test per stage), the sum of its 15 tests' maximum durations. MachineUpdateReplacementTests and its method entries are from the green full main run 52810286400 on 23d85062, 2026-12-30. MachineUpdateRetainedSetupPromotionSourceValidationTests and its method entries are from the green pull request run 52859309783 on c843b682, 2026-12-30.",
+ "source": "Class weights and method entries from the green full main run 45520267476 on 4cf5156a, 2026-11-25, after #955 and #959: each class weight is the sum of its passing per-test durations in the Mac core tests jobs (CI mode, -O, three concurrent shard processes per runner), and each method entry is that test's duration in the same run. A test reported twice, for example re-run in isolation by scripts/core-test-time-guard.py, keeps its maximum duration. UpdateAdmissionActivationTests is from a local debug run on 2027-01-01. The classes that run did not execute keep their earlier values: LiveOwnedJobInspectionTests, RelayConnectorProcessTests, SignedReleaseInspectionTests. GatewayRuntimeActivationOperationTests comes from PR run 45546462155 (#971, which splits its interrupted-stage test per stage), the sum of its 15 tests' maximum durations. MachineUpdateReplacementTests and its method entries are from the green full main run 52810286400 on 23d85062, 2026-12-30. MachineUpdateRetainedSetupPromotionSourceValidationTests and its method entries are from the green pull request run 52859309783 on c843b682, 2026-12-30.",
  "weights": {
   "AcceptedInputMemoTests": 0.006,
   "AccountPreparationTests": 2.341,
@@ -553,6 +553,7 @@
   "TransportSettingsNativeHostTests": 0.503,
   "TransportTLSCertificateTests": 0.009,
   "UpdateActivationAdmissionTests": 0.05,
+  "UpdateAdmissionActivationTests": 16.973,
   "UpdateAdmissionBarrierTests": 0.282,
   "UpdateAdmissionFileProvisioningTests": 0.026,
   "UpdateAdmissionRegistrationProvisioningTests": 1.928,

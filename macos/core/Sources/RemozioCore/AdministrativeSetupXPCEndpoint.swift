@@ -391,7 +391,10 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
                     let bytes: Data?, failed: Bool
                     do {
                         try Task.checkCancellation()
-                        let result = try await owner.performPortableImportOperation(callerUID: reservation.uid, request: reservation.request)
+                        let admitted = try reservation.admission.retainActivity()
+                        defer { admitted?.close() }
+                        let result = try await owner.performPortableImportOperation(callerUID: reservation.uid,
+                            request: reservation.request, held: [reservation.activity, admitted].compactMap { $0 })
                         try Task.checkCancellation(); try reservation.activity?.validate()
                         bytes = try result.bytes; failed = false
                     } catch { bytes = nil; failed = true }
@@ -478,7 +481,7 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
     }
     public func activateRuntime(_ expected: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
         do {
-            let completed = try operation { uid in
+            let completed = try operationWithActivity { uid, activity in
                 guard activationReady, authorization.count == MemoryLayout<AuthorizationExternalForm>.size else {
                     throw AdministrativeSetupError.invalidConfiguration
                 }
@@ -487,7 +490,7 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
                 try authorize(authorization)
                 let result = try owner.observeSetupPhase(.startServices, peer: setupPhasePeer(),
                     outcome: { $0.jobsRegistered ? .completed : .incomplete }) {
-                    try owner.resumeActivation(callerUID: uid, expected: progress)
+                    try owner.resumeActivation(callerUID: uid, expected: progress, held: [activity].compactMap { $0 })
                 }
                 return try result.bytes
             }
@@ -615,13 +618,14 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
     }
     /// Every hello runs here with `handshake`, and its caller closes the connection on any error.
     private func operation<T>(handshake: Bool = false, _ body: (uid_t) throws -> T) throws -> (value: T, activity: ReleaseActivityToken?) {
-        do { return try admittedOperation(handshake: handshake, body) }
+        do { return try operationWithActivity(handshake: handshake) { uid, _ in try body(uid) } }
         catch {
             if handshake { helloRefused(error) }
             throw error
         }
     }
-    private func admittedOperation<T>(handshake: Bool, _ body: (uid_t) throws -> T) throws -> (value: T, activity: ReleaseActivityToken?) {
+    private func operationWithActivity<T>(handshake: Bool = false,
+        _ body: (uid_t, ReleaseActivityToken?) throws -> T) throws -> (value: T, activity: ReleaseActivityToken?) {
         let uid = try verify()
         return try lock.withLock {
             guard !closed, !busy, ready != handshake else { throw AdministrativeSetupError.unavailable }
@@ -629,7 +633,7 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
             let activity = try owner.acquireReleaseActivity()
             var transferred = false
             defer { if !transferred { activity?.close() } }
-            let value = try body(uid)
+            let value = try body(uid, activity)
             try activity?.validate()
             transferred = true
             return (value, activity)

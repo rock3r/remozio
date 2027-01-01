@@ -132,6 +132,7 @@ struct RenderSetupPreview {
             ("needs-repair", [.unknown, .unknown, .unknown, .unknown], .unavailable, false),
             ("running", [.done, .done, .running, .pending], .running, true),
             ("incomplete", [.done, .done, .incomplete, .pending], .incomplete, false),
+            ("busy", [.done, .done, .done, .incomplete], .busy, false),
             ("interrupted", [.done, .done, .interrupted, .pending], .interrupted, false),
             ("reopened", [.done, .done, .interrupted, .pending], .interrupted, false),
             ("imported", [.done, .done, .pending, .pending], .retained, false),

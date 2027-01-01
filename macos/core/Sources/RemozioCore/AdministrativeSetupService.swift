@@ -171,6 +171,8 @@ public final class AdministrativeSetupService: @unchecked Sendable {
         let shutdown: AdministrativeSetupShutdown
         let executor = SetupMaintenanceWorkExecutor(name: "Remozio setup startup")
         private var preparedOwner: SetupAccountOwner?
+        /// Set before the listener starts and before the setup owner exists.
+        weak var uninstallOwner: SetupUninstallServiceOwner?
         init(configurationPath: String, configuration: AdministrativeSetupConfiguration, requirement: String,
             path: String, bundle: URL, placement: ReleaseDestinationLease, processLease: SetupProcessLease,
             activity: ReleaseActivityBarrier, release: SignedReleaseEvidence, nativeMode: GatewaySettingsNativeSupport.Mode) {
@@ -329,7 +331,12 @@ public final class AdministrativeSetupService: @unchecked Sendable {
                         fileCustodyAccepted: accepted, serviceActivityEnabled: enabled, selectAuditDelivery: { reference in
                             try RuntimeAuditDeliverySupport.selectedVersion(reference: reference, release: release, policy: configuration.codePolicy)
                         }, timings: timings, verifyBoundary: boundary, verifyCurrent: verify)
-                }))
+                }), updateAdmission: .native(machineDirectory: configuration.machineDirectory, installedRelease: release,
+                    policy: configuration.codePolicy,
+                    duringFirstRegistration: { [weak self] register in
+                        if let uninstall = self?.uninstallOwner { try uninstall.duringFirstRegistration(register) }
+                        else { try register() }
+                    }))
 
         }
         func prepare(checkedHost: AdministrativeSetupLifecycle.HostCheck, signal: @escaping @Sendable () -> Void) async throws -> AdministrativeSetupLifecycle.Runtime {
@@ -425,6 +432,7 @@ public final class AdministrativeSetupService: @unchecked Sendable {
                     try host.proveUninstallHost(operation, proof: proof, scope: scope)
                 }, repair: .init(isAvailable: { try UpdateAdmissionRepair.isAvailable(configuration: configuration) },
                     perform: { try host.repairFirstUpdateAdmission() }), admissionReopened: { signal.notify() })
+                host.uninstallOwner = uninstall
                 let listener = try AdministrativeSetupXPCListener(serviceName: AdministrativeSetupConfiguration.serviceName,
                     teamID: app.teamID, appIdentifier: app.identifier, appHashes: [app.codeDirectoryHash], routing: routing,
                     validateStartup: { try host.validateStartup() }, maximumConnections: configuration.maximumConnections,

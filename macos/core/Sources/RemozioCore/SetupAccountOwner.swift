@@ -71,6 +71,8 @@ public final class SetupAccountOwner: @unchecked Sendable {
     private let retainedStatus = SetupRetainedInvocationStatus.Reader()
     private let phaseStatus = SetupPhaseStatus.Reader()
     private let inspectService: (InstalledAccountJobManifest) throws -> SetupServiceStatus.State
+    /// Production always sets it. Fixtures without it start jobs without a registration.
+    private let updateAdmission: SetupUpdateAdmission?
     private let setupRunAdmission = SetupRunAdmission()
     private var retainedApplicabilityRelease: SignedReleaseEvidence?
     private var retainedQuiescenceTask: Task<Void, Never>?
@@ -122,10 +124,12 @@ public final class SetupAccountOwner: @unchecked Sendable {
          importedGatewayOperation: GatewaySetupImportedRuntimeOperations? = nil,
          makeRuntimeHostCheck: (() -> RuntimeHostCheck)? = nil,
          runtimeFilePreparation: RuntimeFilePreparation? = nil,
-         inspectService: @escaping (InstalledAccountJobManifest) throws -> SetupServiceStatus.State = SetupServiceStatus.inspect) throws {
+         inspectService: @escaping (InstalledAccountJobManifest) throws -> SetupServiceStatus.State = SetupServiceStatus.inspect,
+         updateAdmission: SetupUpdateAdmission? = nil) throws {
         try self.init(machines: .scoped(openMachine), expectedReleaseDigest: expectedReleaseDigest, resume: resume, verifyHost: verifyHost,
             accountCodePolicy: accountCodePolicy, pairingPolicy: pairingPolicy, lookupAccount: lookupAccount, prepareAccount: prepareAccount, prepareServices: prepareServices, prepareRuntime: prepareRuntime, activationOperations: activationOperations, releaseActivity: releaseActivity, gatewayJournalOperation: gatewayJournalOperation, gatewayActivationOperation: gatewayActivationOperation, gatewaySettingsOperation: gatewaySettingsOperation, importedGatewayOperation: importedGatewayOperation,
-            makeRuntimeHostCheck: makeRuntimeHostCheck, runtimeFilePreparation: runtimeFilePreparation, inspectService: inspectService)
+            makeRuntimeHostCheck: makeRuntimeHostCheck, runtimeFilePreparation: runtimeFilePreparation, inspectService: inspectService,
+            updateAdmission: updateAdmission)
     }
     // Logical endpoint fixtures retain actual protected storage. They do not prove production lease lifetime.
     convenience init(machine: PreparationIntentStore, expectedReleaseDigest: Data,
@@ -158,8 +162,10 @@ public final class SetupAccountOwner: @unchecked Sendable {
          importedGatewayOperation: GatewaySetupImportedRuntimeOperations?,
          makeRuntimeHostCheck: (() -> RuntimeHostCheck)? = nil,
          runtimeFilePreparation: RuntimeFilePreparation? = nil,
-         inspectService: @escaping (InstalledAccountJobManifest) throws -> SetupServiceStatus.State = SetupServiceStatus.inspect) throws {
+         inspectService: @escaping (InstalledAccountJobManifest) throws -> SetupServiceStatus.State = SetupServiceStatus.inspect,
+         updateAdmission: SetupUpdateAdmission? = nil) throws {
         self.inspectService = inspectService
+        self.updateAdmission = updateAdmission
         self.makeRuntimeHostCheck = makeRuntimeHostCheck
         self.runtimeFilePreparation = runtimeFilePreparation
         self.releaseActivity = releaseActivity; self.gatewayJournalOperation = gatewayJournalOperation
@@ -1391,6 +1397,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
                 throw error
             }
         }
+        var busy = false
         func performPhase(_ phase: SetupPhaseStatus.Phase, _ perform: () throws -> Bool) throws -> Bool {
             try boundary()
             try setupRunAdmission.beginStep(binding, peer: binding.peer)
@@ -1424,13 +1431,15 @@ public final class SetupAccountOwner: @unchecked Sendable {
                     }
                     result = .completed
                 } else {
-                    result = try SetupOrdinaryRun.execute(ordinary: ordinary,
+                    let outcome = try SetupOrdinaryRun.execute(ordinary: ordinary,
                         next: { try self.nextOrdinarySetupStep(worker, verify: boundary) }, phase: { $0.step.phase },
                         perform: { selection in
                             try performPhase(selection.step.phase) {
-                                try self.performOrdinarySetupStep(selection, worker: worker, verify: boundary)
+                                do { return try self.performOrdinarySetupStep(selection, worker: worker, verify: boundary) }
+                                catch SetupUpdateAdmission.Failure.busy { busy = true; return false }
                             }
                         })
+                    result = outcome == .incomplete && busy ? .busy : outcome
                 }
             } catch {
                 result = .failed
@@ -3005,7 +3014,9 @@ public final class SetupAccountOwner: @unchecked Sendable {
 
     /// The endpoint must authenticate the invocation and administrator authorization before dispatch.
     /// One request performs one step; unresolved provider writes are never replayed here.
-    func performPortableImportOperation(callerUID: uid_t, request: SetupPortableImportOperation) async throws -> SetupPortableImportOperationResult {
+    /// `held` names the activity references that the endpoint keeps until its reply.
+    func performPortableImportOperation(callerUID: uid_t, request: SetupPortableImportOperation,
+        held: [ReleaseActivityToken] = []) async throws -> SetupPortableImportOperationResult {
         let activity = try acquireReleaseActivity()
         defer { activity?.close() }
         func check() throws {
@@ -3026,7 +3037,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
                     _ = try resumeRuntime(callerUID: callerUID, expected: expected.runtime, fileCustodyAccepted: request.fileCustodyAccepted)
                 case .activateRuntime:
                     guard let progress = try activationProgress(callerUID: callerUID) else { throw RuntimeActivationError.incomplete }
-                    _ = try resumeActivation(callerUID: callerUID, expected: progress)
+                    _ = try resumeActivation(callerUID: callerUID, expected: progress, held: held + [activity].compactMap { $0 })
                 case .prepareGateway:
                     _ = try prepareImportedGateway(callerUID: callerUID, expected: expected, proposal: proposal,
                         fileWakeCustodyAccepted: request.fileCustodyAccepted)
@@ -3230,8 +3241,10 @@ public final class SetupAccountOwner: @unchecked Sendable {
             return result
         }
     }
+    /// `held` names the caller's own activity references. Update registration gives the shared lock back for a moment, and
+    /// any reference that is not named here or taken from the run counts as other work.
     func resumeActivation(callerUID: uid_t, expected: SetupActivationProgress,
-        run: SetupRunStepScope? = nil) throws -> SetupActivationProgress {
+        run: SetupRunStepScope? = nil, held: [ReleaseActivityToken] = []) throws -> SetupActivationProgress {
         try lock.withLock {
             guard !closed, !closing, asynchronousWork.permits(run?.token) else { throw AdministrativeSetupError.unavailable }
             guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
@@ -3304,6 +3317,8 @@ public final class SetupAccountOwner: @unchecked Sendable {
                         { _ = try verifyEnrolled(machine, .current) }, { _ = try verifyEnrolled(machine, .boundary) })
                 }
             }
+            try registerUpdateAdmission(accountID: account.accountID, held: held + [activity].compactMap { $0 },
+                verifyCurrent: { try run?.verify() }, verifyInstalled: { _ = try verifyEnrolled($0, .current) })
             try verifyReady(.current)
             for (index, job) in [plan.authorityJob, plan.transportJob].enumerated() {
                 try activationOperations.register(job, { try verifyReady(.current) }, { try verifyReady(.boundary) })
@@ -3318,6 +3333,38 @@ public final class SetupAccountOwner: @unchecked Sendable {
                 let value = try SetupActivationProgress(account: account, runtime: machine.runtimePreparation(accountID: account.accountID),
                     state: machine.runtimeActivation(accountID: account.accountID))
                 try value.validateCompletion(of: expected); return value
+            }
+        }
+    }
+    /// The owner lock stays held, so a new Setup connection and the run monitor wait instead of taking the activity lock.
+    private func registerUpdateAdmission(accountID: Data, held: [ReleaseActivityToken], verifyCurrent: @escaping () throws -> Void,
+        verifyInstalled: @escaping (PreparationIntentStore) throws -> Void) throws {
+        guard let updateAdmission else { return }
+        guard let releaseActivity else { throw AdministrativeSetupError.unavailable }
+        let (registration, jobs) = try machines.useActivation { machine in
+            try verifyInstalled(machine)
+            guard let inventory = try machine.inventory() else { throw AdministrativeSetupError.unavailable }
+            let registration = try machine.updateAdmissionRegistration()
+            return (registration, try registration == nil ? inventory.accounts.map { account -> [InstalledAccountJobManifest]? in
+                guard let plan = try machine.runtimeActivation(accountID: account.accountID).plan else { return nil }
+                let gateway = try machine.gatewayRuntimeActivation(accountID: account.accountID).plan
+                return try [plan.authorityJob, plan.transportJob] + (gateway.map { [try $0.gatewayJob] } ?? [])
+            } : [])
+        }
+        // launchd is read without the store and before the exclusive lock, because its reply can be slow.
+        let selection = try SetupUpdateAdmission.selection(accountID: accountID, registration: registration, jobs: jobs,
+            inspect: inspectService)
+        try updateAdmission.register(accountID: accountID, selection: selection, barrier: releaseActivity, held: held,
+            withStore: { try machines.useActivation($0) }, verifyInstalled: verifyInstalled, verifyCurrent: verifyCurrent)
+        switch selection {
+        case .registered, .startedWithoutRegistration: return
+        case .first, .later:
+            // The exclusive lock is gone. Read the saved registration again before the first job can start.
+            try machines.useActivation { machine in
+                try verifyInstalled(machine)
+                guard try machine.updateAdmissionRegistration()?.accounts.contains(where: { $0.accountID == accountID }) == true else {
+                    throw RuntimeActivationError.incomplete
+                }
             }
         }
     }

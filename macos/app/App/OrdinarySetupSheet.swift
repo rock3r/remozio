@@ -334,6 +334,7 @@ struct OrdinarySetupContent: View {
         case .authorizationFailed: "macOS did not grant administrator approval."
         case .interrupted: "Setup was interrupted. Continue resumes from saved progress."
         case .incomplete: "Setup did not finish. Continue resumes from saved progress."
+        case .busy: "Setup cannot start the services while Remozio is in use. Finish open requests, commands and phone pairing on this Mac, then continue."
         // Until setup completes, the footer shows these next to the disabled button.
         case .retained: nil
         case .unavailable: completed ? "Setup progress is unavailable. Refresh to try again." : nil

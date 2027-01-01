@@ -348,6 +348,20 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         XCTAssertEqual(events.filter { $0 == "authorize" }.count, 2)
     }
 
+    func testABusyRunKeepsItsReasonAfterARefreshAndCanContinue() async throws {
+        let sample = SetupPhaseStatus.Observation(phase: .startServices, state: .incomplete, elapsedMilliseconds: 1100)
+        let driver = Driver(results: [.busy, .completed], samples: [sample]), model = controls(driver)
+        await model.refresh()
+        try await model.start(request(), custodyAccepted: true)
+        XCTAssertEqual(model.notice, .busy)
+        XCTAssertEqual(model.rows[3].state, .incomplete)
+        XCTAssertTrue(model.isContinuing); XCTAssertTrue(model.canStart)
+        await model.refresh()
+        XCTAssertEqual(model.notice, .busy)
+        try await model.start(request(), custodyAccepted: true)
+        XCTAssertTrue(model.completed); XCTAssertNil(model.notice)
+    }
+
     func testReopenedSheetReadsTheRootPhaseWithoutPrompting() async {
         let samples: [SetupPhaseStatus.Observation] = [
             .init(phase: .prepareRuntimeFiles, state: .running, elapsedMilliseconds: 400),
