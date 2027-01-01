@@ -106,10 +106,10 @@ public final class MacOrdinarySetupControls {
         case unknown, pending, running, done, failed, incomplete, interrupted
     }
     public enum Notice: Equatable, Sendable {
-        case authorizing, running, stopping, cancelled, authorizationFailed, interrupted, incomplete, busy, retained, unavailable
+        case authorizing, running, stopping, cancelled, authorizationFailed, interrupted, incomplete, busy, retained, updating, unavailable
     }
     public enum StartRequirement: Equatable, Sendable {
-        case progressRead, serviceReady, availableProgress, repair, commandPolicyAndFileCustody, commandPolicy, fileCustody, validTargetUIDs, setupFile
+        case progressRead, serviceReady, availableProgress, repair, updateEnd, commandPolicyAndFileCustody, commandPolicy, fileCustody, validTargetUIDs, setupFile
     }
     public struct Row: Identifiable, Equatable, Sendable {
         public let phase: Phase
@@ -165,7 +165,7 @@ public final class MacOrdinarySetupControls {
     public var canClose: Bool { !working || retrying || reading }
     public var completed: Bool { runCompleted || (progress.loaded && progress.activation?.jobsRegistered == true) }
     public var canStart: Bool {
-        mode == .compound && progress.loaded && !working && !completed && notice != .retained && notice != .unavailable
+        mode == .compound && progress.loaded && !working && !completed && notice != .retained && notice != .updating && notice != .unavailable
     }
     /// `needsRepair` says why progress cannot be read. It does not matter once progress can be read again.
     public func missingStartRequirement(policyAccepted: Bool, custodyAccepted: Bool,
@@ -173,6 +173,7 @@ public final class MacOrdinarySetupControls {
         if retrying { return needsRepair ? .repair : .serviceReady }
         if mode == .compound && reading && !completed { return .progressRead }
         if notice == .retained && !completed { return .setupFile }
+        if notice == .updating && !completed { return .updateEnd }
         guard canStart else { return needsRefreshToStart ? (needsRepair ? .repair : .availableProgress) : nil }
         switch (policyAccepted, custodyAccepted) {
         case (false, false): return .commandPolicyAndFileCustody
@@ -239,7 +240,7 @@ public final class MacOrdinarySetupControls {
     public func watchUnfinishedSetup() async {
         while !Task.isCancelled {
             await load()
-            guard hasUnfinishedSetup || notice == .unavailable else { return }
+            guard hasUnfinishedSetup || notice == .updating || notice == .unavailable else { return }
             do { try await retryWait(.seconds(10)) } catch { return }
         }
     }
@@ -270,6 +271,7 @@ public final class MacOrdinarySetupControls {
             await progress.refresh()
             if progress.loaded { runCompleted = false }
             if completed { notice = nil }
+            else if progress.updating { notice = .updating }
             else if !progress.loaded { notice = .unavailable; closedByService = progress.closedByService }
             else if observation?.state == .failed || previousNotice == .interrupted { notice = .interrupted }
             // The saved status does not tell why a run stopped, so a reason that this sheet knows stays.
@@ -280,7 +282,7 @@ public final class MacOrdinarySetupControls {
             diagnostic.failed(error)
             guard !(error is CancellationError) else { return }
             if mode == .checking { mode = .unavailable }
-            notice = .unavailable
+            notice = (error as? AdministrativeSetupChannelError) == .updating ? .updating : .unavailable
             closedByService = (error as? AdministrativeSetupChannelError) == .closed
         }
     }
@@ -329,7 +331,7 @@ public final class MacOrdinarySetupControls {
 
     /// Continue needs the saved progress. Without it, only Refresh helps.
     private func unfinished(_ reason: Notice) -> Notice? {
-        completed ? nil : progress.loaded ? reason : .unavailable
+        completed ? nil : progress.loaded ? reason : progress.updating ? .updating : .unavailable
     }
 
     public func cancel() {

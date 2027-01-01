@@ -174,7 +174,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
         self.machines = machines; self.expectedReleaseDigest = expectedReleaseDigest; self.resume = resume; self.verifyHost = verifyHost
         self.accountCodePolicy = accountCodePolicy; self.pairingPolicy = pairingPolicy; self.lookupAccount = lookupAccount; self.prepareAccount = prepareAccount; self.prepareServices = prepareServices; self.prepareRuntime = prepareRuntime; self.activationOperations = activationOperations
         do {
-            let activity = try releaseActivity?.acquireShared()
+            let activity = try releaseActivity?.acquireSetupWork()
             defer { activity?.close() }
             installationID = try machines.use { machine in
                 guard expectedReleaseDigest.count == 32, let inventory = try machine.inventory(),
@@ -211,14 +211,14 @@ public final class SetupAccountOwner: @unchecked Sendable {
 
     // On success, invalidate while the owner lock still prevents work from using the new token.
     private func admitSetupMutation() throws -> SetupOwnerAsyncWork.Token {
-        let token = try asynchronousWork.admit(activity: releaseActivity?.acquireShared())
+        let token = try asynchronousWork.admit(activity: releaseActivity?.acquireSetupWork())
         retainedStatus.invalidateApplicability()
         ownedStatusAccessCounts?.admittedTokens += 1
         return token
     }
 
     private func admitSetupReply() throws -> SetupOwnerAsyncWork.Token {
-        let token = try setupReplyWork.admit(activity: releaseActivity?.acquireShared())
+        let token = try setupReplyWork.admit(activity: releaseActivity?.acquireSetupWork())
         retainedStatus.invalidateApplicability()
         ownedStatusAccessCounts?.admittedTokens += 1
         return token
@@ -235,7 +235,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
         try lock.withLock {
             guard !closed, !closing else { throw AdministrativeSetupError.unavailable }
             guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
-            return try releaseActivity?.acquireShared()
+            return try releaseActivity?.acquireSetupWork()
         }
     }
 
@@ -550,7 +550,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
     }
     private func activityForWork(_ admission: SetupOwnerAsyncWork.Token?) throws -> ReleaseActivityToken? {
         if let admission { return try admission.retainActivity() }
-        return try releaseActivity?.acquireShared()
+        return try releaseActivity?.acquireSetupWork()
     }
     /// Returns metadata only. A reserved record with no invocation is still constructing.
     /// The caller supplies an authenticated peer and its current directory identity; the status lane uses the one-argument entry below.

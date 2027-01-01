@@ -126,6 +126,11 @@ struct SetupMain {
         catch { fail("Setup service could not start or remain available. Check protected installation and configuration.", code: EX_CONFIG) }
     }
     private static func run(path: String, termination: DaemonTermination) async throws {
+        if path == AdministrativeSetupConfiguration.startupPath,
+           try await AdministrativeSetupUpdateHold.waitWhileUpdating(report: { serviceLog.notice($0) }) {
+            serviceLog.notice("The update ended. Setup starts again with the installed app.")
+            return
+        }
         let service = try AdministrativeSetupService.open(configurationPath: path)
         do {
             try termination.checkCancellation()

@@ -53,7 +53,7 @@ public enum SetupUninstallReplyError: UInt64, Error {
         case UninstallRemovalPermission.fullDiskAccessProbeUnavailable: self = .fullDiskAccessProbeUnavailable
         case PackageBootstrapError.shortcutConflict: self = .shortcutConflict
         case PackageBootstrapError.uninstallRecoveryRequired: self = .uninstallRecoveryRequired
-        case SetupRepairError.busy: self = .repairBusy
+        case SetupRepairError.busy, UpdateAdmissionBarrierError.busy: self = .repairBusy
         case SetupRepairError.notRepairable: self = .notRepairable
         default: self = .unavailable
         }

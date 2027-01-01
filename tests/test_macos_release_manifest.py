@@ -31,6 +31,7 @@ class ReleaseManifestBuildTests(unittest.TestCase):
                  'setup.retained-activation-progress', 'setup.retained-activation-request', 'setup.retained-activation-result',
                  'authority.update-scheduling-candidate', 'authority.update-admission-registration',
                  'authority.machine-update-activation', 'authority.machine-update-replacement',
+                 'authority.machine-update-record',
                  'authority.machine-update-completion-intent', 'authority.machine-update-policy-intent',
                  'authority.machine-update-completion-publication', 'authority.installed-release-state',
                  'authority.stable-release-state', 'authority.retained-setup-policy-intent',
@@ -293,6 +294,15 @@ class ReleaseManifestBuildTests(unittest.TestCase):
             by_name = {value[0]: value for value in MANIFEST.declarations(role)}
             if role in (2, 8):
                 self.assertEqual(by_name[name], {0: name, 1: [2], 2: [2], 3: {}})
+            else:
+                self.assertNotIn(name, by_name)
+
+    def test_machine_update_record_is_declared_only_by_the_authority_and_setup_controller(self):
+        name = 'authority.machine-update-record'
+        for role, *_ in MANIFEST.COMPONENTS:
+            by_name = {value[0]: value for value in MANIFEST.declarations(role)}
+            if role in (2, 8):
+                self.assertEqual(by_name[name], {0: name, 1: [1], 2: [1], 3: {}})
             else:
                 self.assertNotIn(name, by_name)
 

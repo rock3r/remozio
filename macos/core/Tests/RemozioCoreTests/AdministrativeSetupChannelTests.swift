@@ -62,6 +62,15 @@ final class AdministrativeSetupChannelTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(value); XCTAssertEqual(driver.calls, ["hello", "progress"])
         await channel.close()
     }
+    func testARunningUpdateIsReportedAndSendsNoScopeOrCredentials() async throws {
+        let driver = Driver(), channel = channel(driver)
+        driver.configure(version: AdministrativeSetupInterface.updatingAnswer)
+        do { try await channel.start(); XCTFail("Setup waits for the update") }
+        catch { XCTAssertEqual(error as? AdministrativeSetupChannelError, .updating) }
+        do { _ = try await channel.progress(); XCTFail("The channel is closed") }
+        catch { XCTAssertEqual(error as? AdministrativeSetupChannelError, .closed) }
+        XCTAssertEqual(driver.calls, ["hello"])
+    }
     func testBeforeHelloAndUnsupportedVersionsNeverSendScopeOrCredentials() async throws {
         let expected = try SetupAccountProgress.decode(progressBytes())
         for version: UInt64 in [0, 2, UInt64.max] {

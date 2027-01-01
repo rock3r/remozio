@@ -72,6 +72,7 @@ struct MachineUpdateRecord: Codable, Equatable, Sendable, CustomStringConvertibl
     }
 
     static let fileName = "machine-update.json"
+    static let formatName = "authority.machine-update-record"
     static let maximumBytes = ProtectedServiceConfiguration.maximumBytes
     static let version: UInt64 = 1
 
@@ -169,6 +170,18 @@ struct MachineUpdateRecord: Codable, Equatable, Sendable, CustomStringConvertibl
         catch { throw PreparationStoreError.corruptRecord }
         guard try record.encoded == data else { throw PreparationStoreError.corruptRecord }
         return record
+    }
+
+    static var requirements: [RetainedReleaseFormat] { get throws {
+        try [AuthorityCodeRole.authority, .setupController].map {
+            try RetainedReleaseFormat(role: $0, name: formatName, readVersions: [version], writeVersions: [version])
+        }
+    } }
+
+    /// After the exchange, the code of the new version reads this record. So a version that cannot read it is not installed.
+    static func validateReaders(_ candidate: SignedReleaseEvidence, policy: AuthorityCodePolicy) throws {
+        try ReleaseCompatibilityPreflight.validate(candidate, policy: policy,
+            requirements: .init(formats: requirements, requests: []))
     }
 
     /// Any object with this name counts, so an unreadable record blocks the same work as a good one.

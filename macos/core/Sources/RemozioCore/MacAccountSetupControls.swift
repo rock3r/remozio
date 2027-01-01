@@ -131,12 +131,13 @@ public final class MacAccountSetupControls {
     public private(set) var failed = false
     /// The last refresh failed because the setup service closed the connection.
     @ObservationIgnored private(set) var closedByService = false
+    @ObservationIgnored private(set) var updating = false
     @ObservationIgnored private let driver: any MacAccountSetupDriver
     public convenience init() { self.init(driver: NativeMacAccountSetupDriver()) }
     init(driver: any MacAccountSetupDriver) { self.driver = driver }
     public func refresh() async {
         guard !working else { return }
-        working = true; failed = false; closedByService = false
+        working = true; failed = false; closedByService = false; updating = false
         defer { working = false }
         var diagnostic = SetupProgressDiagnostics(.accountRefresh, phase: .enrollment)
         do {
@@ -163,6 +164,7 @@ public final class MacAccountSetupControls {
             guard !(error is CancellationError) else { return }
             loaded = false; failed = true
             closedByService = (error as? AdministrativeSetupChannelError) == .closed
+            updating = (error as? AdministrativeSetupChannelError) == .updating
         }
     }
     private func checkScope(_ services: SetupServiceAccountProgress?, account: SetupAccountEnrollmentProgress?) throws {
