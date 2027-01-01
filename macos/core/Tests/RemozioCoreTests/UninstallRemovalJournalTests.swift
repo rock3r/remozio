@@ -72,9 +72,11 @@ final class UninstallRemovalJournalTests: XCTestCase {
             try journal.retain(plan, verify: {})
             XCTAssertEqual(try journal.plan(), plan)
             XCTAssertEqual(Array(plan.effects.dropLast(4)), [
+                .removeUpdateOwner,
                 .retireDomain(plan.preview.dedicatedAccounts[0]), .verifyServiceProcesses,
                 .deleteUser(plan.preview.dedicatedAccounts[0]), .deleteGroup(plan.preview.dedicatedAccounts[0]),
             ])
+            XCTAssertEqual(SetupUninstallDiagnostics.effectName(.removeUpdateOwner), "remove_update_owner")
             XCTAssertEqual(SetupUninstallDiagnostics.effectName(.deleteUser(plan.preview.dedicatedAccounts[0])), "delete_user")
             XCTAssertEqual(SetupUninstallDiagnostics.effectName(.deleteGroup(plan.preview.dedicatedAccounts[0])), "delete_group")
             XCTAssertEqual(SetupUninstallDiagnostics.effectName(.forgetReceipt("private fixture")), "forget_receipt")
@@ -89,7 +91,7 @@ final class UninstallRemovalJournalTests: XCTestCase {
     func testPermissionErrorKeepsTheSamePendingDeletionAcrossReopen() throws {
         let (f, journal, plan) = try fixture()
         try journal.retain(plan, verify: {})
-        for index in 0..<2 {
+        for index in 0..<3 {
             try journal.retainIntent(for: plan, at: index, verify: {})
             try journal.retainCompletion(for: plan, at: index, verify: {})
         }
@@ -107,7 +109,7 @@ final class UninstallRemovalJournalTests: XCTestCase {
             owner: getuid(), createIfMissing: false)
         let reopened = UninstallRemovalJournal(directory: reopenedDirectory, owner: getuid())
         let retained = try XCTUnwrap(reopened.plan())
-        XCTAssertEqual(try reopened.position(for: retained), .init(next: 2, hasIntent: true))
+        XCTAssertEqual(try reopened.position(for: retained), .init(next: 3, hasIntent: true))
         var absent = false
         let recovered = UninstallRemovalExecution(journal: reopened, verify: {}, requirePermission: {},
             inspect: { effect, _ in
@@ -116,8 +118,8 @@ final class UninstallRemovalJournalTests: XCTestCase {
                 XCTAssertEqual(effect, .deleteUser(retained.preview.dedicatedAccounts[0]))
                 absent = true
             })
-        XCTAssertEqual(try recovered.advance(retained), .advanced(2))
-        XCTAssertEqual(try reopened.position(for: retained), .init(next: 3, hasIntent: false))
+        XCTAssertEqual(try recovered.advance(retained), .advanced(3))
+        XCTAssertEqual(try reopened.position(for: retained), .init(next: 4, hasIntent: false))
     }
 
     func testInterruptedEffectWithVerifiedAbsenceDoesNotRepeat() throws {
@@ -185,7 +187,7 @@ final class UninstallRemovalJournalTests: XCTestCase {
         try withExtendedLifetime(f) {
             let account = plan.preview.dedicatedAccounts[0]
             try journal.retain(plan, verify: {})
-            for index in 0..<2 {
+            for index in 0..<3 {
                 try journal.retainIntent(for: plan, at: index, verify: {})
                 try journal.retainCompletion(for: plan, at: index, verify: {})
             }
@@ -194,12 +196,12 @@ final class UninstallRemovalJournalTests: XCTestCase {
             let worker = UninstallRemovalExecution(journal: journal, verify: {}, requirePermission: {},
                 inspect: { effect, _ in present.contains(effect) ? .exact : .absent },
                 perform: { effect, _ in performed.append(effect); present.removeAll { $0 == effect } })
-            XCTAssertEqual(try worker.advance(plan), .advanced(2))
+            XCTAssertEqual(try worker.advance(plan), .advanced(3))
             XCTAssertEqual(performed, [.retireDomain(account), .deleteUser(account)])
             // The user is gone, so a domain that is still listed must not block the last steps.
             performed = []
             present.append(.retireDomain(account))
-            XCTAssertEqual(try worker.advance(plan), .advanced(3))
+            XCTAssertEqual(try worker.advance(plan), .advanced(4))
             XCTAssertEqual(performed, [.deleteGroup(account)])
         }
     }

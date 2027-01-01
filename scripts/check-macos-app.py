@@ -75,7 +75,7 @@ def inspect_built_app(configuration):
             'Embedding changed the signed setup executable')
     for arguments, status in (([], 64), (['--unknown', '/private/test-path'], 64),
                               *([(['--configuration', '/private/test-path'], 77),
-                                 (['--bootstrap-installation', 'ABCDEFGHIJ'], 77),
+                                 (['--bootstrap-installation', 'ABCDEFGHIJ'], 77), (['--continue-update'], 77),
                                  *[([mode, 'ABCDEFGHIJ:' + '00' * 20 + ':' + '00' * 32], 77)
                                    for mode in ('--prepare-package', '--inspect-package', '--ensure-app-entry', '--preview-uninstall',
                                                 '--recover-uninstall-package')]] if os.geteuid() != 0 else [])):

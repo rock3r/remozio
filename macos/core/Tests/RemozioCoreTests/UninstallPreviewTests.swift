@@ -267,7 +267,7 @@ final class UninstallPreviewTests: XCTestCase {
                 initiatingOwner: .init(uid: account.ownerUID, directoryID: account.directoryID))
             let plan = try UninstallRemovalPlan(drain: drain, preview: preview)
             let accounts = preview.dedicatedAccounts
-            var expected = jobs.map(UninstallRemovalPlan.Effect.stopJob)
+            var expected = [UninstallRemovalPlan.Effect.removeUpdateOwner] + jobs.map(UninstallRemovalPlan.Effect.stopJob)
             expected += accounts.map { .retireDomain($0) }
             expected += [.verifyServiceProcesses]
             expected += accounts.map { .deleteUser($0) }
@@ -276,7 +276,7 @@ final class UninstallPreviewTests: XCTestCase {
             expected += preview.receiptIdentifiers.map { .forgetReceipt($0) }
             expected += [.unregisterSetup, .removeProtectedFiles]
             XCTAssertEqual(plan.effects, expected)
-            XCTAssertEqual(UninstallRemovalPlan.effectsVersion, 2)
+            XCTAssertEqual(UninstallRemovalPlan.effectsVersion, 3)
             XCTAssertEqual(try UninstallRemovalPlan.decode(plan.bytes), plan)
 
             func reject(_ action: @autoclosure () throws -> UninstallPreview, line: UInt = #line) {

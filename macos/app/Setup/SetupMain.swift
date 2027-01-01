@@ -16,6 +16,10 @@ struct SetupMain {
             do { try UninstallFinalizerEntry.run(); return }
             catch { fail("Setup finalizer could not complete its authorized handoff.", code: EX_CONFIG) }
         }
+        if Array(CommandLine.arguments.dropFirst()) == [MachineUpdateOwnerEntry.mode] {
+            guard getuid() == 0, geteuid() == 0 else { fail("The update job requires the Root account.", code: EX_NOPERM) }
+            exit(MachineUpdateOwnerEntry.run(report: { serviceLog.notice($0) }))
+        }
         // Exit 64 reports invalid command usage.
         guard CommandLine.arguments.count == 3,
               ["--configuration", "--bootstrap-installation", "--prepare-package", "--inspect-package", "--ensure-app-entry", "--preview-uninstall", "--recover-uninstall-package", "--disable-pairing-v2"].contains(CommandLine.arguments[1]) else {
@@ -131,6 +135,7 @@ struct SetupMain {
             serviceLog.notice("The update ended. Setup starts again with the installed app.")
             return
         }
+        if path == AdministrativeSetupConfiguration.startupPath { MachineUpdateCleanup.run(report: { serviceLog.notice($0) }) }
         let service = try AdministrativeSetupService.open(configurationPath: path)
         do {
             try termination.checkCancellation()

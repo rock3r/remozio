@@ -162,6 +162,7 @@ struct SetupUninstallDiagnostics {
 
     static func effectName(_ effect: UninstallRemovalPlan.Effect) -> String {
         switch effect {
+        case .removeUpdateOwner: "remove_update_owner"
         case .stopJob: "stop_job"
         case .retireDomain: "retire_domain"
         case .verifyServiceProcesses: "verify_service_processes"

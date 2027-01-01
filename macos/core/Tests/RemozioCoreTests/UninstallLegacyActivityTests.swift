@@ -255,9 +255,11 @@ final class UninstallLegacyActivityTests: XCTestCase {
             defer { session.close() }
             XCTAssertEqual(try session.poll(), .activityQuiesced)
             plan = try session.commitRemovalOwned(observe: { peer })
-            try journal.retainIntent(for: plan, at: 0, verify: {})
-            try journal.retainCompletion(for: plan, at: 0, verify: {})
-            try journal.retainIntent(for: plan, at: 1, verify: {})
+            for index in 0..<2 {
+                try journal.retainIntent(for: plan, at: index, verify: {})
+                try journal.retainCompletion(for: plan, at: index, verify: {})
+            }
+            try journal.retainIntent(for: plan, at: 2, verify: {})
         }
 
         let reopened = try coordinator(fixture, inventory: inventory)
@@ -267,7 +269,7 @@ final class UninstallLegacyActivityTests: XCTestCase {
         XCTAssertEqual(try session.poll(), .activityQuiesced)
         let retained = try session.commitRemovalOwned(observe: { peer })
         XCTAssertEqual(retained, plan)
-        XCTAssertEqual(try journal.position(for: retained), .init(next: 1, hasIntent: true))
+        XCTAssertEqual(try journal.position(for: retained), .init(next: 2, hasIntent: true))
 
         let receipt = try XCTUnwrap(plan.preview.receiptIdentifiers.first)
         var stages: [SetupUninstallDiagnostics.Stage] = []
@@ -280,9 +282,9 @@ final class UninstallLegacyActivityTests: XCTestCase {
         }, perform: { _, _ in
             XCTFail("An absent receipt must not be forgotten")
         })
-        XCTAssertEqual(try worker.advance(retained) { stages.append($0) }, .advanced(1))
+        XCTAssertEqual(try worker.advance(retained) { stages.append($0) }, .advanced(2))
         XCTAssertEqual(stages, [.effectIntent, .effectInspect, .effectVerify, .effectCompletion])
-        XCTAssertEqual(try journal.position(for: retained), .init(next: 2, hasIntent: false))
+        XCTAssertEqual(try journal.position(for: retained), .init(next: 3, hasIntent: false))
         XCTAssertThrowsError(try activity(fixture).acquireShared())
     }
 

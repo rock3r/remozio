@@ -7,11 +7,12 @@ struct UninstallNativeRemovalPreparation {
     let jobs: UninstallNativeJobEffects
     let receipts: UninstallNativeReceipts
     let domains: UninstallNativeUserDomains
+    private let verify: () throws -> Void
 
     init(plan: UninstallRemovalPlan, policy: AuthorityCodePolicy, activity: ReleaseActivityToken, consoleUID: uid_t,
          verify: @escaping () throws -> Void) throws {
         let accounts = UninstallNativeAccountEffects(plan: plan, verify: verify)
-        self.accounts = accounts
+        self.accounts = accounts; self.verify = verify
         jobs = try .init(plan: plan, policy: policy, activity: activity, verify: verify)
         receipts = .init(plan: plan, verify: verify)
         domains = .init(accounts: accounts, consoleUID: consoleUID)
@@ -19,6 +20,8 @@ struct UninstallNativeRemovalPreparation {
 
     func inspect(_ effect: UninstallRemovalPlan.Effect, resuming: Bool) throws -> UninstallRemovalExecution.TargetState {
         switch effect {
+        case .removeUpdateOwner:
+            return try MachineUpdateJobFiles.withNative { try $0.inspect() ? .exact : .absent }
         case .stopJob, .removePlist:
             return try jobs.inspect(effect)
         case .retireDomain(let account):
@@ -37,6 +40,9 @@ struct UninstallNativeRemovalPreparation {
 
     func perform(_ effect: UninstallRemovalPlan.Effect, resuming: Bool) throws {
         switch effect {
+        case .removeUpdateOwner:
+            // The uninstall deletes the machine store later, so its rows need no separate step here.
+            try MachineUpdateJobFiles.withNative { _ = try $0.clean(verify: verify) }
         case .stopJob, .removePlist:
             try jobs.perform(effect)
         case .retireDomain(let account):

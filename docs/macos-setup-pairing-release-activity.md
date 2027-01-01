@@ -99,8 +99,29 @@ A release declares in its manifest that its Authority and its setup service can 
 The update exchanges the whole app, so its code must run from outside the app. Root copies `RemozioSetup` from the installed app to
 `/Library/Application Support/RemozioUpdate`, a folder that only root can open. The copy gets its final name only after a check of its signature.
 The signature must be the one of the installed setup service. The check runs again before each use.
-Nothing in production makes this copy yet. Its launchd job does not exist yet, and an uninstall does not know this folder yet.
-Both must exist before something in production makes the copy.
+
+The system job `dev.sebastiano.remozio.macos.update` runs this copy as root. It exists only while an update is open.
+macOS starts it again after each restart of the Mac. If other work holds a lock, the job ends and macOS starts it again after 60 seconds.
+After any other error it waits for the next restart, so it never uses the processor in a loop.
+The job can continue only an update that did not stop a service yet. Then it deletes the copy of the new version and the record.
+In every later phase it leaves the record and changes nothing. Nothing in production starts this job yet.
+
+The start makes four things in a fixed order: the checked copy of the code, the job file, the record and the loaded job.
+At the end, the job deletes the record and ends. It cannot wait for its own unload, and it must not delete its own code.
+So the setup service does the rest when it starts again. It unloads the job, removes the entry of the deleted version from the machine store,
+and deletes the job file, the copy and the folder. It also does this at each start of the Mac.
+
+| The Mac stops after | What is left | Next start of the Mac |
+| --- | --- | --- |
+| The copy | Copy | The setup service deletes it |
+| The job file | Copy, job file | The job finds no record and ends. The setup service deletes both |
+| The record | Copy, job file, record | The job continues the update |
+| The deletion of the record | Copy, job file | As after the job file |
+| The deletion of the job file | Copy or empty folder | The setup service deletes it |
+
+The cleanup checks everything first. It changes nothing while a record exists, or if it finds another file, owner, mode or job than expected.
+An uninstall uses the same cleanup as its first step. It makes these checks before it accepts the administrator approval and before it closes the door for new work.
+Its last step and the recovery package also refuse to finish while the folder or the job exists.
 
 An update does not start while an uninstall or a first registration is open. The last step of an uninstall deletes the whole folder, with this file.
 

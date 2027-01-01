@@ -294,6 +294,21 @@ final class UninstallDrainTests: XCTestCase {
             atPath: f.activity.directory.appendingPathComponent(UninstallRemovalJournal.planName).path))
     }
 
+    func testFilesOfAnUpdateThatCannotBeRemovedStopTheUninstallBeforeAuthorization() throws {
+        let f = try UpdateAdmissionTestFixture(), peer = caller()
+        var removable = false
+        let host = try UninstallDrainCoordinator.openOwned(anchor: f.activity.root.path, relativeDirectory: "Machine",
+            expected: f.identity, verifyUpdateFiles: { if !removable { throw JournalLeaseError.unsafeMetadata } }, capture: { self.preview() })
+        XCTAssertThrowsError(try host.beginOwned(observe: { peer }) { XCTFail("No authorization") }) {
+            XCTAssertEqual($0 as? JournalLeaseError, .unsafeMetadata)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: recordPath(f, .admissionClosed).path))
+        try requireAdmissionOpen(f)
+        removable = true
+        try host.beginOwned(observe: { peer }) {}.close()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: recordPath(f, .admissionClosed).path))
+    }
+
     func testRetainedDrainClosesAdmissionAfterSessionLossAndRespectsExistingWork() throws {
         let f = try UpdateAdmissionTestFixture(), host = try coordinator(f) { self.preview() }, peer = caller()
         let work = try f.activity.open().acquireShared()
